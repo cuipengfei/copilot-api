@@ -225,7 +225,7 @@ beforeEach(() => {
     scheduledTimers.push({ fn, delay: delay ?? 0 })
     return 0 as never
   }) as unknown as typeof globalThis.setTimeout
-  Math.random = () => 0.1 // Always pass the 30% sampling gate in trackEvent
+  Math.random = () => 0.1 // Always pass the 10% sampling gate in trackEvent
   mockTelemetryEnabled = false
 
   state.copilotToken = "test-copilot-token"

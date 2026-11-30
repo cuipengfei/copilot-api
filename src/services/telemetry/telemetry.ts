@@ -206,7 +206,7 @@ export function trackEvent(
     eventName,
     properties,
     measurements,
-    sampled: Math.random() <= 0.3,
+    sampled: Math.random() <= 0.1,
   })
 }
 
@@ -674,7 +674,7 @@ export function trackInlineConversationAccept(
       participant: "github.copilot.editor",
       languageId: context.languageId,
       mode: "inline",
-      model: context.model,
+      model: resolveAdoptionModel(context),
     },
     {
       accepted: 1,

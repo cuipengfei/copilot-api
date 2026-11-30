@@ -74,6 +74,8 @@ import {
   createMockRequestContext,
   extractUpstreamTelemetryHeaders,
   nextMode,
+  randomLineStats,
+  randomInlineStats,
 } from "../src/services/telemetry/mock-values"
 import {
   initTelemetry,
@@ -233,9 +235,9 @@ describe("mock telemetry context", () => {
       languageId: "typescript",
       totalCharacters: 50,
       totalLines: 1,
-      lineCount: 5,
-      linesAdded: 0,
-      linesRemoved: 0,
+      lineCount: 2,
+      linesAdded: 1,
+      linesRemoved: 1,
       editCount: 1,
       editLineCount: 1,
       turnIndex: 0,
@@ -401,9 +403,77 @@ describe("mock telemetry context", () => {
     ])
   })
 
+  it("evicts the oldest session conversation when exceeding 1000 tracked sessions", () => {
+    const first = createMockRequestContext({
+      requestId: "req-0",
+      model: "gpt-test",
+      sessionId: "session-0",
+    })
+    for (let i = 1; i < 1000; i++) {
+      createMockRequestContext({
+        requestId: `req-${i}`,
+        model: "gpt-test",
+        sessionId: `session-${i}`,
+      })
+    }
+    const latestBeforeEviction = createMockRequestContext({
+      requestId: "req-999-next",
+      model: "gpt-test",
+      sessionId: "session-999",
+    })
+    expect(latestBeforeEviction.turnIndex).toBe(2)
+
+    createMockRequestContext({
+      requestId: "req-1000",
+      model: "gpt-test",
+      sessionId: "session-1000",
+    })
+
+    const recreatedOldest = createMockRequestContext({
+      requestId: "req-0-recreated",
+      model: "gpt-test",
+      sessionId: "session-0",
+    })
+    expect(recreatedOldest.conversationId).not.toBe(first.conversationId)
+    expect(recreatedOldest.turnIndex).toBe(0)
+
+    const newestRetained = createMockRequestContext({
+      requestId: "req-1000-next",
+      model: "gpt-test",
+      sessionId: "session-1000",
+    })
+    expect(newestRetained.turnIndex).toBe(2)
+  })
+
+  it.each([
+    { totalRoll: 0, countRoll: 0 },
+    { totalRoll: 0, countRoll: 0.999 },
+    { totalRoll: 0.999, countRoll: 0 },
+    { totalRoll: 0.999, countRoll: 0.999 },
+  ])(
+    "keeps generated line totals consistent at $totalRoll/$countRoll",
+    ({ totalRoll, countRoll }) => {
+      let calls = 0
+      Math.random = () => (calls++ === 0 ? totalRoll : countRoll)
+      const lines = randomLineStats()
+      for (const value of Object.values(lines)) {
+        expect(value).toBeGreaterThanOrEqual(1)
+        expect(value).toBeLessThanOrEqual(3)
+      }
+      expect(lines.linesAdded + lines.linesRemoved).toBe(lines.lineCount)
+
+      calls = 0
+      const edits = randomInlineStats()
+      expect(edits.editLineCount).toBeGreaterThanOrEqual(1)
+      expect(edits.editLineCount).toBeLessThanOrEqual(3)
+      expect(edits.editCount).toBeGreaterThanOrEqual(1)
+      expect(edits.editCount).toBeLessThanOrEqual(edits.editLineCount)
+    },
+  )
+
   it.each([
     { roll: 0, editCount: 1, editLineCount: 1 },
-    { roll: 0.999, editCount: 5, editLineCount: 100 },
+    { roll: 0.999, editCount: 3, editLineCount: 3 },
   ])(
     "keeps inline statistics coherent at random boundary $roll",
     ({ roll, editCount, editLineCount }) => {
@@ -1094,7 +1164,7 @@ describe("feedback events", () => {
 })
 
 describe("trackEvent sampling and gating", () => {
-  it("sends only events that pass the 30% sampling gate", () => {
+  it("sends only events that pass the 10% sampling gate", () => {
     trackEvent("sampled.event", { value: "sent" })
     Math.random = () => 0.95
     trackEvent("skipped.event", { value: "skipped" })

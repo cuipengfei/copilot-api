@@ -32,7 +32,7 @@
 - service / route 行为变更时，测试应对齐真实契约；如果契约属于文档化能力，通常还要同步 OpenSpec
 - 不要硬编码 token 计数；用 `expect.any(Number)` 或对行为做区间/结构断言
 - `state` 是共享单例，测试要在 `beforeEach` 里重置相关字段与缓存（例如暗渡之门 cache）
-- telemetry 30% 采样相关断言必须 mock `Math.random()` 或改为结构断言；不要把随机门限当成稳定输出
+- telemetry 10% 采样相关断言必须 mock `Math.random()` 或改为结构断言；不要把随机门限当成稳定输出
 - 任何改动若改变了 upstream response 包装方式，测试应同时覆盖 body 与 headers；quota/rate-limit snapshot 这类元数据不能只靠 body 断言间接证明
 - parser/normalizer 遇非法 header 值时，应补回落为 `null` 的测试，而不是只测 happy path
 

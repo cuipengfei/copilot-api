@@ -345,6 +345,10 @@ describe("schedulePostResponseEvents", () => {
       requestContext.modelInvoked = "resolved-after-scheduling"
       timers[0].fn()
 
+      expect(
+        event("copilot-chat/inlineConversation.accept").data.baseData.properties
+          .model,
+      ).toBe("resolved-after-scheduling")
       expect(event(eventName).data.baseData.properties.modelId).toBe(
         "resolved-after-scheduling",
       )

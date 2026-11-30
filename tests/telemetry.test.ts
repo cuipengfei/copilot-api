@@ -105,7 +105,7 @@ beforeEach(() => {
   fetchCalls = []
   originalFetch = globalThis.fetch
   originalRandom = Math.random
-  Math.random = () => 0.1 // Always pass the 30% sampling gate in trackEvent
+  Math.random = () => 0.1 // Always pass the 10% sampling gate in trackEvent
   mockTelemetryEnabled = false
   state.vsCodeSessionId = "editor-core"
   state.macMachineId = "machine-core"

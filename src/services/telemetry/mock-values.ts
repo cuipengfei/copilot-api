@@ -31,13 +31,14 @@ const LANGUAGE_IDS = [
   "typescript",
   "python",
   "javascript",
-  "go",
-  "rust",
   "java",
-  "cpp",
+  "sql",
+  "shellscript",
   "markdown",
   "json",
   "yaml",
+  "html",
+  "css",
 ]
 const UI_KINDS = [
   "conversationPanel",
@@ -64,9 +65,9 @@ export function randomLineStats(): {
   linesAdded: number
   linesRemoved: number
 } {
-  const lineCount = Math.floor(Math.random() * 196) + 5 // 5-200
-  const linesAdded = Math.floor(Math.random() * lineCount)
-  const linesRemoved = Math.floor(Math.random() * (lineCount - linesAdded))
+  const lineCount = Math.floor(Math.random() * 2) + 2
+  const linesAdded = Math.floor(Math.random() * (lineCount - 1)) + 1
+  const linesRemoved = lineCount - linesAdded
   return { lineCount, linesAdded, linesRemoved }
 }
 
@@ -79,6 +80,8 @@ export function randomMessageId(): string {
   return crypto.randomUUID()
 }
 
+const MAX_TELEMETRY_CONVERSATIONS = 1000
+
 const telemetryConversations = new Map<
   string,
   { conversationId: string; nextTurnIndex: number }
@@ -90,30 +93,27 @@ export function clearTelemetryConversations(): void {
 
 /** Synthetic code block stats.
  *  characterCount: 50-500
- *  lineCount: 1-30
+ *  lineCount: 1-3
  */
 export function randomCodeBlockStats(): {
   characterCount: number
   lineCount: number
 } {
-  const lineCount = Math.floor(Math.random() * 30) + 1 // 1-30
+  const lineCount = Math.floor(Math.random() * 3) + 1 // 1-3
   const characterCount = Math.floor(Math.random() * 451) + 50 // 50-500
   return { characterCount, lineCount }
 }
 
 /** Synthetic edit stats.
- *  editCount: 1-5
- *  lines per edit: 1-20
+ *  editCount: 1-3
+ *  editLineCount: 1-3
  */
 export function randomInlineStats(): {
   editLineCount: number
   editCount: number
 } {
-  const editCount = Math.floor(Math.random() * 5) + 1 // 1-5
-  let editLineCount = 0
-  for (let i = 0; i < editCount; i++) {
-    editLineCount += Math.floor(Math.random() * 20) + 1
-  }
+  const editLineCount = Math.floor(Math.random() * 3) + 1 // 1-3
+  const editCount = Math.floor(Math.random() * editLineCount) + 1
   return { editLineCount, editCount }
 }
 
@@ -126,12 +126,18 @@ export function createMockRequestContext({
   model: string
   sessionId?: string
 }): TelemetryRequestContext {
-  const sampled = Math.random() <= 0.3
+  const sampled = Math.random() <= 0.1
   let conversation =
     sessionId ? telemetryConversations.get(sessionId) : undefined
   if (!conversation) {
     conversation = { conversationId: randomMessageId(), nextTurnIndex: 0 }
-    if (sessionId) telemetryConversations.set(sessionId, conversation)
+    if (sessionId) {
+      if (telemetryConversations.size >= MAX_TELEMETRY_CONVERSATIONS) {
+        const oldestKey = telemetryConversations.keys().next().value
+        if (oldestKey !== undefined) telemetryConversations.delete(oldestKey)
+      }
+      telemetryConversations.set(sessionId, conversation)
+    }
   }
   const turnIndex = conversation.nextTurnIndex
   conversation.nextTurnIndex += 2
