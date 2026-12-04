@@ -67,18 +67,18 @@
     "fetch-event-stream": "^0.1.6",
     "fzstd": "^0.1.1",
     "gpt-tokenizer": "^4.1.2",
-    "hono": "^4.13.19",
+    "hono": "^4.13.21",
     "proxy-from-env": "^2.1.0",
     "srvx": "^1.0.8",
     "stream-chain": "^4.4.2",
     "stream-json": "^3.9.0",
-    "undici": "^8.13.0",
+    "undici": "^8.13.1",
     "winreg": "^1.2.5",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@opencode-ai/models": "0.0.141",
+    "@opencode-ai/models": "0.0.145",
     "@typescript/native": "npm:typescript@^7.0.2",
     "@types/bun": "^1.4.5",
     "@types/proxy-from-env": "^1.0.4",
@@ -91,14 +91,14 @@
     "eslint-plugin-unused-imports": "^4.4.1",
     "globals": "^17.14.0",
     "happy-dom": "21.0.4",
-    "knip": "^6.47.0",
-    "lint-staged": "^17.6.1",
+    "knip": "^6.48.0",
+    "lint-staged": "^17.6.2",
     "prettier": "^3.10.1",
     "prettier-plugin-packagejson": "^3.1.0",
     "simple-git-hooks": "^2.14.0",
     "tsdown": "^0.23.7",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
-    "typescript-eslint": "^8.73.0"
+    "typescript-eslint": "^8.74.0"
   },
   "engines": {
     "node": "^22.23.4 || ^24.22.1 || >=26.12.1"
