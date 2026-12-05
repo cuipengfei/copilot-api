@@ -1,16 +1,27 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  spyOn,
+  test,
+} from "bun:test"
 import type { Server } from "bun"
 
-import { HTTPError } from "~/lib/http/error"
+import {
+  HTTPError,
+  UpstreamStreamInactivityTimeoutError,
+} from "~/lib/http/error"
 import { state } from "~/lib/state"
 import type { AnthropicMessagesPayload } from "~/lib/types/anthropic"
 import type { Model } from "~/lib/types/models"
+import { isThinkingBlockError } from "~/services/copilot/error-body"
 import {
   buildAnthropicBetaHeader,
   buildEnhancedPayload,
   hasImageContent,
   isInvalidReasoningEffortError,
-  isThinkingBlockError,
   parseSupportedEfforts,
   prepareMessagesRequest,
   reorderAssistantBlocks,
@@ -19,6 +30,14 @@ import {
   stripThinkingBlocks,
   type EnhancedMessagesPayload,
 } from "~/services/copilot/messages-compat"
+import {
+  catchError,
+  createAbortError,
+  createFailingBodyResponse,
+  createUnreadBodyResponse,
+  forwardErrorRequest,
+  PARTIAL_ERROR_BODY_MARKER,
+} from "./fixtures/error-body-response"
 
 const basePayload = (): AnthropicMessagesPayload => ({
   model: "claude-test",
@@ -43,15 +62,6 @@ const makeModel = (id: string, adaptiveThinking: boolean): Model => ({
   vendor: "test",
   version: "1",
 })
-
-const catchError = async (promise: Promise<unknown>): Promise<unknown> => {
-  try {
-    await promise
-  } catch (error) {
-    return error
-  }
-  throw new Error("expected promise to reject")
-}
 
 test("buildAnthropicBetaHeader keeps whitelisted betas and dedupes", () => {
   const header = buildAnthropicBetaHeader({
@@ -470,6 +480,26 @@ describe("prepareMessagesRequest", () => {
 })
 
 describe("sendWithSignatureRetry against local HTTP server", () => {
+  const originalFetch = globalThis.fetch
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch
+    mock.restore()
+  })
+
+  const withMockedFetch = async (
+    responder: () => Response | Promise<Response>,
+    run: (fetchMock: ReturnType<typeof mock>) => Promise<void>,
+  ): Promise<void> => {
+    const fetchMock = mock(() => Promise.resolve(responder()))
+    globalThis.fetch = fetchMock as unknown as typeof fetch
+    try {
+      await run(fetchMock)
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  }
+
   const runWithServer = async (
     respond: (count: number) => Response,
     run: (url: string, bodies: Array<unknown>) => Promise<void>,
@@ -705,4 +735,174 @@ describe("sendWithSignatureRetry against local HTTP server", () => {
       },
     )
   })
+
+  test.each([429, 500])(
+    "skips cloning and pre-reading body for HTTP %i",
+    async (status) => {
+      const rawBody = JSON.stringify({
+        error: {
+          code: "invalid_reasoning_effort",
+          message:
+            "supported values: [low]; thinking blocks cannot be modified",
+        },
+      })
+      const { response } = createUnreadBodyResponse({
+        status,
+        headers: {
+          "retry-after": "15",
+          "x-request-id": `msg-skip-${status}`,
+        },
+        body: rawBody,
+      })
+      const cloneSpy = spyOn(Response.prototype, "clone")
+
+      await withMockedFetch(
+        () => response,
+        async (fetchMock) => {
+          const error = await catchError(
+            send("http://127.0.0.1/v1/messages", enhancedWithEffort("high")),
+          )
+          expect(error).toBeInstanceOf(HTTPError)
+          const httpError = error as HTTPError
+          expect(httpError.message).toBe("Failed to create native messages")
+          expect(httpError.response.status).toBe(status)
+          expect(httpError.response.headers.get("retry-after")).toBe("15")
+          expect(httpError.cause).toBeUndefined()
+          expect(cloneSpy).not.toHaveBeenCalled()
+          expect(httpError.response.bodyUsed).toBe(false)
+          expect(fetchMock).toHaveBeenCalledTimes(1)
+          expect(await httpError.response.text()).toBe(rawBody)
+        },
+      )
+    },
+  )
+
+  test.each([
+    {
+      label: "plain text",
+      body: "invalid_reasoning_effort thinking blocks cannot be modified",
+    },
+    { label: "empty body", body: "" },
+    {
+      label: "malformed JSON",
+      body: '{"error":{"code":"invalid_reasoning_effort","message":"supported values: [low]"',
+    },
+  ])(
+    "does not retry and forwards original 400 response for $label",
+    async ({ body }) => {
+      const payload: AnthropicMessagesPayload = {
+        ...basePayload(),
+        output_config: { effort: "high" },
+        messages: [
+          {
+            role: "assistant",
+            content: [
+              { type: "thinking", thinking: "t", signature: "s" },
+              { type: "text", text: "answer" },
+            ],
+          },
+        ],
+      }
+      await runWithServer(
+        () =>
+          new Response(body, {
+            status: 400,
+            headers: { "x-request-id": "msg-non-json" },
+          }),
+        async (url, bodies) => {
+          const error = await catchError(
+            send(url, buildEnhancedPayload(payload, false)),
+          )
+          expect(error).toBeInstanceOf(HTTPError)
+          const httpError = error as HTTPError
+          expect(httpError.message).toBe("Failed to create native messages")
+          expect(httpError.cause).toBeUndefined()
+          expect(bodies).toHaveLength(1)
+
+          const forwarded = await forwardErrorRequest(httpError)
+          expect(forwarded.status).toBe(400)
+          expect(forwarded.headers.get("x-request-id")).toBe("msg-non-json")
+          expect(await forwarded.json()).toEqual({
+            error: { message: body, type: "error" },
+          })
+        },
+      )
+    },
+  )
+
+  test.each([
+    {
+      label: "stream inactivity timeout",
+      createError: () => new UpstreamStreamInactivityTimeoutError(2_000),
+      expectedStatus: 400,
+      expectedType: "upstream_timeout",
+      expectedMessage: "Upstream stream was inactive for 2000ms",
+    },
+    {
+      label: "transport failure",
+      createError: () => new Error("connection reset by peer"),
+      expectedStatus: 400,
+      expectedType: "error",
+      expectedMessage: "connection reset by peer",
+    },
+    {
+      label: "client abort",
+      createError: () => createAbortError("client cancelled"),
+      expectedStatus: 499,
+      expectedType: undefined,
+      expectedMessage: undefined,
+    },
+  ])(
+    "400 pre-read $label throws HTTPError with cause and avoids re-reading",
+    async ({ createError, expectedStatus, expectedType, expectedMessage }) => {
+      const readError = createError()
+      const { response, getPullCount } = createFailingBodyResponse({
+        status: 400,
+        headers: {
+          "retry-after": "8",
+          "x-request-id": "msg-read-fail",
+        },
+        error: readError,
+      })
+
+      await withMockedFetch(
+        () => response,
+        async (fetchMock) => {
+          const error = await catchError(
+            send("http://127.0.0.1/v1/messages", enhancedWithEffort("high")),
+          )
+          expect(error).toBeInstanceOf(HTTPError)
+          const httpError = error as HTTPError
+          expect(httpError.message).toBe("Failed to create native messages")
+          expect(httpError.response.status).toBe(400)
+          expect(httpError.response.headers.get("x-request-id")).toBe(
+            "msg-read-fail",
+          )
+          expect(httpError.cause).toBe(readError)
+          expect(fetchMock).toHaveBeenCalledTimes(1)
+
+          const pullsAfterThrow = getPullCount()
+          const textSpy = spyOn(httpError.response, "text")
+          const forwarded = await forwardErrorRequest(httpError)
+          expect(textSpy).not.toHaveBeenCalled()
+          expect(getPullCount()).toBe(pullsAfterThrow)
+          expect(forwarded.status).toBe(expectedStatus)
+          if (expectedType === undefined || expectedMessage === undefined) {
+            expect(await forwarded.text()).toBe("")
+            return
+          }
+          expect(forwarded.headers.get("retry-after")).toBe("8")
+          expect(forwarded.headers.get("x-request-id")).toBe("msg-read-fail")
+          const forwardedBody = (await forwarded.json()) as {
+            error: { type: string; message: string }
+          }
+          expect(forwardedBody.error.type).toBe(expectedType)
+          expect(forwardedBody.error.message).toContain(expectedMessage)
+          expect(forwardedBody.error.message).not.toContain(
+            PARTIAL_ERROR_BODY_MARKER,
+          )
+        },
+      )
+    },
+  )
 })

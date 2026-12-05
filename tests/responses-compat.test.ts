@@ -5,6 +5,8 @@ import {
   beforeEach,
   describe,
   expect,
+  mock,
+  spyOn,
   test,
 } from "bun:test"
 import { createProbeCondition } from "../src/lib/auto-probe-prompts"
@@ -21,6 +23,10 @@ import {
   whenProbeSchedulerIdle,
 } from "../src/lib/auto-session"
 import { getConfig } from "../src/lib/config/config-store"
+import {
+  HTTPError,
+  UpstreamStreamInactivityTimeoutError,
+} from "../src/lib/http/error"
 import { state } from "../src/lib/state"
 import {
   attachAutoSessionToken,
@@ -30,6 +36,14 @@ import {
   hasStrippableReasoningItem,
   sendResponsesRequestWithReasoningReplay,
 } from "../src/services/copilot/responses-compat"
+import {
+  catchError,
+  createAbortError,
+  createFailingBodyResponse,
+  createUnreadBodyResponse,
+  forwardErrorRequest,
+  PARTIAL_ERROR_BODY_MARKER,
+} from "./fixtures/error-body-response"
 
 const BELONG_MESSAGE = "input item ID does not belong to this connection"
 
@@ -130,11 +144,14 @@ beforeAll(() => {
         )
       }
 
-      if (url.pathname === "/belong-retry") {
+      if (
+        url.pathname === "/belong-retry"
+        || url.pathname === "/belong-retry-400"
+      ) {
         if (countFor(url.pathname) === 1) {
           return Response.json(
             { error: { message: BELONG_MESSAGE, code: "" } },
-            { status: 401 },
+            { status: url.pathname === "/belong-retry-400" ? 400 : 401 },
           )
         }
         return Response.json({ id: "resp-ok" })
@@ -184,6 +201,17 @@ beforeAll(() => {
           { error: { message: BELONG_MESSAGE } },
           { status: 401 },
         )
+      }
+      if (url.pathname === "/raw-error") {
+        const mode = url.searchParams.get("mode")
+        const rawBody =
+          mode === "empty" ? ""
+          : mode === "malformed" ? `{"error":{"message":"${BELONG_MESSAGE}"`
+          : BELONG_MESSAGE
+        return new Response(rawBody, {
+          status: 401,
+          headers: { "x-request-id": "resp-raw-401" },
+        })
       }
       return Response.json({ id: "resp-ok" })
     },
@@ -249,6 +277,27 @@ describe("getResponseErrorMessage", () => {
 })
 
 describe("sendResponsesRequestWithReasoningReplay", () => {
+  const originalFetch = globalThis.fetch
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch
+    state.responsesReplayLearned.clear()
+    mock.restore()
+  })
+
+  const withMockedFetch = async (
+    responder: () => Response | Promise<Response>,
+    run: (fetchMock: ReturnType<typeof mock>) => Promise<void>,
+  ): Promise<void> => {
+    const fetchMock = mock(() => Promise.resolve(responder()))
+    globalThis.fetch = fetchMock as unknown as typeof fetch
+    try {
+      await run(fetchMock)
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  }
+
   const strippablePayload = (): ResponsesPayload => ({
     model: "gpt-test",
     input: [
@@ -264,31 +313,33 @@ describe("sendResponsesRequestWithReasoningReplay", () => {
 
   const urlFor = (path: string): string => new URL(path, server.url).href
 
-  test("4xx with belong in error.message retries once with reasoning stripped", async () => {
-    const payload = strippablePayload()
-    const response = await sendResponsesRequestWithReasoningReplay(
-      urlFor("/belong-retry"),
-      { payload, headers: {}, transportConfig },
-    )
+  test.each([
+    { status: 400, path: "/belong-retry-400" },
+    { status: 401, path: "/belong-retry" },
+  ])(
+    "HTTP $status with belong in error.message retries once with reasoning stripped",
+    async ({ path }) => {
+      const payload = strippablePayload()
+      const response = await sendResponsesRequestWithReasoningReplay(
+        urlFor(path),
+        { payload, headers: {}, transportConfig },
+      )
 
-    expect(response.status).toBe(200)
-    expect(countFor("/belong-retry")).toBe(2)
-    expect(
-      firstBodyFor("/belong-retry").input.find(
-        (item) => item.type === "reasoning",
-      ),
-    ).toMatchObject({ encrypted_content: "enc-abc" })
-    expect(
-      lastBodyFor("/belong-retry").input.find(
-        (item) => item.type === "reasoning",
-      ),
-    ).toEqual({ id: "r-1", type: "reasoning", summary: [] })
-    expect(
-      (payload.input as Array<Record<string, unknown>>).find(
-        (item) => item.type === "reasoning",
-      ),
-    ).not.toHaveProperty("encrypted_content")
-  })
+      expect(response.status).toBe(200)
+      expect(countFor(path)).toBe(2)
+      expect(
+        firstBodyFor(path).input.find((item) => item.type === "reasoning"),
+      ).toMatchObject({ encrypted_content: "enc-abc" })
+      expect(
+        lastBodyFor(path).input.find((item) => item.type === "reasoning"),
+      ).toEqual({ id: "r-1", type: "reasoning", summary: [] })
+      expect(
+        (payload.input as Array<Record<string, unknown>>).find(
+          (item) => item.type === "reasoning",
+        ),
+      ).not.toHaveProperty("encrypted_content")
+    },
+  )
 
   test("4xx without belong marker does not retry", async () => {
     const response = await sendResponsesRequestWithReasoningReplay(
@@ -361,6 +412,174 @@ describe("sendResponsesRequestWithReasoningReplay", () => {
     expect(response.status).toBe(200)
     expect(countFor("/ok")).toBe(1)
   })
+
+  test.each([
+    {
+      label: "non-4xx (500) with strippable reasoning",
+      status: 500,
+      strippable: true,
+    },
+    {
+      label: "4xx (401) without strippable reasoning",
+      status: 401,
+      strippable: false,
+    },
+  ])(
+    "skips cloning and pre-reading when precondition misses ($label)",
+    async ({ status, strippable }) => {
+      const rawBody = JSON.stringify({ error: { message: BELONG_MESSAGE } })
+      const { response } = createUnreadBodyResponse({
+        status,
+        headers: { "x-request-id": `resp-skip-${status}` },
+        body: rawBody,
+      })
+      const cloneSpy = spyOn(Response.prototype, "clone")
+      const payload: ResponsesPayload =
+        strippable ? strippablePayload() : (
+          {
+            model: "gpt-test",
+            input: [{ role: "user", content: "hi" }],
+          }
+        )
+
+      await withMockedFetch(
+        () => response,
+        async (fetchMock) => {
+          const result = await sendResponsesRequestWithReasoningReplay(
+            "http://127.0.0.1/responses",
+            { payload, headers: {}, transportConfig },
+          )
+
+          expect(result.status).toBe(status)
+          expect(fetchMock).toHaveBeenCalledTimes(1)
+          expect(cloneSpy).not.toHaveBeenCalled()
+          expect(result.bodyUsed).toBe(false)
+          expect(await result.text()).toBe(rawBody)
+        },
+      )
+    },
+  )
+
+  test.each([
+    { label: "plain text", mode: "text", expectedBody: BELONG_MESSAGE },
+    { label: "empty body", mode: "empty", expectedBody: "" },
+    {
+      label: "malformed JSON",
+      mode: "malformed",
+      expectedBody: `{"error":{"message":"${BELONG_MESSAGE}"`,
+    },
+  ])(
+    "4xx non-JSON ($label) does not retry and preserves original response for forwarding",
+    async ({ mode, expectedBody }) => {
+      const before = countFor("/raw-error")
+      const response = await sendResponsesRequestWithReasoningReplay(
+        urlFor(`/raw-error?mode=${mode}`),
+        {
+          payload: strippablePayload(),
+          headers: {},
+          transportConfig,
+          reasoningReplayIdentity: `raw-${mode}`,
+        },
+      )
+
+      expect(response.status).toBe(401)
+      expect(countFor("/raw-error") - before).toBe(1)
+      expect(state.responsesReplayLearned.size).toBe(0)
+
+      const forwarded = await forwardErrorRequest(
+        new HTTPError("Failed to create responses", response),
+      )
+      expect(forwarded.status).toBe(401)
+      expect(forwarded.headers.get("x-request-id")).toBe("resp-raw-401")
+      expect(await forwarded.json()).toEqual({
+        error: { message: expectedBody, type: "error" },
+      })
+    },
+  )
+
+  test.each([
+    {
+      label: "stream inactivity timeout",
+      createError: () => new UpstreamStreamInactivityTimeoutError(2_000),
+      expectedStatus: 401,
+      expectedType: "upstream_timeout",
+      expectedMessage: "Upstream stream was inactive for 2000ms",
+    },
+    {
+      label: "transport failure",
+      createError: () => new Error("connection reset by peer"),
+      expectedStatus: 401,
+      expectedType: "error",
+      expectedMessage: "connection reset by peer",
+    },
+    {
+      label: "client abort",
+      createError: () => createAbortError("client cancelled"),
+      expectedStatus: 499,
+      expectedType: undefined,
+      expectedMessage: undefined,
+    },
+  ])(
+    "4xx pre-read $label throws HTTPError with cause and avoids re-reading",
+    async ({ createError, expectedStatus, expectedType, expectedMessage }) => {
+      const readError = createError()
+      const { response, getPullCount } = createFailingBodyResponse({
+        status: 401,
+        headers: {
+          "retry-after": "7",
+          "x-request-id": "resp-read-fail",
+        },
+        error: readError,
+      })
+
+      await withMockedFetch(
+        () => response,
+        async (fetchMock) => {
+          const error = await catchError(
+            sendResponsesRequestWithReasoningReplay(
+              "http://127.0.0.1/responses",
+              {
+                payload: strippablePayload(),
+                headers: {},
+                transportConfig,
+                reasoningReplayIdentity: "read-fail-session",
+              },
+            ),
+          )
+          expect(error).toBeInstanceOf(HTTPError)
+          const httpError = error as HTTPError
+          expect(httpError.response.status).toBe(401)
+          expect(httpError.response.headers.get("x-request-id")).toBe(
+            "resp-read-fail",
+          )
+          expect(httpError.cause).toBe(readError)
+          expect(fetchMock).toHaveBeenCalledTimes(1)
+          expect(state.responsesReplayLearned.size).toBe(0)
+
+          const pullsAfterThrow = getPullCount()
+          const textSpy = spyOn(httpError.response, "text")
+          const forwarded = await forwardErrorRequest(httpError)
+          expect(textSpy).not.toHaveBeenCalled()
+          expect(getPullCount()).toBe(pullsAfterThrow)
+          expect(forwarded.status).toBe(expectedStatus)
+          if (expectedType === undefined || expectedMessage === undefined) {
+            expect(await forwarded.text()).toBe("")
+            return
+          }
+          expect(forwarded.headers.get("retry-after")).toBe("7")
+          expect(forwarded.headers.get("x-request-id")).toBe("resp-read-fail")
+          const forwardedBody = (await forwarded.json()) as {
+            error: { type: string; message: string }
+          }
+          expect(forwardedBody.error.type).toBe(expectedType)
+          expect(forwardedBody.error.message).toContain(expectedMessage)
+          expect(forwardedBody.error.message).not.toContain(
+            PARTIAL_ERROR_BODY_MARKER,
+          )
+        },
+      )
+    },
+  )
 })
 
 describe("reasoning replay learning cache", () => {

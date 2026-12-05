@@ -7,6 +7,11 @@ import {
   type AutoSessionSource,
 } from "~/lib/auto-session"
 import { state } from "~/lib/state"
+import {
+  createHttpErrorWithCause,
+  extractErrorMessage,
+  readErrorBodyJson,
+} from "~/services/copilot/error-body"
 
 interface RequestContext {
   authorizationToken: string
@@ -49,21 +54,8 @@ const isTokenRejectionStatus = (status: number): boolean =>
 
 export const getResponseErrorMessage = async (
   response: Response,
-): Promise<string | undefined> => {
-  try {
-    const parsed: unknown = JSON.parse(await response.clone().text())
-    if (typeof parsed !== "object" || parsed === null || !("error" in parsed)) {
-      return undefined
-    }
-    const error = parsed.error
-    if (typeof error !== "object" || error === null || !("message" in error)) {
-      return undefined
-    }
-    return typeof error.message === "string" ? error.message : undefined
-  } catch {
-    return undefined
-  }
-}
+): Promise<string | undefined> =>
+  extractErrorMessage(await readErrorBodyJson(response))
 
 export const attachAutoSessionToken = async (
   headers: Record<string, string>,
@@ -92,6 +84,78 @@ export const attachAutoSessionToken = async (
   }
 }
 
+const isSessionTokenErrorMessage = (
+  errorMessage: string | undefined,
+): boolean =>
+  errorMessage !== undefined
+  && /(?:session[\s_-]*token|copilot[\s_-]*session)/i.test(errorMessage)
+  && /(?:invalid|expired|rejected|mismatch|not valid|not accepted)/i.test(
+    errorMessage,
+  )
+
+const shouldRetryTokenRejection = async (
+  response: Response,
+): Promise<boolean> => {
+  let errorMessage: string | undefined
+  try {
+    errorMessage = await getResponseErrorMessage(response)
+  } catch (readError) {
+    throw createHttpErrorWithCause({
+      message: "Upstream request failed",
+      response,
+      cause: readError,
+    })
+  }
+  if (errorMessage?.toLowerCase().includes("belong")) return false
+  if (response.status === 400) {
+    return isSessionTokenErrorMessage(errorMessage)
+  }
+  return true
+}
+
+interface AdvanceAutoSessionOptions {
+  headers: Record<string, string>
+  context: RequestContext
+  selection: AutoSessionSelection
+  excludedSources: Set<AutoSessionSource>
+  model: string
+  endpoint: string
+  status: number
+}
+
+const advanceAutoSessionSelection = async ({
+  headers,
+  context,
+  selection,
+  excludedSources,
+  model,
+  endpoint,
+  status,
+}: AdvanceAutoSessionOptions): Promise<AutoSessionSelection | undefined> => {
+  excludedSources.add(selection.source)
+  if (getSelectionAuthToken(headers, context)) {
+    invalidateAutoSessionPairing(model, selection.sessionToken)
+  }
+  consola.info(
+    `[auto-session] rejected model=${JSON.stringify(model)} endpoint=${JSON.stringify(endpoint)} source=${selection.source} expected_discount=${selection.expectedDiscount}% reason=http_${status}`,
+  )
+  delete headers["Copilot-Session-Token"]
+  context.selection = undefined
+  const nextSelection = await getAutoSessionForModel({
+    model,
+    endpoint,
+    authToken: getSelectionAuthToken(headers, context),
+    excludedSources,
+    waitForDiscovery: false,
+  })
+  if (!nextSelection || !getSelectionAuthToken(headers, context)) {
+    return undefined
+  }
+  headers["Copilot-Session-Token"] = nextSelection.sessionToken
+  context.selection = nextSelection
+  return nextSelection
+}
+
 // Each HTTP chain tries a source at most once; connection-bound errors remain
 // the caller's compatibility retry, and background discovery never blocks fallback.
 export const retryAfterAutoSessionTokenRejection = async (
@@ -112,41 +176,16 @@ export const retryAfterAutoSessionTokenRejection = async (
     && headers["Copilot-Session-Token"] === selection.sessionToken
     && isTokenRejectionStatus(response.status)
   ) {
-    const errorMessage = await getResponseErrorMessage(response)
-    if (errorMessage?.toLowerCase().includes("belong")) return response
-    if (
-      response.status === 400
-      && !(
-        errorMessage !== undefined
-        && /(?:session[\s_-]*token|copilot[\s_-]*session)/i.test(errorMessage)
-        && /(?:invalid|expired|rejected|mismatch|not valid|not accepted)/i.test(
-          errorMessage,
-        )
-      )
-    )
-      return response
-
-    excludedSources.add(selection.source)
-    if (getSelectionAuthToken(headers, context)) {
-      invalidateAutoSessionPairing(model, selection.sessionToken)
-    }
-    consola.info(
-      `[auto-session] rejected model=${JSON.stringify(model)} endpoint=${JSON.stringify(endpoint)} source=${selection.source} expected_discount=${selection.expectedDiscount}% reason=http_${response.status}`,
-    )
-    delete headers["Copilot-Session-Token"]
-    context.selection = undefined
-    selection = await getAutoSessionForModel({
+    if (!(await shouldRetryTokenRejection(response))) return response
+    selection = await advanceAutoSessionSelection({
+      headers,
+      context,
+      selection,
+      excludedSources,
       model,
       endpoint,
-      authToken: getSelectionAuthToken(headers, context),
-      excludedSources,
-      waitForDiscovery: false,
+      status: response.status,
     })
-    selection = getSelectionAuthToken(headers, context) ? selection : undefined
-    if (selection) {
-      headers["Copilot-Session-Token"] = selection.sessionToken
-      context.selection = selection
-    }
     response = await retry()
   }
   return response

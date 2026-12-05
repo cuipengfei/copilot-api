@@ -43,17 +43,16 @@ import { createWebSocketUrl } from "~/services/responses-websocket"
 import { createContinuableResponsesWebSocketStream } from "~/services/responses-websocket-continuation"
 import {
   captureStreamResponseModel,
-  scheduleFeedbackEvents,
-  schedulePostResponseEvents,
   trackRequestSent,
   trackResponseError,
-  trackResponseSuccess,
-  trackPanelRequest,
-  trackGhostTextShown,
 } from "~/services/telemetry/telemetry"
 
 import { attachAutoSessionToken } from "~/services/copilot/auto-session-retry"
 import { sendResponsesRequestWithReasoningReplay } from "~/services/copilot/responses-compat"
+import {
+  emitCopilotResponseSuccessTelemetry,
+  type CopilotResponseSuccessTelemetry,
+} from "~/services/copilot/response-success-telemetry"
 import type { CopilotUsage } from "~/lib/token-usage"
 
 export type { CopilotUsage }
@@ -126,21 +125,7 @@ export const createResponses = async (
   })
   trackRequestSent({ context: telemetryContext, modelCallId })
 
-  // service_tier is not supported by github copilot
-  payload.service_tier = undefined
-  let upstreamPayload = omitUnsupportedCopilotInclude(payload)
-  const maxOutputTokens = upstreamPayload.max_output_tokens
-  if (
-    typeof maxOutputTokens === "number"
-    && Number.isInteger(maxOutputTokens)
-    && maxOutputTokens > 0
-    && maxOutputTokens < COPILOT_RESPONSES_MIN_OUTPUT_TOKENS
-  ) {
-    upstreamPayload = {
-      ...upstreamPayload,
-      max_output_tokens: COPILOT_RESPONSES_MIN_OUTPUT_TOKENS,
-    }
-  }
+  const upstreamPayload = normalizeResponsesUpstreamPayload(payload)
 
   consola.debug(`<-- model: ${payload.model}`)
 
@@ -180,6 +165,27 @@ export const createResponses = async (
   })
 }
 
+const normalizeResponsesUpstreamPayload = (
+  payload: ResponsesPayload,
+): ResponsesPayload => {
+  // service_tier is not supported by github copilot
+  payload.service_tier = undefined
+  const upstreamPayload = omitUnsupportedCopilotInclude(payload)
+  const maxOutputTokens = upstreamPayload.max_output_tokens
+  if (
+    typeof maxOutputTokens === "number"
+    && Number.isInteger(maxOutputTokens)
+    && maxOutputTokens > 0
+    && maxOutputTokens < COPILOT_RESPONSES_MIN_OUTPUT_TOKENS
+  ) {
+    return {
+      ...upstreamPayload,
+      max_output_tokens: COPILOT_RESPONSES_MIN_OUTPUT_TOKENS,
+    }
+  }
+  return upstreamPayload
+}
+
 const omitUnsupportedCopilotInclude = (
   payload: ResponsesPayload,
 ): ResponsesPayload => {
@@ -210,6 +216,60 @@ interface ResponsesHttpContext {
   reasoningReplayIdentity?: string
 }
 
+interface ResponsesErrorTelemetryMeta {
+  model: string
+  start: number
+  modelCallId: string
+  telemetryContext: TelemetryRequestContext
+}
+
+const recordResponsesError = (
+  errorResponse: Response,
+  { model, start, modelCallId, telemetryContext }: ResponsesErrorTelemetryMeta,
+): void => {
+  Object.assign(
+    telemetryContext,
+    extractUpstreamTelemetryHeaders(errorResponse.headers),
+  )
+  consola.error("Failed to create responses", errorResponse)
+  trackResponseError({
+    apiType: "responses",
+    model,
+    durationMs: Date.now() - start,
+    statusCode: errorResponse.status,
+    requestId: telemetryContext.requestId,
+    modelCallId,
+    sampled: telemetryContext.sampled,
+    conversationId: telemetryContext.conversationId,
+    gitHubRequestId: telemetryContext.gitHubRequestId,
+    copilotServiceRequestId: telemetryContext.copilotServiceRequestId,
+    gitHubCopilotRequestTe: telemetryContext.gitHubCopilotRequestTe,
+  })
+}
+
+const createResponsesHttpStream = async function* (
+  response: Response,
+  telemetry: CopilotResponseSuccessTelemetry,
+) {
+  try {
+    for await (const chunk of createResponsesSafeStream(
+      createResponsesHttpEventStream(response),
+    )) {
+      captureStreamResponseModel({
+        context: telemetry.telemetryContext,
+        chunk,
+        apiType: "responses",
+      })
+      yield chunk
+    }
+  } finally {
+    emitCopilotResponseSuccessTelemetry(telemetry, {
+      finishReason: "stream",
+      modelInvoked: telemetry.telemetryContext.modelInvoked,
+    })
+  }
+}
+
 const createHttpResponses = async (
   payload: ResponsesPayload,
   headers: Record<string, string>,
@@ -225,91 +285,51 @@ const createHttpResponses = async (
   await attachAutoSessionToken(headers, payload.model, "/responses")
   const url = `${copilotBaseUrl(state)}/responses`
   const transportConfig = getUpstreamTransportConfig()
-  const response = await sendResponsesRequestWithReasoningReplay(url, {
-    payload,
-    headers,
-    clientSignal,
-    transportConfig,
-    reasoningReplayIdentity,
-  })
+  const errorTelemetry: ResponsesErrorTelemetryMeta = {
+    model: payload.model,
+    start,
+    modelCallId,
+    telemetryContext,
+  }
+
+  let response: Response
+  try {
+    response = await sendResponsesRequestWithReasoningReplay(url, {
+      payload,
+      headers,
+      clientSignal,
+      transportConfig,
+      reasoningReplayIdentity,
+    })
+  } catch (error) {
+    if (error instanceof HTTPError) {
+      recordResponsesError(error.response, errorTelemetry)
+    }
+    throw error
+  }
   Object.assign(
     telemetryContext,
     extractUpstreamTelemetryHeaders(response.headers),
   )
 
   if (!response.ok) {
-    consola.error("Failed to create responses", response)
-    trackResponseError({
-      apiType: "responses",
-      model: payload.model,
-      durationMs: Date.now() - start,
-      statusCode: response.status,
-      requestId: telemetryContext.requestId,
-      modelCallId,
-      sampled: telemetryContext.sampled,
-      conversationId: telemetryContext.conversationId,
-      gitHubRequestId: telemetryContext.gitHubRequestId,
-      copilotServiceRequestId: telemetryContext.copilotServiceRequestId,
-      gitHubCopilotRequestTe: telemetryContext.gitHubCopilotRequestTe,
-    })
+    recordResponsesError(response, errorTelemetry)
     throw new HTTPError("Failed to create responses", response)
   }
 
-  const timeSinceIssuedMs = Date.now() - start
-  const emitResponsesSuccessTelemetry = (options: {
-    finishReason: string
-    promptTokens?: number
-    completionTokens?: number
-    bytesReceived?: number
-    modelInvoked?: string
-  }) => {
-    telemetryContext.modelInvoked = options.modelInvoked
-    trackPanelRequest(telemetryContext)
-    trackGhostTextShown(telemetryContext)
-    scheduleFeedbackEvents(telemetryContext)
-    schedulePostResponseEvents(telemetryContext)
-    trackResponseSuccess({
-      apiType: "responses",
-      model: payload.model,
-      durationMs: Date.now() - start,
-      timeToFirstToken: timeSinceIssuedMs,
-      requestId: telemetryContext.requestId,
-      finishReason: options.finishReason,
-      promptTokens: options.promptTokens,
-      completionTokens: options.completionTokens,
-      bytesReceived: options.bytesReceived,
-      modelInvoked: options.modelInvoked,
-      modelCallId,
-      sampled: telemetryContext.sampled,
-      conversationId: telemetryContext.conversationId,
-      gitHubRequestId: telemetryContext.gitHubRequestId,
-      copilotServiceRequestId: telemetryContext.copilotServiceRequestId,
-      gitHubCopilotRequestTe: telemetryContext.gitHubCopilotRequestTe,
-    })
+  const successTelemetry: CopilotResponseSuccessTelemetry = {
+    apiType: "responses",
+    ...errorTelemetry,
+    timeSinceIssuedMs: Date.now() - start,
   }
+  const premium = getPremiumInfoFromHeaders(response.headers)
 
   if (payload.stream) {
-    const stream = async function* () {
-      try {
-        for await (const chunk of createResponsesSafeStream(
-          createResponsesHttpEventStream(response),
-        )) {
-          captureStreamResponseModel({
-            context: telemetryContext,
-            chunk,
-            apiType: "responses",
-          })
-          yield chunk
-        }
-      } finally {
-        emitResponsesSuccessTelemetry({
-          finishReason: "stream",
-          modelInvoked: telemetryContext.modelInvoked,
-        })
-      }
-    }
     return attachResponseHeaders(
-      attachPremiumInfo(stream(), getPremiumInfoFromHeaders(response.headers)),
+      attachPremiumInfo(
+        createResponsesHttpStream(response, successTelemetry),
+        premium,
+      ),
       response.headers,
     )
   }
@@ -317,7 +337,7 @@ const createHttpResponses = async (
   const result = (await response.json()) as ResponsesResult
   const finishReason = result.incomplete_details?.reason ?? "stop"
   const serialized = JSON.stringify(result)
-  emitResponsesSuccessTelemetry({
+  emitCopilotResponseSuccessTelemetry(successTelemetry, {
     finishReason,
     promptTokens: result.usage?.input_tokens,
     completionTokens: result.usage?.output_tokens,
@@ -325,7 +345,7 @@ const createHttpResponses = async (
     modelInvoked: result.model,
   })
   return attachResponseHeaders(
-    attachPremiumInfo(result, getPremiumInfoFromHeaders(response.headers)),
+    attachPremiumInfo(result, premium),
     response.headers,
   )
 }

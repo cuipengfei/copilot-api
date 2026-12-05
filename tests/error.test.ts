@@ -1,17 +1,75 @@
-import { describe, expect, test } from "bun:test"
-import { Hono } from "hono"
+import { describe, expect, mock, test } from "bun:test"
 
 import {
-  forwardError,
   HTTPError,
   UpstreamHeadersTimeoutError,
   UpstreamStreamInactivityTimeoutError,
 } from "~/lib/http/error"
+import {
+  createAbortError,
+  forwardErrorRequest as forward,
+} from "./fixtures/error-body-response"
 
-const forward = (error: unknown, signal?: AbortSignal) => {
-  const app = new Hono()
-  app.get("/", (c) => forwardError(c, error))
-  return app.request("/", { signal })
+interface StructuredErrorBody {
+  error: {
+    type: string
+    message: string
+  }
+}
+
+const encoder = new TextEncoder()
+const PARTIAL_ERROR_BODY = '{"error":{"message":"partial-upstream-body'
+const UNREAD_ERROR_BODY =
+  '{"error":{"type":"unexpected_read","message":"should not be read"}}'
+
+const createFailingBodyResponse = ({
+  status,
+  headers,
+  error,
+  partialBody = PARTIAL_ERROR_BODY,
+}: {
+  status: number
+  headers?: Record<string, string>
+  error: Error
+  partialBody?: string
+}) => {
+  let sentPartial = false
+  const body = new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        if (!sentPartial && partialBody.length > 0) {
+          sentPartial = true
+          controller.enqueue(encoder.encode(partialBody))
+          return
+        }
+        controller.error(error)
+      },
+    },
+    { highWaterMark: 0 },
+  )
+  return new Response(body, { status, headers })
+}
+
+const createUnreadBodyResponse = ({
+  status,
+  headers,
+  onRead,
+}: {
+  status: number
+  headers?: Record<string, string>
+  onRead: () => void
+}) => {
+  const body = new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        onRead()
+        controller.enqueue(encoder.encode(UNREAD_ERROR_BODY))
+        controller.close()
+      },
+    },
+    { highWaterMark: 0 },
+  )
+  return new Response(body, { status, headers })
 }
 
 const forwardHttp = (response: Response) =>
@@ -156,5 +214,321 @@ describe("upstream error forwarding", () => {
     expect(await response.json()).toEqual({
       error: { message: "Unexpected failure", type: "error" },
     })
+  })
+
+  test("preserves 429 x-* headers and strips private headers", async () => {
+    const body = {
+      error: { type: "rate_limit_error", message: "Too many requests" },
+    }
+    const response = await forwardHttp(
+      Response.json(body, {
+        status: 429,
+        headers: {
+          "retry-after": "12",
+          "x-request-id": "req-429",
+          "x-ratelimit-remaining": "0",
+          "set-cookie": "private=value",
+          "www-authenticate": "Bearer realm=upstream",
+        },
+      }),
+    )
+
+    expect(response.status).toBe(429)
+    expect(response.headers.get("retry-after")).toBe("12")
+    expect(response.headers.get("x-request-id")).toBe("req-429")
+    expect(response.headers.get("x-ratelimit-remaining")).toBe("0")
+    expect(response.headers.get("set-cookie")).toBeNull()
+    expect(response.headers.get("www-authenticate")).toBeNull()
+    expect(await response.json()).toEqual(body)
+  })
+
+  test.each([
+    {
+      label: "429 stream inactivity timeout",
+      status: 429,
+      readError: new UpstreamStreamInactivityTimeoutError(2_000),
+      expectedType: "upstream_timeout",
+      expectedMessage: "Upstream stream was inactive for 2000ms",
+    },
+    {
+      label: "400 stream inactivity timeout",
+      status: 400,
+      readError: new UpstreamStreamInactivityTimeoutError(2_000),
+      expectedType: "upstream_timeout",
+      expectedMessage: "Upstream stream was inactive for 2000ms",
+    },
+    {
+      label: "500 stream inactivity timeout",
+      status: 500,
+      readError: new UpstreamStreamInactivityTimeoutError(2_000),
+      expectedType: "upstream_timeout",
+      expectedMessage: "Upstream stream was inactive for 2000ms",
+    },
+    {
+      label: "429 headers timeout",
+      status: 429,
+      readError: new UpstreamHeadersTimeoutError(1_000),
+      expectedType: "upstream_timeout",
+      expectedMessage: "Upstream did not return headers within 1000ms",
+    },
+    {
+      label: "400 transport error",
+      status: 400,
+      readError: new Error("socket hang up"),
+      expectedType: "error",
+      expectedMessage: "socket hang up",
+    },
+    {
+      label: "429 transport error",
+      status: 429,
+      readError: new Error("socket hang up"),
+      expectedType: "error",
+      expectedMessage: "socket hang up",
+    },
+    {
+      label: "500 transport error",
+      status: 500,
+      readError: new Error("socket hang up"),
+      expectedType: "error",
+      expectedMessage: "socket hang up",
+    },
+  ])(
+    "preserves status, headers, and classification on body failure ($label)",
+    async ({ status, readError, expectedType, expectedMessage }) => {
+      const response = await forwardHttp(
+        createFailingBodyResponse({
+          status,
+          headers: {
+            "retry-after": "12",
+            "x-request-id": "req-body-fail",
+            "x-oai-request-id": "oai-body-fail",
+            "x-ratelimit-remaining": "0",
+            "set-cookie": "private=value",
+          },
+          error: readError,
+        }),
+      )
+
+      expect(response.status).toBe(status)
+      expect(response.headers.get("retry-after")).toBe("12")
+      expect(response.headers.get("x-request-id")).toBe("req-body-fail")
+      expect(response.headers.get("x-oai-request-id")).toBe("oai-body-fail")
+      expect(response.headers.get("set-cookie")).toBeNull()
+      if (status === 429) {
+        expect(response.headers.get("x-ratelimit-remaining")).toBe("0")
+      } else {
+        expect(response.headers.get("x-ratelimit-remaining")).toBeNull()
+      }
+
+      const body = (await response.json()) as StructuredErrorBody
+      expect(body).toEqual({
+        error: {
+          type: expectedType,
+          message: body.error.message,
+        },
+      })
+      expect(body.error.message).toContain(expectedMessage)
+      expect(body.error.message).not.toContain("partial-upstream-body")
+    },
+  )
+
+  test("returns 499 on pre-aborted client signal for HTTPError", async () => {
+    const controller = new AbortController()
+    controller.abort()
+    const onRead = mock(() => {})
+    const upstreamResponse = createUnreadBodyResponse({
+      status: 429,
+      headers: { "retry-after": "15" },
+      onRead,
+    })
+
+    const response = await forward(
+      new HTTPError("Upstream request failed", upstreamResponse),
+      controller.signal,
+    )
+
+    expect(response.status).toBe(499)
+    expect(response.statusText).toBe("Client Closed Request")
+    expect(await response.text()).toBe("")
+    expect(onRead).not.toHaveBeenCalled()
+    expect(upstreamResponse.bodyUsed).toBe(false)
+  })
+
+  test("returns 499 when client aborts while reading error body", async () => {
+    const controller = new AbortController()
+    let sentPartial = false
+    const upstreamResponse = new Response(
+      new ReadableStream<Uint8Array>(
+        {
+          pull(streamController) {
+            if (!sentPartial) {
+              sentPartial = true
+              streamController.enqueue(encoder.encode(PARTIAL_ERROR_BODY))
+              return
+            }
+            controller.abort()
+            streamController.error(new Error("stream closed after abort"))
+          },
+        },
+        { highWaterMark: 0 },
+      ),
+      {
+        status: 429,
+        headers: {
+          "retry-after": "15",
+          "x-request-id": "req-abort-mid-body",
+        },
+      },
+    )
+
+    const response = await forward(
+      new HTTPError("Upstream request failed", upstreamResponse),
+      controller.signal,
+    )
+
+    expect(response.status).toBe(499)
+    expect(response.statusText).toBe("Client Closed Request")
+    expect(await response.text()).toBe("")
+  })
+
+  test("returns 499 when reading error body throws AbortError", async () => {
+    const response = await forwardHttp(
+      createFailingBodyResponse({
+        status: 400,
+        headers: { "x-request-id": "req-abort-error" },
+        error: createAbortError("Body read aborted"),
+      }),
+    )
+
+    expect(response.status).toBe(499)
+    expect(response.statusText).toBe("Client Closed Request")
+    expect(await response.text()).toBe("")
+  })
+
+  test.each([
+    {
+      label: "429 stream inactivity timeout cause",
+      status: 429,
+      readError: new UpstreamStreamInactivityTimeoutError(3_000),
+      expectedType: "upstream_timeout",
+      expectedMessage: "Upstream stream was inactive for 3000ms",
+    },
+    {
+      label: "429 headers timeout cause",
+      status: 429,
+      readError: new UpstreamHeadersTimeoutError(1_000),
+      expectedType: "upstream_timeout",
+      expectedMessage: "Upstream did not return headers within 1000ms",
+    },
+    {
+      label: "400 transport error cause",
+      status: 400,
+      readError: new Error("connection reset by peer"),
+      expectedType: "error",
+      expectedMessage: "connection reset by peer",
+    },
+  ])(
+    "classifies pre-attached cause without reading body ($label)",
+    async ({ status, readError, expectedType, expectedMessage }) => {
+      const onRead = mock(() => {})
+      const upstreamResponse = createUnreadBodyResponse({
+        status,
+        headers: {
+          "retry-after": "20",
+          "x-request-id": "req-cause",
+          "x-oai-request-id": "oai-cause",
+          "x-ratelimit-remaining": "0",
+          "set-cookie": "private=value",
+        },
+        onRead,
+      })
+      const error = Object.assign(
+        new HTTPError("Upstream request failed", upstreamResponse),
+        { cause: readError },
+      )
+
+      const response = await forward(error)
+
+      expect(response.status).toBe(status)
+      expect(response.headers.get("retry-after")).toBe("20")
+      expect(response.headers.get("x-request-id")).toBe("req-cause")
+      expect(response.headers.get("x-oai-request-id")).toBe("oai-cause")
+      expect(response.headers.get("set-cookie")).toBeNull()
+      if (status === 429) {
+        expect(response.headers.get("x-ratelimit-remaining")).toBe("0")
+      } else {
+        expect(response.headers.get("x-ratelimit-remaining")).toBeNull()
+      }
+      expect(onRead).not.toHaveBeenCalled()
+      expect(upstreamResponse.bodyUsed).toBe(false)
+
+      const body = (await response.json()) as StructuredErrorBody
+      expect(body).toEqual({
+        error: {
+          type: expectedType,
+          message: body.error.message,
+        },
+      })
+      expect(body.error.message).toContain(expectedMessage)
+      expect(body.error.message).not.toContain("should not be read")
+    },
+  )
+
+  test("includes string cause reason without reading body", async () => {
+    let readCount = 0
+    const readError = "socket reset while reading upstream error body"
+    const upstreamResponse = createUnreadBodyResponse({
+      status: 429,
+      headers: {
+        "retry-after": "20",
+        "x-request-id": "req-cause-string",
+      },
+      onRead: () => {
+        readCount += 1
+      },
+    })
+    const error = Object.assign(
+      new HTTPError("Upstream request failed", upstreamResponse),
+      { cause: readError },
+    )
+
+    const response = await forward(error)
+
+    expect(response.status).toBe(429)
+    expect(response.headers.get("retry-after")).toBe("20")
+    expect(response.headers.get("x-request-id")).toBe("req-cause-string")
+    expect(readCount).toBe(0)
+
+    const body = (await response.json()) as StructuredErrorBody
+    expect(body).toEqual({
+      error: {
+        type: "error",
+        message: body.error.message,
+      },
+    })
+    expect(body.error.message).toContain("Failed to read upstream error body")
+    expect(body.error.message).toContain(readError)
+    expect(body.error.message).not.toContain("should not be read")
+  })
+
+  test("returns 499 for pre-attached AbortError without read", async () => {
+    const onRead = mock(() => {})
+    const upstreamResponse = createUnreadBodyResponse({
+      status: 400,
+      headers: { "x-request-id": "req-cause-abort" },
+      onRead,
+    })
+    const error = Object.assign(
+      new HTTPError("Upstream request failed", upstreamResponse),
+      { cause: createAbortError("Pre-read aborted") },
+    )
+
+    const response = await forward(error)
+
+    expect(response.status).toBe(499)
+    expect(response.statusText).toBe("Client Closed Request")
+    expect(await response.text()).toBe("")
+    expect(onRead).not.toHaveBeenCalled()
+    expect(upstreamResponse.bodyUsed).toBe(false)
   })
 })

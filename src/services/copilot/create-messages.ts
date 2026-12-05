@@ -1,20 +1,15 @@
 import consola from "consola"
-import { events } from "fetch-event-stream"
 import { randomUUID } from "node:crypto"
 
 import type {
   AnthropicMessagesPayload,
   AnthropicResponse,
 } from "~/lib/types/anthropic"
+import type { TelemetryRequestContext } from "~/services/telemetry/types"
 
 import {
   trackRequestSent,
-  trackResponseSuccess,
   trackResponseError,
-  scheduleFeedbackEvents,
-  schedulePostResponseEvents,
-  trackPanelRequest,
-  trackGhostTextShown,
   captureStreamResponseModel,
 } from "~/services/telemetry/telemetry"
 import {
@@ -23,7 +18,12 @@ import {
   prepareMessagesRequest,
   sendWithSignatureRetry,
   type CreateMessagesOptions,
+  type EnhancedMessagesPayload,
 } from "~/services/copilot/messages-compat"
+import {
+  emitCopilotResponseSuccessTelemetry,
+  type CopilotResponseSuccessTelemetry,
+} from "~/services/copilot/response-success-telemetry"
 
 import { copilotBaseUrl } from "~/lib/providers/api-config"
 import { logCopilotRateLimits } from "~/lib/providers/copilot-rate-limit"
@@ -36,11 +36,81 @@ import {
   createMockRequestContext,
   extractUpstreamTelemetryHeaders,
 } from "~/services/telemetry/mock-values"
+import { createResponsesHttpEventStream } from "~/services/responses-http"
 
-export type MessagesStream = ReturnType<typeof events>
+export type MessagesStream = ReturnType<typeof createResponsesHttpEventStream>
 export type CreateMessagesReturn = AnthropicResponse | MessagesStream
 
 export { getAnthropicEffortForModel }
+
+interface SendMessagesOptions {
+  headers: Record<string, string>
+  enhancedPayload: EnhancedMessagesPayload
+  clientSignal?: AbortSignal
+  model: string
+  start: number
+  requestId: string | undefined
+  modelCallId: string
+  telemetryContext: TelemetryRequestContext
+}
+
+const sendMessagesWithErrorTelemetry = async ({
+  headers,
+  enhancedPayload,
+  clientSignal,
+  model,
+  start,
+  requestId,
+  modelCallId,
+  telemetryContext,
+}: SendMessagesOptions): Promise<Response> => {
+  try {
+    return await sendWithSignatureRetry(
+      `${copilotBaseUrl(state)}/v1/messages`,
+      {
+        headers,
+        enhancedPayload,
+        clientSignal,
+      },
+    )
+  } catch (error) {
+    if (error instanceof HTTPError) {
+      trackResponseError({
+        model,
+        apiType: "messages",
+        durationMs: Date.now() - start,
+        statusCode: error.response.status,
+        requestId,
+        ...extractUpstreamTelemetryHeaders(error.response.headers),
+        modelCallId,
+        sampled: telemetryContext.sampled,
+        conversationId: telemetryContext.conversationId,
+      })
+    }
+    throw error
+  }
+}
+
+const createMessagesStream = async function* (
+  result: Response,
+  telemetry: CopilotResponseSuccessTelemetry,
+) {
+  try {
+    for await (const chunk of createResponsesHttpEventStream(result)) {
+      captureStreamResponseModel({
+        context: telemetry.telemetryContext,
+        chunk,
+        apiType: "messages",
+      })
+      yield chunk
+    }
+  } finally {
+    emitCopilotResponseSuccessTelemetry(telemetry, {
+      finishReason: "stream",
+      modelInvoked: telemetry.telemetryContext.modelInvoked,
+    })
+  }
+}
 
 /**
  * Send Anthropic messages through Copilot's native /v1/messages endpoint.
@@ -88,32 +158,16 @@ export const createMessages = async (
   })
   setPluginRequestActualModel(payload.model)
 
-  let result: Response
-  try {
-    result = await sendWithSignatureRetry(
-      `${copilotBaseUrl(state)}/v1/messages`,
-      {
-        headers,
-        enhancedPayload,
-        clientSignal: options.clientSignal,
-      },
-    )
-  } catch (error) {
-    if (error instanceof HTTPError) {
-      trackResponseError({
-        model: payload.model,
-        apiType: "messages",
-        durationMs: Date.now() - start,
-        statusCode: error.response.status,
-        requestId,
-        ...extractUpstreamTelemetryHeaders(error.response.headers),
-        modelCallId,
-        sampled: telemetryContext.sampled,
-        conversationId: telemetryContext.conversationId,
-      })
-    }
-    throw error
-  }
+  const result = await sendMessagesWithErrorTelemetry({
+    headers,
+    enhancedPayload,
+    clientSignal: options.clientSignal,
+    model: payload.model,
+    start,
+    requestId,
+    modelCallId,
+    telemetryContext,
+  })
 
   const timeSinceIssuedMs = Date.now() - start
   logCopilotRateLimits(result.headers)
@@ -122,57 +176,22 @@ export const createMessages = async (
     telemetryContext,
     extractUpstreamTelemetryHeaders(result.headers),
   )
-  const emitMessagesSuccessTelemetry = (
-    options: { finishReason?: string; modelInvoked?: string } = {},
-  ) => {
-    telemetryContext.modelInvoked = options.modelInvoked
-    trackPanelRequest(telemetryContext)
-    trackGhostTextShown(telemetryContext)
-    scheduleFeedbackEvents(telemetryContext)
-    schedulePostResponseEvents(telemetryContext)
-    trackResponseSuccess({
-      model: payload.model,
-      apiType: "messages",
-      durationMs: Date.now() - start,
-      timeToFirstToken: timeSinceIssuedMs,
-      requestId: telemetryContext.requestId,
-      modelCallId,
-      sampled: telemetryContext.sampled,
-      conversationId: telemetryContext.conversationId,
-      gitHubRequestId: telemetryContext.gitHubRequestId,
-      copilotServiceRequestId: telemetryContext.copilotServiceRequestId,
-      gitHubCopilotRequestTe: telemetryContext.gitHubCopilotRequestTe,
-      modelInvoked: options.modelInvoked,
-      ...(options.finishReason !== undefined ?
-        { finishReason: options.finishReason }
-      : {}),
-    })
+  const telemetry: CopilotResponseSuccessTelemetry = {
+    apiType: "messages",
+    model: payload.model,
+    start,
+    timeSinceIssuedMs,
+    modelCallId,
+    telemetryContext,
   }
   const premium = getPremiumInfoFromHeaders(result.headers)
   if (payload.stream) {
-    const stream = (async function* () {
-      try {
-        for await (const chunk of events(result)) {
-          captureStreamResponseModel({
-            context: telemetryContext,
-            chunk,
-            apiType: "messages",
-          })
-          yield chunk
-        }
-      } finally {
-        emitMessagesSuccessTelemetry({
-          finishReason: "stream",
-          modelInvoked: telemetryContext.modelInvoked,
-        })
-      }
-    })()
     return attachResponseHeaders(
-      attachPremiumInfo(stream, premium),
+      attachPremiumInfo(createMessagesStream(result, telemetry), premium),
       result.headers,
     )
   }
   const json = (await result.json()) as AnthropicResponse
-  emitMessagesSuccessTelemetry({ modelInvoked: json.model })
+  emitCopilotResponseSuccessTelemetry(telemetry, { modelInvoked: json.model })
   return attachResponseHeaders(attachPremiumInfo(json, premium), result.headers)
 }

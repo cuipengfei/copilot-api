@@ -5,6 +5,7 @@ import {
   describe,
   expect,
   mock,
+  spyOn,
   test,
 } from "bun:test"
 import { createProbeCondition } from "../src/lib/auto-probe-prompts"
@@ -24,7 +25,10 @@ import {
   whenProbeSchedulerIdle,
 } from "../src/lib/auto-session"
 import { getConfig } from "../src/lib/config/config-store"
-import { HTTPError } from "../src/lib/http/error"
+import {
+  HTTPError,
+  UpstreamStreamInactivityTimeoutError,
+} from "../src/lib/http/error"
 import { requestContext } from "~/lib/http/request-context"
 import { state } from "../src/lib/state"
 import { attachAutoSessionToken } from "../src/services/copilot/auto-session-retry"
@@ -32,6 +36,14 @@ import { createChatCompletions } from "../src/services/copilot/create-chat-compl
 import { createMessages } from "../src/services/copilot/create-messages"
 import { createResponses } from "../src/services/copilot/create-responses"
 import type { AutoSelectionResponse } from "../src/services/copilot/get-auto-selection"
+import * as telemetryModule from "../src/services/telemetry/telemetry"
+import {
+  catchError,
+  createAbortError,
+  createFailingBodyResponse,
+  forwardErrorRequest,
+  PARTIAL_ERROR_BODY_MARKER,
+} from "./fixtures/error-body-response"
 
 const originalGithubToken = state.githubToken
 const originalTelemetryEnabled = state.copilotTelemetryEnabled
@@ -245,6 +257,66 @@ const createChatSuccess = (id: string) =>
 const createMessagesSuccess = (id: string) =>
   new Response(JSON.stringify({ id }), { status: 200 })
 
+type ChainKind = "responses" | "chat" | "messages"
+
+const chainMeta: Record<
+  ChainKind,
+  {
+    endpoint: string
+    apiType: telemetryModule.TelemetryApiType
+    success: (id: string) => Response
+    invoke: () => Promise<unknown>
+  }
+> = {
+  responses: {
+    endpoint: "/responses",
+    apiType: "responses",
+    success: createResponsesSuccess,
+    invoke: () =>
+      createResponses(createResponsesPayload, {
+        vision: false,
+        initiator: "user",
+      }),
+  },
+  chat: {
+    endpoint: "/chat/completions",
+    apiType: "chatCompletions",
+    success: createChatSuccess,
+    invoke: () => createChatCompletions(createChatPayload),
+  },
+  messages: {
+    endpoint: "/v1/messages",
+    apiType: "messages",
+    success: createMessagesSuccess,
+    invoke: () =>
+      createMessages(createMessagesPayload, undefined, { initiator: "user" }),
+  },
+}
+
+const readFailureCases = [
+  {
+    failureLabel: "stream inactivity timeout",
+    createError: () => new UpstreamStreamInactivityTimeoutError(2_000),
+    expectedStatus: 401,
+    expectedType: "upstream_timeout" as const,
+    expectedMessage: "Upstream stream was inactive for 2000ms",
+  },
+  {
+    failureLabel: "transport failure",
+    createError: () => new Error("socket hang up"),
+    expectedStatus: 401,
+    expectedType: "error" as const,
+    expectedMessage: "socket hang up",
+  },
+  {
+    failureLabel: "client abort",
+    createError: () => createAbortError("client cancelled"),
+    expectedStatus: 499,
+    expectedType: undefined,
+    expectedMessage: undefined,
+  },
+] as const
+
 beforeEach(() => {
   invalidateAutoSession()
   getConfig().autoDiscovery = undefined
@@ -305,6 +377,7 @@ beforeEach(() => {
 afterEach(async () => {
   getConfig().autoDiscovery = undefined
   invalidateAutoSession()
+  state.responsesReplayLearned.clear()
   await whenProbeSchedulerIdle()
   globalThis.fetch = originalFetch
   Object.assign(state, originalState)
@@ -1268,4 +1341,255 @@ describe("auto-session token injection across chains", () => {
       state.responsesReplayLearned.clear()
     }
   })
+
+  test.each([
+    { label: "empty body", body: "" },
+    {
+      label: "malformed JSON",
+      body: '{"error":{"message":"input item does not belong"',
+    },
+  ])(
+    "Responses 401 with $label still falls back Fusion -> Auto -> no token",
+    async ({ body }) => {
+      registerAutoSelection(
+        queuedAutoSelection("gpt-5.3-codex", "auto-fallback", ["/responses"]),
+        createProbeCondition({
+          source: "auto",
+          tier: "balance",
+          prompt: "hello",
+        }),
+      )
+      registerFusionSelection(
+        {
+          planVersion: "2" as const,
+          fusionPattern: "solo",
+          steps: [{ modelId: "gpt-5.3-codex" }],
+          sessionToken: "fusion-first",
+          expiresAt: Math.floor(Date.now() / 1000) + 3600,
+        },
+        createProbeCondition({
+          source: "fusion",
+          planVersion: "2",
+          fusionMode: "hydrafusion",
+          prompt: "hello",
+        }),
+      )
+      let attempts = 0
+      wireFetchMock(() =>
+        ++attempts < 3 ?
+          new Response(body, { status: 401 })
+        : createResponsesSuccess("resp-recovered"),
+      )
+
+      const result = await createResponses(createResponsesPayload, {
+        vision: false,
+        initiator: "user",
+      })
+      expect(result).toMatchObject({ id: "resp-recovered" })
+      expect(
+        getFinalCallSnapshots("/responses").map(([, init]) =>
+          getSessionHeader(init),
+        ),
+      ).toEqual(["fusion-first", "auto-fallback", undefined])
+    },
+  )
+
+  test.each(
+    (["responses", "chat", "messages"] as const).flatMap((chain) =>
+      [
+        { label: "empty body", body: "" },
+        {
+          label: "malformed JSON",
+          body: '{"error":{"message":"input item does not belong"',
+        },
+      ].map((entry) => ({ chain, ...entry })),
+    ),
+  )(
+    "$chain 401 with $label recovers via Auto -> no token fallback",
+    async ({ chain, body }) => {
+      const meta = chainMeta[chain]
+      registerAutoSelection(
+        queuedAutoSelection("gpt-5.3-codex", "session-stale", [meta.endpoint]),
+        createProbeCondition({
+          source: "auto",
+          tier: "balance",
+          prompt: "hello",
+        }),
+      )
+      let attempts = 0
+      wireFetchMock(() =>
+        ++attempts === 1 ?
+          new Response(body, { status: 401 })
+        : meta.success(`${chain}-recovered`),
+      )
+
+      expect(await meta.invoke()).toMatchObject({ id: `${chain}-recovered` })
+      expect(
+        getFinalCallSnapshots(meta.endpoint).map(([, init]) =>
+          getSessionHeader(init),
+        ),
+      ).toEqual(["session-stale", undefined])
+    },
+  )
+
+  test.each(
+    (["responses", "chat", "messages"] as const).flatMap((chain) =>
+      readFailureCases.map((failure) => ({ chain, ...failure })),
+    ),
+  )(
+    "$chain Auto Session 401 pre-read $failureLabel throws HTTPError with cause, keeps telemetry, and avoids re-reading",
+    async ({
+      chain,
+      createError,
+      expectedStatus,
+      expectedType,
+      expectedMessage,
+    }) => {
+      const meta = chainMeta[chain]
+      const trackErrorSpy = spyOn(
+        telemetryModule,
+        "trackResponseError",
+      ).mockImplementation(() => {})
+      registerAutoSelection(
+        queuedAutoSelection("gpt-5.3-codex", "session-stale", [meta.endpoint]),
+        createProbeCondition({
+          source: "auto",
+          tier: "balance",
+          prompt: "hello",
+        }),
+      )
+      const readError = createError()
+      const { response: failingResponse, getPullCount } =
+        createFailingBodyResponse({
+          status: 401,
+          headers: {
+            "retry-after": "5",
+            "x-github-request-id": "gh-chain-read-fail",
+            "x-request-id": "req-chain-read-fail",
+          },
+          error: readError,
+        })
+      wireFetchMock(() => failingResponse)
+
+      const error = await catchError(meta.invoke())
+
+      expect(error).toBeInstanceOf(HTTPError)
+      const httpError = error as HTTPError
+      expect(httpError.response.status).toBe(401)
+      expect(httpError.response.headers.get("x-request-id")).toBe(
+        "req-chain-read-fail",
+      )
+      expect(httpError.cause).toBe(readError)
+      expect(
+        getFinalCallSnapshots(meta.endpoint).map(([, init]) =>
+          getSessionHeader(init),
+        ),
+      ).toEqual(["session-stale"])
+      expect(trackErrorSpy).toHaveBeenCalledTimes(1)
+      expect(trackErrorSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          apiType: meta.apiType,
+          model: "gpt-5.3-codex",
+          statusCode: 401,
+          gitHubRequestId: "gh-chain-read-fail",
+        }),
+      )
+
+      const pullsAfterThrow = getPullCount()
+      const textSpy = spyOn(httpError.response, "text")
+      const forwarded = await forwardErrorRequest(httpError)
+      expect(textSpy).not.toHaveBeenCalled()
+      expect(getPullCount()).toBe(pullsAfterThrow)
+      expect(forwarded.status).toBe(expectedStatus)
+      if (expectedType === undefined || expectedMessage === undefined) {
+        expect(await forwarded.text()).toBe("")
+        return
+      }
+      expect(forwarded.headers.get("retry-after")).toBe("5")
+      expect(forwarded.headers.get("x-request-id")).toBe("req-chain-read-fail")
+      const forwardedBody = (await forwarded.json()) as {
+        error: { type: string; message: string }
+      }
+      expect(forwardedBody.error.type).toBe(expectedType)
+      expect(forwardedBody.error.message).toContain(expectedMessage)
+      expect(forwardedBody.error.message).not.toContain(
+        PARTIAL_ERROR_BODY_MARKER,
+      )
+    },
+  )
+
+  test.each(readFailureCases)(
+    "createResponses reasoning replay 401 pre-read $failureLabel keeps error telemetry and cause",
+    async ({ createError, expectedStatus, expectedType, expectedMessage }) => {
+      const trackErrorSpy = spyOn(
+        telemetryModule,
+        "trackResponseError",
+      ).mockImplementation(() => {})
+      const readError = createError()
+      const { response: failingResponse, getPullCount } =
+        createFailingBodyResponse({
+          status: 401,
+          headers: {
+            "x-github-request-id": "gh-responses-compat-fail",
+            "x-request-id": "req-responses-compat-fail",
+          },
+          error: readError,
+        })
+      wireFetchMock(() => failingResponse)
+      const payload: ResponsesPayload = {
+        ...createResponsesPayload,
+        input: [
+          { role: "user", content: "hello" },
+          {
+            type: "reasoning",
+            id: "r-1",
+            summary: [],
+            encrypted_content: "enc-abc",
+          },
+        ],
+      }
+
+      const error = await catchError(
+        createResponses(payload, {
+          vision: false,
+          initiator: "user",
+          reasoningReplayIdentity: "telemetry-read-fail",
+        }),
+      )
+
+      expect(error).toBeInstanceOf(HTTPError)
+      const httpError = error as HTTPError
+      expect(httpError.response.status).toBe(401)
+      expect(httpError.cause).toBe(readError)
+      expect(getFinalCallSnapshots("/responses")).toHaveLength(1)
+      expect(trackErrorSpy).toHaveBeenCalledTimes(1)
+      expect(trackErrorSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          apiType: "responses",
+          model: "gpt-5.3-codex",
+          statusCode: 401,
+          gitHubRequestId: "gh-responses-compat-fail",
+        }),
+      )
+
+      const pullsAfterThrow = getPullCount()
+      const textSpy = spyOn(httpError.response, "text")
+      const forwarded = await forwardErrorRequest(httpError)
+      expect(textSpy).not.toHaveBeenCalled()
+      expect(getPullCount()).toBe(pullsAfterThrow)
+      expect(forwarded.status).toBe(expectedStatus)
+      if (expectedType === undefined || expectedMessage === undefined) {
+        expect(await forwarded.text()).toBe("")
+        return
+      }
+      const forwardedBody = (await forwarded.json()) as {
+        error: { type: string; message: string }
+      }
+      expect(forwardedBody.error.type).toBe(expectedType)
+      expect(forwardedBody.error.message).toContain(expectedMessage)
+      expect(forwardedBody.error.message).not.toContain(
+        PARTIAL_ERROR_BODY_MARKER,
+      )
+    },
+  )
 })

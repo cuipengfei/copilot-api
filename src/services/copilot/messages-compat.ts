@@ -21,6 +21,11 @@ import { resolveInitiatorWithSmartAgent } from "~/lib/smart-agent"
 import { state } from "~/lib/state"
 import { attachAutoSessionToken } from "~/services/copilot/auto-session-retry"
 import {
+  createHttpErrorWithCause,
+  isThinkingBlockError,
+  readErrorBodyJson,
+} from "~/services/copilot/error-body"
+import {
   sendCopilotRequest,
   type CopilotHttpRequestOptions,
 } from "~/services/copilot/request"
@@ -50,19 +55,6 @@ export interface PreparedMessagesRequest {
   enhancedPayload: EnhancedMessagesPayload
   adaptiveThinkingEnabled: boolean
   betaHeader: string | undefined
-}
-
-/**
- * Check if error response indicates a thinking block issue that can be
- * resolved by stripping thinking blocks and retrying.
- * Matches: invalid signature errors AND "thinking blocks cannot be modified" errors.
- */
-export const isThinkingBlockError = (errorBody: unknown): boolean => {
-  if (errorBody === null || errorBody === undefined) return false
-  const text =
-    typeof errorBody === "string" ? errorBody : JSON.stringify(errorBody)
-  const lower = text.toLowerCase()
-  return lower.includes("signature") || lower.includes("cannot be modified")
 }
 
 /**
@@ -414,49 +406,58 @@ export const sendWithSignatureRetry = async (
 
   if (response.ok) return response
 
-  const errorBody = await response
-    .clone()
-    .json()
-    .catch(() => null)
+  if (response.status === 400) {
+    let errorBody: unknown
+    try {
+      errorBody = await readErrorBodyJson(response)
+    } catch (readError) {
+      consola.error("Failed to create native messages", response.status)
+      throw createHttpErrorWithCause({
+        message: "Failed to create native messages",
+        response,
+        cause: readError,
+      })
+    }
 
-  if (response.status === 400 && isInvalidReasoningEffortError(errorBody)) {
-    const retryPayload = buildEffortRetryPayload(enhancedPayload, errorBody)
-    if (retryPayload) {
+    if (isInvalidReasoningEffortError(errorBody)) {
+      const retryPayload = buildEffortRetryPayload(enhancedPayload, errorBody)
+      if (retryPayload) {
+        const retryResponse = await sendCopilotRequest(url, {
+          ...requestOptions,
+          payload: retryPayload,
+        })
+        if (!retryResponse.ok) {
+          consola.error(
+            "Effort-downgrade retry also failed",
+            retryResponse.status,
+          )
+          throw new HTTPError(
+            "Failed to create native messages (after effort retry)",
+            retryResponse,
+          )
+        }
+        return retryResponse
+      }
+    }
+
+    if (isThinkingBlockError(errorBody)) {
+      consola.warn(
+        "Thinking block error detected, retrying with thinking blocks stripped",
+      )
+      const strippedPayload = stripThinkingBlocks(enhancedPayload)
       const retryResponse = await sendCopilotRequest(url, {
         ...requestOptions,
-        payload: retryPayload,
+        payload: strippedPayload,
       })
       if (!retryResponse.ok) {
-        consola.error(
-          "Effort-downgrade retry also failed",
-          retryResponse.status,
-        )
+        consola.error("Retry also failed", retryResponse.status)
         throw new HTTPError(
-          "Failed to create native messages (after effort retry)",
+          "Failed to create native messages (after retry)",
           retryResponse,
         )
       }
       return retryResponse
     }
-  }
-
-  if (response.status === 400 && isThinkingBlockError(errorBody)) {
-    consola.warn(
-      "Thinking block error detected, retrying with thinking blocks stripped",
-    )
-    const strippedPayload = stripThinkingBlocks(enhancedPayload)
-    const retryResponse = await sendCopilotRequest(url, {
-      ...requestOptions,
-      payload: strippedPayload,
-    })
-    if (!retryResponse.ok) {
-      consola.error("Retry also failed", retryResponse.status)
-      throw new HTTPError(
-        "Failed to create native messages (after retry)",
-        retryResponse,
-      )
-    }
-    return retryResponse
   }
 
   consola.error("Failed to create native messages", response.status)

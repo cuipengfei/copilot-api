@@ -1,16 +1,27 @@
-import { describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, mock, spyOn, test } from "bun:test"
 import type { Server } from "bun"
 
 import type { TelemetryRequestContext } from "~/services/telemetry/types"
 
 import type { ChatCompletionsPayload } from "../src/lib/types/chat-completions"
 
-import { HTTPError } from "../src/lib/http/error"
+import {
+  HTTPError,
+  UpstreamStreamInactivityTimeoutError,
+} from "../src/lib/http/error"
 import {
   ensureChatCompletionOkResponse,
   stripReasoningFields,
   type EnsureChatCompletionOkResponseOptions,
 } from "../src/services/copilot/chat-completions-compat"
+import * as telemetryModule from "../src/services/telemetry/telemetry"
+import {
+  createAbortError,
+  createFailingBodyResponse,
+  createUnreadBodyResponse,
+  forwardErrorRequest,
+  PARTIAL_ERROR_BODY_MARKER,
+} from "./fixtures/error-body-response"
 
 test("重试仅移除 assistant 的 reasoning 字段并保留工具调用", () => {
   const payload: ChatCompletionsPayload = {
@@ -60,6 +71,10 @@ test("没有 reasoning 字段的请求保持原有内容", () => {
 })
 
 describe("ensureChatCompletionOkResponse against local HTTP server", () => {
+  afterEach(() => {
+    mock.restore()
+  })
+
   const runWithServer = async (
     respond: (count: number) => Response,
     run: (url: string, bodies: Array<unknown>) => Promise<void>,
@@ -253,12 +268,80 @@ describe("ensureChatCompletionOkResponse against local HTTP server", () => {
     )
   })
 
-  test("非 JSON 的 400 错误保留响应原文且不重试", async () => {
+  test.each([429, 500])(
+    "HTTP %i 跳过 clone 与预读并保留错误遥测",
+    async (status) => {
+      const trackErrorSpy = spyOn(
+        telemetryModule,
+        "trackResponseError",
+      ).mockImplementation(() => {})
+      await runWithServer(
+        () => Response.json({ ok: true }),
+        async (url, bodies) => {
+          const rawBody = JSON.stringify({
+            error: { message: "thinking block signature invalid" },
+          })
+          const { response, getPullCount } = createUnreadBodyResponse({
+            status,
+            headers: {
+              "retry-after": "12",
+              "x-github-request-id": `gh-skip-${status}`,
+              "x-request-id": `req-skip-${status}`,
+            },
+            body: rawBody,
+          })
+          const cloneSpy = spyOn(response, "clone")
+          let error: unknown
+          try {
+            await ensureChatCompletionOkResponse({
+              url,
+              response,
+              ...makeOptions(reasoningPayload()),
+            })
+          } catch (caught) {
+            error = caught
+          }
+
+          expect(error).toBeInstanceOf(HTTPError)
+          const httpError = error as HTTPError
+          expect(httpError.message).toBe("Failed to create chat completions")
+          expect(httpError.response).toBe(response)
+          expect(httpError.cause).toBeUndefined()
+          expect(cloneSpy).not.toHaveBeenCalled()
+          expect(getPullCount()).toBe(0)
+          expect(response.bodyUsed).toBe(false)
+          expect(bodies).toHaveLength(0)
+          expect(trackErrorSpy).toHaveBeenCalledTimes(1)
+          expect(trackErrorSpy).toHaveBeenCalledWith(
+            expect.objectContaining({
+              apiType: "chatCompletions",
+              model: "local-model",
+              statusCode: status,
+              modelCallId: "test-call",
+              conversationId: "compat-conversation",
+              gitHubRequestId: `gh-skip-${status}`,
+            }),
+          )
+          expect(await response.text()).toBe(rawBody)
+        },
+      )
+    },
+  )
+
+  test.each([
+    { label: "plain text", body: "thinking block signature invalid" },
+    { label: "empty body", body: "" },
+    {
+      label: "malformed JSON",
+      body: '{"error":{"message":"thinking block signature invalid"',
+    },
+  ])("非 JSON 的 400 错误（$label）保留响应原文且不重试", async ({ body }) => {
     await runWithServer(
       () => Response.json({ ok: true }),
       async (url, bodies) => {
-        const response = new Response("thinking block signature invalid", {
+        const response = new Response(body, {
           status: 400,
+          headers: { "x-request-id": "req-non-json" },
         })
         let error: unknown
         try {
@@ -271,10 +354,117 @@ describe("ensureChatCompletionOkResponse against local HTTP server", () => {
           error = caught
         }
         expect(error).toBeInstanceOf(HTTPError)
-        expect((error as HTTPError).response).toBe(response)
-        expect(await response.text()).toBe("thinking block signature invalid")
+        const httpError = error as HTTPError
+        expect(httpError.response).toBe(response)
+        expect(httpError.cause).toBeUndefined()
         expect(bodies).toHaveLength(0)
+
+        const forwarded = await forwardErrorRequest(httpError)
+        expect(forwarded.status).toBe(400)
+        expect(forwarded.headers.get("x-request-id")).toBe("req-non-json")
+        expect(await forwarded.json()).toEqual({
+          error: { message: body, type: "error" },
+        })
       },
     )
   })
+
+  test.each([
+    {
+      label: "stream inactivity timeout",
+      createError: () => new UpstreamStreamInactivityTimeoutError(2_000),
+      expectedStatus: 400,
+      expectedType: "upstream_timeout",
+      expectedMessage: "Upstream stream was inactive for 2000ms",
+    },
+    {
+      label: "transport failure",
+      createError: () => new Error("socket hang up"),
+      expectedStatus: 400,
+      expectedType: "error",
+      expectedMessage: "socket hang up",
+    },
+    {
+      label: "client abort",
+      createError: () => createAbortError("client cancelled"),
+      expectedStatus: 499,
+      expectedType: undefined,
+      expectedMessage: undefined,
+    },
+  ])(
+    "400 预读遇到 $label 时抛带 cause 的 HTTPError、保留遥测且不二次读取",
+    async ({ createError, expectedStatus, expectedType, expectedMessage }) => {
+      const trackErrorSpy = spyOn(
+        telemetryModule,
+        "trackResponseError",
+      ).mockImplementation(() => {})
+      await runWithServer(
+        () => Response.json({ ok: true }),
+        async (url, bodies) => {
+          const readError = createError()
+          const { response, getPullCount } = createFailingBodyResponse({
+            status: 400,
+            headers: {
+              "retry-after": "9",
+              "x-github-request-id": "gh-chat-read-fail",
+              "x-request-id": "req-chat-read-fail",
+            },
+            error: readError,
+          })
+
+          let error: unknown
+          try {
+            await ensureChatCompletionOkResponse({
+              url,
+              response,
+              ...makeOptions(reasoningPayload()),
+            })
+          } catch (caught) {
+            error = caught
+          }
+
+          expect(error).toBeInstanceOf(HTTPError)
+          const httpError = error as HTTPError
+          expect(httpError.message).toBe("Failed to create chat completions")
+          expect(httpError.response).toBe(response)
+          expect(httpError.cause).toBe(readError)
+          expect(bodies).toHaveLength(0)
+          expect(trackErrorSpy).toHaveBeenCalledTimes(1)
+          expect(trackErrorSpy).toHaveBeenCalledWith(
+            expect.objectContaining({
+              apiType: "chatCompletions",
+              model: "local-model",
+              statusCode: 400,
+              modelCallId: "test-call",
+              conversationId: "compat-conversation",
+              gitHubRequestId: "gh-chat-read-fail",
+            }),
+          )
+
+          const pullsAfterThrow = getPullCount()
+          const textSpy = spyOn(response, "text")
+          const forwarded = await forwardErrorRequest(httpError)
+          expect(textSpy).not.toHaveBeenCalled()
+          expect(getPullCount()).toBe(pullsAfterThrow)
+          expect(forwarded.status).toBe(expectedStatus)
+          if (expectedType === undefined || expectedMessage === undefined) {
+            expect(await forwarded.text()).toBe("")
+            return
+          }
+          expect(forwarded.headers.get("retry-after")).toBe("9")
+          expect(forwarded.headers.get("x-request-id")).toBe(
+            "req-chat-read-fail",
+          )
+          const forwardedBody = (await forwarded.json()) as {
+            error: { type: string; message: string }
+          }
+          expect(forwardedBody.error.type).toBe(expectedType)
+          expect(forwardedBody.error.message).toContain(expectedMessage)
+          expect(forwardedBody.error.message).not.toContain(
+            PARTIAL_ERROR_BODY_MARKER,
+          )
+        },
+      )
+    },
+  )
 })

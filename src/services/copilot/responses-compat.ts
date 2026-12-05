@@ -11,7 +11,11 @@ import {
   normalizeResponsesInputForReplay,
 } from "~/routes/responses/utils"
 
-import { getResponseErrorMessage } from "~/services/copilot/auto-session-retry"
+import {
+  createHttpErrorWithCause,
+  extractErrorMessage,
+  readErrorBodyJson,
+} from "~/services/copilot/error-body"
 import {
   sendCopilotRequest,
   type CopilotHttpRequestOptions,
@@ -58,6 +62,16 @@ const getReasoningReplayCacheKey = (
     ])
   )
 
+const recordReasoningReplayLearned = (learnedKey: string | undefined): void => {
+  if (learnedKey === undefined) return
+  const learned = state.responsesReplayLearned
+  learned.add(learnedKey)
+  if (learned.size > REPLAY_CACHE_LIMIT) {
+    const oldest = learned.values().next().value
+    if (oldest !== undefined) learned.delete(oldest)
+  }
+}
+
 const prepareReasoningReplayRetry = async (
   url: string,
   response: Response,
@@ -65,33 +79,35 @@ const prepareReasoningReplayRetry = async (
   reasoningReplayIdentity: string | undefined,
 ): Promise<boolean> => {
   const { payload } = requestOptions
-  const errorMessage = await getResponseErrorMessage(response)
-  const shouldStripReasoningAndRetry =
-    response.status >= 400
-    && response.status < 500
-    && errorMessage?.toLowerCase().includes("belong") === true
-    && hasStrippableReasoningItem(payload)
+  if (
+    response.status < 400
+    || response.status >= 500
+    || !hasStrippableReasoningItem(payload)
+  ) {
+    return false
+  }
 
-  if (!shouldStripReasoningAndRetry) return false
+  let errorMessage: string | undefined
+  try {
+    errorMessage = extractErrorMessage(await readErrorBodyJson(response))
+  } catch (readError) {
+    throw createHttpErrorWithCause({
+      message: "Failed to create responses",
+      response,
+      cause: readError,
+    })
+  }
+
+  if (errorMessage?.toLowerCase().includes("belong") !== true) return false
 
   consola.warn(
     `drop thinking block, reason: upstream ${response.status} response mentions "belong" (instance-bound item ID); stripping reasoning.encrypted_content and retrying once`,
   )
   normalizeResponsesInputForReplay(payload)
   // 内层 auto-session 重试可能换掉令牌，学习时必须按发送后的当前 headers 重算
-  const learnedKey = getReasoningReplayCacheKey(
-    url,
-    requestOptions,
-    reasoningReplayIdentity,
+  recordReasoningReplayLearned(
+    getReasoningReplayCacheKey(url, requestOptions, reasoningReplayIdentity),
   )
-  if (learnedKey !== undefined) {
-    const learned = state.responsesReplayLearned
-    learned.add(learnedKey)
-    if (learned.size > REPLAY_CACHE_LIMIT) {
-      const oldest = learned.values().next().value
-      if (oldest !== undefined) learned.delete(oldest)
-    }
-  }
   return true
 }
 

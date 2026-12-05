@@ -1,5 +1,4 @@
 import consola from "consola"
-import { events } from "fetch-event-stream"
 import { randomUUID } from "node:crypto"
 
 import type { CompactType } from "~/lib/http/compact"
@@ -9,6 +8,7 @@ import type {
   ChatCompletionResponse,
   ChatCompletionsPayload,
 } from "~/lib/types/chat-completions"
+import type { TelemetryRequestContext } from "~/services/telemetry/types"
 
 import {
   copilotBaseUrl,
@@ -21,6 +21,7 @@ import {
   getUpstreamTransportConfig,
 } from "~/lib/config"
 import { logCopilotRateLimits } from "~/lib/providers/copilot-rate-limit"
+import { HTTPError } from "~/lib/http/error"
 import { attachPremiumInfo, getPremiumInfoFromHeaders } from "~/lib/logger"
 import { resolveSupportedReasoningEffort } from "~/lib/catalog/reasoning-effort"
 import { setPluginRequestActualModel } from "~/lib/http/request-context"
@@ -33,12 +34,8 @@ import {
 } from "~/services/telemetry/mock-values"
 import {
   captureStreamResponseModel,
-  scheduleFeedbackEvents,
-  schedulePostResponseEvents,
   trackRequestSent,
-  trackResponseSuccess,
-  trackPanelRequest,
-  trackGhostTextShown,
+  trackResponseError,
 } from "~/services/telemetry/telemetry"
 
 import { attachAutoSessionToken } from "~/services/copilot/auto-session-retry"
@@ -48,6 +45,11 @@ import {
   isCopilotGeminiModel,
 } from "~/services/copilot/context-cache"
 import { sendCopilotRequest } from "~/services/copilot/request"
+import {
+  emitCopilotResponseSuccessTelemetry,
+  type CopilotResponseSuccessTelemetry,
+} from "~/services/copilot/response-success-telemetry"
+import { createResponsesHttpEventStream } from "~/services/responses-http"
 
 export type { CopilotUsage } from "~/lib/token-usage"
 
@@ -68,43 +70,55 @@ export const resolveChatCompletionsReasoningEffort = (
   )
 }
 
-export const createChatCompletions = async (
-  payload: ChatCompletionsPayload,
-  options?: {
-    clientSignal?: AbortSignal
-    subagentMarker?: SubagentMarker | null
-    requestId?: string
-    sessionId?: string
-    compactType?: CompactType
-  },
-) => {
-  if (!state.copilotToken) throw new Error("Copilot token not found")
-  options?.clientSignal?.throwIfAborted()
+interface CreateChatCompletionsOptions {
+  clientSignal?: AbortSignal
+  subagentMarker?: SubagentMarker | null
+  requestId?: string
+  sessionId?: string
+  compactType?: CompactType
+}
 
-  const modelCallId = randomUUID()
+interface ChatTelemetryMeta {
+  model: string
+  start: number
+  requestId: string | undefined
+  modelCallId: string
+  telemetryContext: TelemetryRequestContext
+}
 
-  const enableVision = payload.messages.some(
-    (x) =>
-      typeof x.content !== "string"
-      && x.content?.some((x) => x.type === "image_url"),
+interface SendChatRequestOptions {
+  url: string
+  headers: Record<string, string>
+  payload: ChatCompletionsPayload
+  clientSignal?: AbortSignal
+  telemetry: ChatTelemetryMeta
+}
+
+const hasChatImageContent = (payload: ChatCompletionsPayload): boolean =>
+  payload.messages.some(
+    (msg) =>
+      typeof msg.content !== "string"
+      && msg.content?.some((part) => part.type === "image_url"),
   )
 
+const buildChatCompletionHeaders = async (
+  payload: ChatCompletionsPayload,
+  options?: CreateChatCompletionsOptions,
+): Promise<Record<string, string>> => {
+  const enableVision = hasChatImageContent(payload)
   // Agent/user check: only the last message determines initiator
   const lastMessage = payload.messages.at(-1)
   const isAgentCall =
     lastMessage !== undefined
     && ["assistant", "tool"].includes(lastMessage.role)
+  const { initiator } = await resolveInitiatorWithSmartAgent(
+    isAgentCall ? "agent" : "user",
+  )
 
-  // Determine x-initiator value
-  const dynamicInitiator = isAgentCall ? "agent" : "user"
-  const { initiator } = await resolveInitiatorWithSmartAgent(dynamicInitiator)
-
-  // Build headers and add x-initiator
   const headers: Record<string, string> = {
     ...copilotHeaders(state, options?.requestId, enableVision),
     "x-initiator": initiator,
   }
-
   if (options?.sessionId || options?.subagentMarker) {
     prepareInteractionHeaders(
       options.sessionId,
@@ -112,12 +126,127 @@ export const createChatCompletions = async (
       headers,
     )
   }
-
-  // Extract requestId from already-built headers (do NOT re-generate)
-  const requestId = headers["x-request-id"]
-
   prepareForCompact(headers, options?.compactType)
   await attachAutoSessionToken(headers, payload.model, "/chat/completions")
+  return headers
+}
+
+const prepareChatUpstreamPayload = (
+  payload: ChatCompletionsPayload,
+): ChatCompletionsPayload => {
+  const reasoningEffort = resolveChatCompletionsReasoningEffort(payload)
+  const upstreamPayload =
+    reasoningEffort === payload.reasoning_effort ?
+      payload
+    : { ...payload, reasoning_effort: reasoningEffort }
+  if (isCopilotGeminiModel(payload.model)) {
+    applyCopilotContextCache(upstreamPayload, "gemini")
+  }
+  return upstreamPayload
+}
+
+const sendChatCompletionRequest = async ({
+  url,
+  headers,
+  payload,
+  clientSignal,
+  telemetry,
+}: SendChatRequestOptions): Promise<Response> => {
+  let response: Response
+  try {
+    response = await sendCopilotRequest(url, {
+      headers,
+      payload,
+      clientSignal,
+      transportConfig: getUpstreamTransportConfig(),
+    })
+  } catch (error) {
+    if (error instanceof HTTPError) {
+      logCopilotRateLimits(error.response.headers)
+      consola.error("Failed to create chat completions", error.response.status)
+      trackResponseError({
+        model: telemetry.model,
+        durationMs: Date.now() - telemetry.start,
+        statusCode: error.response.status,
+        apiType: "chatCompletions",
+        requestId: telemetry.requestId,
+        ...extractUpstreamTelemetryHeaders(error.response.headers),
+        modelCallId: telemetry.modelCallId,
+        sampled: telemetry.telemetryContext.sampled,
+        conversationId: telemetry.telemetryContext.conversationId,
+      })
+    }
+    throw error
+  }
+  logCopilotRateLimits(response.headers)
+
+  return await ensureChatCompletionOkResponse({
+    url,
+    response,
+    payload,
+    headers,
+    start: telemetry.start,
+    requestId: telemetry.requestId,
+    modelCallId: telemetry.modelCallId,
+    telemetryContext: telemetry.telemetryContext,
+    clientSignal,
+  })
+}
+
+const createChatCompletionStream = async function* (
+  okResponse: Response,
+  telemetry: CopilotResponseSuccessTelemetry,
+) {
+  try {
+    for await (const chunk of createResponsesHttpEventStream(okResponse)) {
+      captureStreamResponseModel({
+        context: telemetry.telemetryContext,
+        chunk,
+        apiType: "chatCompletions",
+      })
+      yield chunk
+    }
+  } finally {
+    emitCopilotResponseSuccessTelemetry(telemetry, {
+      finishReason: "stream",
+      modelInvoked: telemetry.telemetryContext.modelInvoked,
+    })
+  }
+}
+
+const finalizeNonStreamingChatCompletion = async (
+  okResponse: Response,
+  telemetry: CopilotResponseSuccessTelemetry,
+) => {
+  const result = (await okResponse.json()) as
+    ChatCompletionResponse | ChatCompletionErrorResponse
+  const finishReason =
+    result.choices?.length ? result.choices[0].finish_reason : "stop"
+  emitCopilotResponseSuccessTelemetry(telemetry, {
+    finishReason,
+    modelInvoked: result.model,
+    promptTokens: result.usage?.prompt_tokens,
+    completionTokens: result.usage?.completion_tokens,
+    bytesReceived: JSON.stringify(result).length,
+  })
+  return attachResponseHeaders(
+    attachPremiumInfo(result, getPremiumInfoFromHeaders(okResponse.headers)),
+    okResponse.headers,
+  )
+}
+
+export const createChatCompletions = async (
+  payload: ChatCompletionsPayload,
+  options?: CreateChatCompletionsOptions,
+) => {
+  if (!state.copilotToken) throw new Error("Copilot token not found")
+  const clientSignal = options?.clientSignal
+  clientSignal?.throwIfAborted()
+
+  const modelCallId = randomUUID()
+  const headers = await buildChatCompletionHeaders(payload, options)
+  // Extract requestId from already-built headers (do NOT re-generate)
+  const requestId = headers["x-request-id"]
   const start = Date.now()
   const telemetryContext = createMockRequestContext({
     requestId,
@@ -130,32 +259,20 @@ export const createChatCompletions = async (
   const url = `${copilotBaseUrl(state)}/chat/completions`
   setPluginRequestActualModel(payload.model)
 
-  const reasoningEffort = resolveChatCompletionsReasoningEffort(payload)
-  const upstreamPayload =
-    reasoningEffort === payload.reasoning_effort ?
-      payload
-    : { ...payload, reasoning_effort: reasoningEffort }
-  if (isCopilotGeminiModel(payload.model)) {
-    applyCopilotContextCache(upstreamPayload, "gemini")
-  }
-  const response = await sendCopilotRequest(url, {
-    headers,
-    payload: upstreamPayload,
-    clientSignal: options?.clientSignal,
-    transportConfig: getUpstreamTransportConfig(),
-  })
-  logCopilotRateLimits(response.headers)
-
-  const okResponse = await ensureChatCompletionOkResponse({
-    url,
-    response,
-    payload: upstreamPayload,
-    headers,
+  const upstreamPayload = prepareChatUpstreamPayload(payload)
+  const telemetry: ChatTelemetryMeta = {
+    model: payload.model,
     start,
     requestId,
     modelCallId,
     telemetryContext,
-    clientSignal: options?.clientSignal,
+  }
+  const okResponse = await sendChatCompletionRequest({
+    url,
+    headers,
+    payload: upstreamPayload,
+    clientSignal,
+    telemetry,
   })
 
   const timeSinceIssuedMs = Date.now() - start
@@ -163,76 +280,23 @@ export const createChatCompletions = async (
     telemetryContext,
     extractUpstreamTelemetryHeaders(okResponse.headers),
   )
-  const emitCompletionSuccessTelemetry = (options: {
-    finishReason: string
-    modelInvoked?: string
-    promptTokens?: number
-    completionTokens?: number
-    bytesReceived?: number
-  }) => {
-    telemetryContext.modelInvoked = options.modelInvoked
-    trackPanelRequest(telemetryContext)
-    trackGhostTextShown(telemetryContext)
-    scheduleFeedbackEvents(telemetryContext)
-    schedulePostResponseEvents(telemetryContext)
-    trackResponseSuccess({
-      model: payload.model,
-      modelInvoked: options.modelInvoked,
-      apiType: "chatCompletions",
-      timeToFirstToken: timeSinceIssuedMs,
-      durationMs: Date.now() - start,
-      requestId: telemetryContext.requestId,
-      modelCallId,
-      finishReason: options.finishReason,
-      sampled: telemetryContext.sampled,
-      conversationId: telemetryContext.conversationId,
-      gitHubRequestId: telemetryContext.gitHubRequestId,
-      copilotServiceRequestId: telemetryContext.copilotServiceRequestId,
-      gitHubCopilotRequestTe: telemetryContext.gitHubCopilotRequestTe,
-      promptTokens: options.promptTokens,
-      completionTokens: options.completionTokens,
-      bytesReceived: options.bytesReceived,
-    })
+  const successTelemetry: CopilotResponseSuccessTelemetry = {
+    apiType: "chatCompletions",
+    model: payload.model,
+    start,
+    timeSinceIssuedMs,
+    modelCallId,
+    telemetryContext,
   }
-
-  const premium = getPremiumInfoFromHeaders(okResponse.headers)
   if (payload.stream) {
-    const stream = (async function* () {
-      try {
-        for await (const chunk of events(okResponse)) {
-          captureStreamResponseModel({
-            context: telemetryContext,
-            chunk,
-            apiType: "chatCompletions",
-          })
-          yield chunk
-        }
-      } finally {
-        emitCompletionSuccessTelemetry({
-          finishReason: "stream",
-          modelInvoked: telemetryContext.modelInvoked,
-        })
-      }
-    })()
     return attachResponseHeaders(
-      attachPremiumInfo(stream, premium),
+      attachPremiumInfo(
+        createChatCompletionStream(okResponse, successTelemetry),
+        getPremiumInfoFromHeaders(okResponse.headers),
+      ),
       okResponse.headers,
     )
   }
 
-  const result = (await okResponse.json()) as
-    ChatCompletionResponse | ChatCompletionErrorResponse
-  const finishReason =
-    result.choices?.length ? result.choices[0].finish_reason : "stop"
-  emitCompletionSuccessTelemetry({
-    finishReason,
-    modelInvoked: result.model,
-    promptTokens: result.usage?.prompt_tokens,
-    completionTokens: result.usage?.completion_tokens,
-    bytesReceived: JSON.stringify(result).length,
-  })
-  return attachResponseHeaders(
-    attachPremiumInfo(result, premium),
-    okResponse.headers,
-  )
+  return await finalizeNonStreamingChatCompletion(okResponse, successTelemetry)
 }

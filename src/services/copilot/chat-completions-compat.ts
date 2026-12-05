@@ -5,6 +5,11 @@ import type { TelemetryRequestContext } from "~/services/telemetry/types"
 
 import { getUpstreamTransportConfig } from "~/lib/config"
 import { HTTPError } from "~/lib/http/error"
+import {
+  createHttpErrorWithCause,
+  isThinkingBlockError,
+  readErrorBodyJson,
+} from "~/services/copilot/error-body"
 import { sendCopilotHttpRequest } from "~/services/copilot/request"
 import { extractUpstreamTelemetryHeaders } from "~/services/telemetry/mock-values"
 import { trackResponseError } from "~/services/telemetry/telemetry"
@@ -20,15 +25,6 @@ export interface EnsureChatCompletionOkResponseOptions {
   modelCallId: string
   telemetryContext: TelemetryRequestContext
   clientSignal?: AbortSignal
-}
-
-/** 匹配可重试的 thinking block 错误：签名无效或 thinking 被修改。 */
-export const isThinkingBlockError = (errorBody: unknown): boolean => {
-  if (errorBody === null || errorBody === undefined) return false
-  const text =
-    typeof errorBody === "string" ? errorBody : JSON.stringify(errorBody)
-  const lower = text.toLowerCase()
-  return lower.includes("signature") || lower.includes("cannot be modified")
 }
 
 /** 剥离 assistant 消息的 reasoning 字段，避免签名校验失败。 */
@@ -63,53 +59,57 @@ export const ensureChatCompletionOkResponse = async ({
 }: EnsureChatCompletionOkResponseOptions): Promise<Response> => {
   if (response.ok) return response
 
-  const errorBody = await response
-    .clone()
-    .json()
-    .catch(() => null)
-
-  if (response.status === 400 && isThinkingBlockError(errorBody)) {
-    consola.warn(
-      "Thinking block error detected, retrying with reasoning fields stripped",
-    )
-    const retryResponse = await sendCopilotHttpRequest(url, {
-      headers,
-      payload: stripReasoningFields(payload),
-      clientSignal,
-      transportConfig: getUpstreamTransportConfig(),
+  const recordChatError = (errorResponse: Response) => {
+    trackResponseError({
+      model: payload.model,
+      durationMs: Date.now() - start,
+      statusCode: errorResponse.status,
+      apiType: "chatCompletions",
+      requestId,
+      ...extractUpstreamTelemetryHeaders(errorResponse.headers),
+      modelCallId,
+      sampled: telemetryContext.sampled,
+      conversationId: telemetryContext.conversationId,
     })
-    if (!retryResponse.ok) {
-      consola.error("Retry also failed", retryResponse.status)
-      trackResponseError({
-        model: payload.model,
-        durationMs: Date.now() - start,
-        statusCode: retryResponse.status,
-        apiType: "chatCompletions",
-        requestId,
-        ...extractUpstreamTelemetryHeaders(retryResponse.headers),
-        modelCallId,
-        sampled: telemetryContext.sampled,
-        conversationId: telemetryContext.conversationId,
+  }
+
+  if (response.status === 400) {
+    let errorBody: unknown
+    try {
+      errorBody = await readErrorBodyJson(response)
+    } catch (readError) {
+      consola.error("Failed to create chat completions", response.status)
+      recordChatError(response)
+      throw createHttpErrorWithCause({
+        message: "Failed to create chat completions",
+        response,
+        cause: readError,
       })
-      throw new HTTPError(
-        "Failed to create chat completions (after retry)",
-        retryResponse,
-      )
     }
-    return retryResponse
+
+    if (isThinkingBlockError(errorBody)) {
+      consola.warn(
+        "Thinking block error detected, retrying with reasoning fields stripped",
+      )
+      const retryResponse = await sendCopilotHttpRequest(url, {
+        headers,
+        payload: stripReasoningFields(payload),
+        clientSignal,
+        transportConfig: getUpstreamTransportConfig(),
+      })
+      if (!retryResponse.ok) {
+        consola.error("Retry also failed", retryResponse.status)
+        recordChatError(retryResponse)
+        throw new HTTPError(
+          "Failed to create chat completions (after retry)",
+          retryResponse,
+        )
+      }
+      return retryResponse
+    }
   }
 
   consola.error("Failed to create chat completions", response.status)
-  trackResponseError({
-    model: payload.model,
-    durationMs: Date.now() - start,
-    statusCode: response.status,
-    apiType: "chatCompletions",
-    requestId,
-    ...extractUpstreamTelemetryHeaders(response.headers),
-    modelCallId,
-    sampled: telemetryContext.sampled,
-    conversationId: telemetryContext.conversationId,
-  })
+  recordChatError(response)
   throw new HTTPError("Failed to create chat completions", response)
 }

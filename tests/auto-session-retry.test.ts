@@ -23,6 +23,10 @@ import {
 } from "../src/lib/auto-session"
 import { createProbeCondition } from "../src/lib/auto-probe-prompts"
 import { getConfig } from "../src/lib/config/config-store"
+import {
+  HTTPError,
+  UpstreamStreamInactivityTimeoutError,
+} from "../src/lib/http/error"
 import { state } from "../src/lib/state"
 import {
   attachAutoSessionToken,
@@ -30,10 +34,26 @@ import {
 } from "../src/services/copilot/auto-session-retry"
 import type { AutoSelectionResponse } from "../src/services/copilot/get-auto-selection"
 import { sendCopilotRequest } from "../src/services/copilot/request"
+import {
+  catchError,
+  createAbortError,
+  createFailingBodyResponse,
+  createUnreadBodyResponse,
+  forwardErrorRequest,
+  PARTIAL_ERROR_BODY_MARKER,
+} from "./fixtures/error-body-response"
 
 const originalFetch = globalThis.fetch
-const originalGithubToken = state.githubToken
 const originalAutoDiscovery = getConfig().autoDiscovery
+const originalState = {
+  githubToken: state.githubToken,
+  copilotToken: state.copilotToken,
+  vsCodeVersion: state.vsCodeVersion,
+  accountType: state.accountType,
+  forceAgent: state.forceAgent,
+  models: state.models,
+  interactionId: state.interactionId,
+}
 const transportConfig = {
   headersTimeoutMs: 5_000,
   streamInactivityTimeoutMs: 5_000,
@@ -174,7 +194,8 @@ beforeEach(() => {
 
 afterEach(() => {
   invalidateAutoSession()
-  state.githubToken = originalGithubToken
+  globalThis.fetch = originalFetch
+  Object.assign(state, originalState)
   getConfig().autoDiscovery = originalAutoDiscovery
   mock.restore()
 })
@@ -770,6 +791,255 @@ describe("non-downgrade boundaries", () => {
     expect(sentTokens()).toEqual(["fusion-token"])
     expect((await selectionFor())?.sessionToken).toBe("fusion-token")
   })
+})
+
+describe("error body pre-read boundaries", () => {
+  test.each([
+    { label: "plain text", body: "Invalid session token" },
+    { label: "empty body", body: "" },
+    {
+      label: "malformed JSON",
+      body: '{"error":{"message":"Invalid session token"',
+    },
+  ])(
+    "HTTP 400 with $label does not retry and preserves full response for forwarding",
+    async ({ body }) => {
+      registerAuto()
+      registerFusion()
+      const headers = headersFor()
+      await attachAutoSessionToken(headers, MODEL, "/responses")
+      generate = () =>
+        new Response(body, {
+          status: 400,
+          headers: { "x-request-id": "auto-400-raw" },
+        })
+
+      const response = await send(headers)
+
+      expect(response.status).toBe(400)
+      expect(sentTokens()).toEqual(["fusion-token"])
+      expect((await selectionFor())?.sessionToken).toBe("fusion-token")
+
+      const forwarded = await forwardErrorRequest(
+        new HTTPError("Upstream request failed", response),
+      )
+      expect(forwarded.status).toBe(400)
+      expect(forwarded.headers.get("x-request-id")).toBe("auto-400-raw")
+      expect(await forwarded.json()).toEqual({
+        error: { message: body, type: "error" },
+      })
+    },
+  )
+
+  test.each([
+    { label: "plain text", body: "token rejected" },
+    { label: "empty body", body: "" },
+    {
+      label: "malformed JSON",
+      body: '{"error":{"message":"input item does not belong"',
+    },
+  ])(
+    "HTTP 401 with $label still falls back Fusion -> Auto -> no token",
+    async ({ body }) => {
+      registerAuto()
+      registerFusion()
+      const headers = headersFor()
+      await attachAutoSessionToken(headers, MODEL, "/responses")
+      generate = (request) =>
+        request.headers.has("Copilot-Session-Token") ?
+          new Response(body, { status: 401 })
+        : Response.json({ id: "recovered-full-price" })
+
+      const response = await send(headers)
+
+      expect(response.status).toBe(200)
+      expect(await response.json()).toEqual({ id: "recovered-full-price" })
+      expect(sentTokens()).toEqual(["fusion-token", "auto-token", null])
+    },
+  )
+
+  test.each([429, 500])(
+    "HTTP %i skips cloning and pre-reading body",
+    async (status) => {
+      registerAuto()
+      registerFusion()
+      const headers = headersFor()
+      await attachAutoSessionToken(headers, MODEL, "/responses")
+      const rawBody = JSON.stringify({
+        error: { message: "Invalid session token" },
+      })
+      const { response: upstream } = createUnreadBodyResponse({
+        status,
+        headers: {
+          "retry-after": "12",
+          "x-request-id": `auto-skip-${status}`,
+        },
+        body: rawBody,
+      })
+      const cloneSpy = spyOn(Response.prototype, "clone")
+      generate = () => upstream
+
+      const response = await send(headers)
+
+      expect(response.status).toBe(status)
+      expect(cloneSpy).not.toHaveBeenCalled()
+      expect(response.bodyUsed).toBe(false)
+      expect(sentTokens()).toEqual(["fusion-token"])
+      expect((await selectionFor())?.sessionToken).toBe("fusion-token")
+      expect(await response.text()).toBe(rawBody)
+    },
+  )
+
+  test.each([
+    {
+      status: 400,
+      label: "stream inactivity timeout",
+      createError: () => new UpstreamStreamInactivityTimeoutError(2_000),
+      expectedStatus: 400,
+      expectedType: "upstream_timeout",
+      expectedMessage: "Upstream stream was inactive for 2000ms",
+    },
+    {
+      status: 400,
+      label: "transport failure",
+      createError: () => new Error("socket hang up"),
+      expectedStatus: 400,
+      expectedType: "error",
+      expectedMessage: "socket hang up",
+    },
+    {
+      status: 400,
+      label: "client abort",
+      createError: () => createAbortError("client cancelled"),
+      expectedStatus: 499,
+      expectedType: undefined,
+      expectedMessage: undefined,
+    },
+    {
+      status: 401,
+      label: "stream inactivity timeout",
+      createError: () => new UpstreamStreamInactivityTimeoutError(2_000),
+      expectedStatus: 401,
+      expectedType: "upstream_timeout",
+      expectedMessage: "Upstream stream was inactive for 2000ms",
+    },
+    {
+      status: 401,
+      label: "transport failure",
+      createError: () => new Error("socket hang up"),
+      expectedStatus: 401,
+      expectedType: "error",
+      expectedMessage: "socket hang up",
+    },
+    {
+      status: 401,
+      label: "client abort",
+      createError: () => createAbortError("client cancelled"),
+      expectedStatus: 499,
+      expectedType: undefined,
+      expectedMessage: undefined,
+    },
+  ])(
+    "HTTP $status pre-read $label throws HTTPError with cause without invalidating or re-reading",
+    async ({
+      status,
+      createError,
+      expectedStatus,
+      expectedType,
+      expectedMessage,
+    }) => {
+      registerAuto()
+      registerFusion()
+      const headers = headersFor()
+      await attachAutoSessionToken(headers, MODEL, "/responses")
+      const readError = createError()
+      const { response: upstream, getPullCount } = createFailingBodyResponse({
+        status,
+        headers: {
+          "retry-after": "6",
+          "x-request-id": `auto-read-fail-${status}`,
+        },
+        error: readError,
+      })
+      generate = () => upstream
+
+      const error = await catchError(send(headers))
+
+      expect(error).toBeInstanceOf(HTTPError)
+      const httpError = error as HTTPError
+      expect(httpError.response.status).toBe(status)
+      expect(httpError.response.headers.get("x-request-id")).toBe(
+        `auto-read-fail-${status}`,
+      )
+      expect(httpError.cause).toBe(readError)
+      expect(sentTokens()).toEqual(["fusion-token"])
+      expect((await selectionFor())?.sessionToken).toBe("fusion-token")
+
+      const pullsAfterThrow = getPullCount()
+      const textSpy = spyOn(httpError.response, "text")
+      const forwarded = await forwardErrorRequest(httpError)
+      expect(textSpy).not.toHaveBeenCalled()
+      expect(getPullCount()).toBe(pullsAfterThrow)
+      expect(forwarded.status).toBe(expectedStatus)
+      if (expectedType === undefined || expectedMessage === undefined) {
+        expect(await forwarded.text()).toBe("")
+        return
+      }
+      expect(forwarded.headers.get("retry-after")).toBe("6")
+      expect(forwarded.headers.get("x-request-id")).toBe(
+        `auto-read-fail-${status}`,
+      )
+      const forwardedBody = (await forwarded.json()) as {
+        error: { type: string; message: string }
+      }
+      expect(forwardedBody.error.type).toBe(expectedType)
+      expect(forwardedBody.error.message).toContain(expectedMessage)
+      expect(forwardedBody.error.message).not.toContain(
+        PARTIAL_ERROR_BODY_MARKER,
+      )
+    },
+  )
+
+  test.each([400, 401])(
+    "retryAfterAutoSessionTokenRejection keeps exact response reference and cause on HTTP %i pre-read failure",
+    async (status) => {
+      registerAuto()
+      registerFusion()
+      const headers = headersFor()
+      await attachAutoSessionToken(headers, MODEL, "/responses")
+      const readError = new UpstreamStreamInactivityTimeoutError(1_500)
+      const { response: rejected, getPullCount } = createFailingBodyResponse({
+        status,
+        headers: { "x-request-id": `direct-read-fail-${status}` },
+        error: readError,
+      })
+      const retry = mock(() => Promise.resolve(Response.json({ id: "unused" })))
+
+      const error = await catchError(
+        retryAfterAutoSessionTokenRejection(
+          rejected,
+          headers,
+          MODEL,
+          "/responses",
+          retry,
+        ),
+      )
+
+      expect(error).toBeInstanceOf(HTTPError)
+      const httpError = error as HTTPError
+      expect(httpError.response).toBe(rejected)
+      expect(httpError.cause).toBe(readError)
+      expect(retry).not.toHaveBeenCalled()
+      expect((await selectionFor())?.sessionToken).toBe("fusion-token")
+
+      const pullsAfterThrow = getPullCount()
+      const textSpy = spyOn(rejected, "text")
+      const forwarded = await forwardErrorRequest(httpError)
+      expect(textSpy).not.toHaveBeenCalled()
+      expect(getPullCount()).toBe(pullsAfterThrow)
+      expect(forwarded.status).toBe(status)
+    },
+  )
 })
 
 test("background refresh failure cannot terminate the full-price fallback", async () => {
