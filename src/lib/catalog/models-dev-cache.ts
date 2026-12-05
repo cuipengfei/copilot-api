@@ -4,9 +4,10 @@ import path from "node:path"
 
 import type {
   Cost as ModelsDevCost,
-  Model as ModelsDevModel,
+  Model as SdkModelsDevModel,
   ModelCost as ModelsDevModelCost,
-  ProviderMap as ModelsDevProviderMap,
+  ModelFamily as ModelsDevModelFamily,
+  Provider as SdkModelsDevProvider,
 } from "@opencode-ai/models"
 import consola from "consola"
 
@@ -22,6 +23,15 @@ import type {
   TokenUsagePricingConfig,
   TokenUsagePricingTier,
 } from "../types/pricing"
+
+type CachedModelsDevFamily = ModelsDevModelFamily | "Hy"
+type ModelsDevModel = Omit<SdkModelsDevModel, "family"> & {
+  family?: CachedModelsDevFamily
+}
+type ModelsDevProvider = Omit<SdkModelsDevProvider, "models"> & {
+  models: Record<string, ModelsDevModel>
+}
+type ModelsDevProviderMap = Record<string, ModelsDevProvider>
 
 const MODELS_DEV_URL = "https://models.dev/api.json"
 const REFRESH_INTERVAL_MS = 5 * 60 * 1000
