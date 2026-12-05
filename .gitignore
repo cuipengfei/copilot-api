@@ -18,6 +18,9 @@ node_modules/
 # local code graph index
 .codegraph/
 
+# local quality metrics
+.metrics/
+
 # build output
 dist/
 
