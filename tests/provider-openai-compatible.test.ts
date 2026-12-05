@@ -1851,3 +1851,84 @@ describe("dashscope preserve_thinking default", () => {
     expect(body).not.toHaveProperty("preserve_thinking")
   })
 })
+
+describe("MiMo thinking translation on OpenAI-compatible provider", () => {
+  test.each([
+    {
+      name: "enables MiMo thinking from request thinking config",
+      model: "mimo-v2-flash",
+      requestOverrides: {
+        thinking: { type: "enabled", budget_tokens: 2048 },
+      },
+      extraBody: undefined,
+      expectedThinking: { type: "enabled" },
+    },
+    {
+      name: "enables MiMo thinking from translated reasoning_effort on namespaced model",
+      model: "xiaomi/mimo-v2",
+      requestOverrides: {
+        output_config: { effort: "high" },
+      },
+      extraBody: undefined,
+      expectedThinking: { type: "enabled" },
+    },
+    {
+      name: "disables MiMo thinking and strips thinking_budget when request disables thinking",
+      model: "mimo-v2-flash",
+      requestOverrides: {
+        thinking: { type: "disabled" },
+      },
+      extraBody: { thinking_budget: 4096 },
+      expectedThinking: { type: "disabled" },
+    },
+    {
+      name: "omits MiMo thinking when request sets neither thinking nor effort",
+      model: "mimo-v2-flash",
+      requestOverrides: {},
+      extraBody: undefined,
+      expectedThinking: undefined,
+    },
+  ])(
+    "$name",
+    async ({ model, requestOverrides, extraBody, expectedThinking }) => {
+      providerConfig = {
+        ...providerConfig,
+        name: "custom",
+        baseUrl: "https://api.example.com/v1",
+        models: {
+          [model]: {
+            ...(extraBody ? { extraBody } : {}),
+            toolContentSupportType: [],
+          },
+        },
+      } as ResolvedProviderConfig
+
+      const app = createApp()
+      const response = await app.request("/custom/v1/messages", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          max_tokens: 128,
+          messages: [{ role: "user", content: "hello" }],
+          model,
+          ...requestOverrides,
+        }),
+      })
+
+      expect(response.status).toBe(200)
+      const init = fetchMock.mock.calls[0][1] as RequestInit
+      const body = JSON.parse(init.body as string) as Record<string, unknown>
+      expect(body).not.toHaveProperty("reasoning_effort")
+      if (expectedThinking) {
+        expect(body.thinking).toEqual(expectedThinking)
+      } else {
+        expect(body).not.toHaveProperty("thinking")
+      }
+      if (expectedThinking?.type === "disabled") {
+        expect(body).not.toHaveProperty("thinking_budget")
+      }
+    },
+  )
+})

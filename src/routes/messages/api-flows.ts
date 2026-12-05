@@ -1,7 +1,7 @@
 import type { ConsolaInstance } from "consola"
 import type { Context } from "hono"
 
-import { streamSSE } from "hono/streaming"
+import { streamSSE, type SSEStreamingApi } from "hono/streaming"
 
 import type { CompactType } from "~/lib/http/compact"
 import type { SubagentMarker } from "~/lib/http/subagent"
@@ -63,7 +63,12 @@ import {
   getResponsesTransportForModel,
   getResponsesRequestOptions,
 } from "~/routes/responses/utils"
-import type { ChatCompletionResponse } from "~/lib/types/chat-completions"
+import type {
+  ChatCompletionChunk,
+  ChatCompletionErrorResponse,
+  ChatCompletionResponse,
+  ChatCompletionsPayload,
+} from "~/lib/types/chat-completions"
 import type {
   ResponsesResult,
   ResponseStreamEvent,
@@ -145,19 +150,149 @@ interface ChatCompletionsFlowOptions extends FlowBaseOptions {
   selectedModel?: Model
 }
 
-export const handleWithChatCompletions = async (
-  c: Context,
+type GuardedChatStreamEvent =
+  ReturnType<typeof guardChatCompletionsStream> extends (
+    AsyncGenerator<infer Event>
+  ) ?
+    Event
+  : never
+
+type CopilotChatStream = Extract<
+  Awaited<ReturnType<typeof createCopilotChatCompletions>>,
+  AsyncIterable<unknown>
+>
+
+type CopilotResponsesStream = Extract<
+  Awaited<ReturnType<typeof createCopilotResponses>>,
+  AsyncIterable<unknown>
+>
+
+type CopilotResponsesStreamChunk =
+  CopilotResponsesStream extends AsyncIterable<infer Chunk> ? Chunk : never
+
+type CopilotMessagesStream = Extract<
+  Awaited<ReturnType<typeof createCopilotMessages>>,
+  AsyncIterable<unknown>
+>
+
+type CopilotMessagesStreamEvent =
+  CopilotMessagesStream extends AsyncIterable<infer Event> ? Event : never
+
+type UsageRecorder = (
+  usage: UsageTokens,
+  copilotUsage?: CopilotUsageTokens | null,
+) => void
+
+interface AnthropicEventWriter {
+  stream: SSEStreamingApi
+  logger: ConsolaInstance
+}
+
+interface NonStreamingChatResultContext {
+  logger: ConsolaInstance
+  sourceHeaders: Headers | null
+  recordUsage: UsageRecorder
+}
+
+interface StreamMessagesViaChatOptions {
+  response: CopilotChatStream
+  sourceHeaders: Headers | null
+  logger: ConsolaInstance
+  model: string
+  drainAbort: AbortController
+  recordUsage: UsageRecorder
+}
+
+interface MessagesChatStreamSession extends AnthropicEventWriter {
+  model: string
+  response: CopilotChatStream
+  clientSignal: AbortSignal | undefined
+  recordUsage: UsageRecorder
+  streamState: AnthropicStreamState
+  usage: UsageTokens
+  copilotUsage: CopilotUsageTokens
+  failure: ChatCompletionFailure | undefined
+  terminalEvent: AnthropicMessageDeltaEvent | undefined
+  chunks: number
+  streamInterrupted: boolean
+  loopCompleted: boolean
+  failureDrainTimedOut: boolean
+}
+
+interface NonStreamingResponsesResultContext {
+  logger: ConsolaInstance
+  anthropicPayload: AnthropicMessagesPayload
+  sourceHeaders: Headers | null
+  recordUsage: UsageRecorder
+}
+
+interface StreamMessagesViaResponsesOptions {
+  response: CopilotResponsesStream
+  sourceHeaders: Headers | null
+  logger: ConsolaInstance
+  anthropicPayload: AnthropicMessagesPayload
+  responsesModel: string
+  recordUsage: UsageRecorder
+}
+
+interface MessagesResponsesStreamSession extends AnthropicEventWriter {
+  model: string
+  response: CopilotResponsesStream
+  clientSignal: AbortSignal | undefined
+  recordUsage: UsageRecorder
+  streamState: ReturnType<typeof createResponsesStreamState>
+  usage: UsageTokens
+  copilotUsage: CopilotUsageTokens | null
+  responseUsage: NonNullable<Parameters<typeof normalizeResponsesUsage>[0]>
+  chunks: number
+  terminalEventType: ResponseStreamEvent["type"] | undefined
+  loopCompleted: boolean
+}
+
+interface StreamNativeMessagesOptions {
+  response: CopilotMessagesStream
+  sourceHeaders: Headers | null
+  logger: ConsolaInstance
+  model: string
+  recordUsage: UsageRecorder
+}
+
+interface NativeMessagesStreamSession extends AnthropicEventWriter {
+  model: string
+  response: CopilotMessagesStream
+  clientSignal: AbortSignal | undefined
+  recordUsage: UsageRecorder
+  usage: UsageTokens
+  chunks: number
+  messageStopSeen: boolean
+  errorSeen: boolean
+  streamInterrupted: boolean
+}
+
+const TERMINAL_RESPONSES_EVENT_TYPES = new Set<ResponseStreamEvent["type"]>([
+  "response.completed",
+  "response.failed",
+  "response.incomplete",
+])
+
+const writeAnthropicStreamEvent = async (
+  writer: AnthropicEventWriter,
+  event: AnthropicStreamEventData,
+): Promise<void> => {
+  const eventData = JSON.stringify(event)
+  if (event.type !== "error") {
+    debugLazy(writer.logger, () => ["Translated Anthropic event:", eventData])
+  }
+  await writeSSEIfConnected(writer.stream, {
+    event: event.type,
+    data: eventData,
+  })
+}
+
+const prepareOpenAIPayloadForMessages = (
   anthropicPayload: AnthropicMessagesPayload,
-  options: ChatCompletionsFlowOptions,
-) => {
-  const {
-    logger,
-    selectedModel,
-    subagentMarker,
-    requestId,
-    sessionId,
-    compactType,
-  } = options
+  selectedModel: Model | undefined,
+): ChatCompletionsPayload => {
   const openAIPayload = translateToOpenAI(anthropicPayload, {
     supportPdf: getProviderModelPdfSupport(
       anthropicPayload.model,
@@ -176,6 +311,232 @@ export const handleWithChatCompletions = async (
     openAIPayload,
     isCopilotGeminiModel(openAIPayload.model) ? "gemini" : "legacy",
   )
+  return openAIPayload
+}
+
+const handleNonStreamingChatResult = (
+  context: NonStreamingChatResultContext,
+  response: ChatCompletionResponse | ChatCompletionErrorResponse,
+): Response => {
+  context.recordUsage(
+    normalizeOpenAIUsage(response.usage),
+    response.copilot_usage,
+  )
+  const failure = getChatCompletionFailure(response)
+  if (failure) {
+    context.logger.warn("Chat completions generation failed", {
+      type: failure.type,
+      code: failure.code,
+      message: failure.message,
+    })
+    return jsonWithForwardedHeaders(
+      translateErrorToAnthropicErrorEvent(failure),
+      context.sourceHeaders,
+      { status: 502 },
+    )
+  }
+  debugJson(context.logger, "Non-streaming response from Copilot:", response)
+  const anthropicResponse = translateToAnthropic(
+    response as ChatCompletionResponse,
+  )
+  debugJson(context.logger, "Translated Anthropic response:", anthropicResponse)
+  return jsonWithForwardedHeaders(anthropicResponse, context.sourceHeaders)
+}
+
+const mergeMessagesChatUsage = (
+  session: MessagesChatStreamSession,
+  chunk: ChatCompletionChunk,
+): void => {
+  if (chunk.usage) {
+    session.usage = mergeAnthropicUsage(
+      session.usage,
+      normalizeOpenAIUsage(chunk.usage),
+    )
+  }
+  if (chunk.copilot_usage) {
+    session.copilotUsage = mergeCopilotUsage(
+      session.copilotUsage,
+      chunk.copilot_usage,
+    )
+  }
+}
+
+const emitMessagesChatEvents = async (
+  session: MessagesChatStreamSession,
+  events: ReadonlyArray<AnthropicStreamEventData>,
+): Promise<void> => {
+  for (const event of events) {
+    // A tool-call finish can be followed by more output or a failure.
+    if (event.type === "message_delta") {
+      session.terminalEvent = event
+      continue
+    }
+    if (event.type === "message_stop") {
+      continue
+    }
+    await writeAnthropicStreamEvent(session, event)
+  }
+}
+
+const processMessagesChatStreamEvent = async (
+  session: MessagesChatStreamSession,
+  guarded: GuardedChatStreamEvent,
+): Promise<void> => {
+  if (guarded.failure) {
+    session.failure = guarded.failure
+    session.streamInterrupted = true
+    session.logger.warn("Chat completions generation failed", {
+      type: guarded.failure.type,
+      code: guarded.failure.code,
+      message: guarded.failure.message,
+      failureDrainTimedOut: session.failureDrainTimedOut,
+    })
+    return
+  }
+  const { message: rawEvent, completion: chunk } = guarded
+  if (!chunk || !rawEvent.data || rawEvent.data === "[DONE]") {
+    return
+  }
+  debugJson(session.logger, "Copilot raw stream event:", rawEvent)
+  session.chunks += 1
+  writeStreamLog({ model: session.model, chunks: session.chunks, done: false })
+  recordChatCompletionFirstToken(chunk)
+  mergeMessagesChatUsage(session, chunk)
+  const events = translateChunkToAnthropicEvents(chunk, session.streamState)
+  await emitMessagesChatEvents(session, events)
+}
+
+const flushMessagesChatStream = async (
+  session: MessagesChatStreamSession,
+): Promise<void> => {
+  const finalEvents = flushPendingAnthropicStreamEvents(
+    session.streamState,
+    session.failure,
+  )
+  if (!session.failure && finalEvents.length === 0 && session.terminalEvent) {
+    finalEvents.push(session.terminalEvent, { type: "message_stop" })
+  }
+  for (const event of finalEvents) {
+    await writeAnthropicStreamEvent(session, event)
+  }
+
+  if (
+    !session.streamState.messageCompleted
+    && !session.streamState.failureEmitted
+  ) {
+    session.logger.warn(
+      "Chat completions stream ended without completion; sending error event",
+    )
+    const errorEvent = translateErrorToAnthropicErrorEvent()
+    await writeSSEIfConnected(session.stream, {
+      event: errorEvent.type,
+      data: JSON.stringify(errorEvent),
+    })
+  }
+}
+
+const finalizeMessagesChatStream = async (
+  session: MessagesChatStreamSession,
+): Promise<void> => {
+  try {
+    session.recordUsage(session.usage, session.copilotUsage)
+    finishMessagesStreamLog({
+      response: session.response,
+      model: session.model,
+      chunks: session.chunks,
+      completed:
+        session.loopCompleted
+        && session.streamState.messageCompleted
+        && !session.streamInterrupted
+        && !session.stream.aborted
+        && !session.clientSignal?.aborted,
+    })
+  } finally {
+    if (!session.stream.closed) {
+      await session.stream.close()
+    }
+  }
+}
+
+const streamMessagesViaChat = (
+  c: Context,
+  options: StreamMessagesViaChatOptions,
+) => {
+  options.logger.debug("Streaming response from Copilot")
+  applyForwardableResponseHeaders(c, options.sourceHeaders)
+  const clientSignal = c.req?.raw?.signal
+  return streamSSE(c, async (stream) => {
+    const session: MessagesChatStreamSession = {
+      stream,
+      logger: options.logger,
+      model: options.model,
+      response: options.response,
+      clientSignal,
+      recordUsage: options.recordUsage,
+      usage: {},
+      copilotUsage: {},
+      failure: undefined,
+      terminalEvent: undefined,
+      chunks: 0,
+      streamInterrupted: false,
+      loopCompleted: false,
+      failureDrainTimedOut: false,
+      streamState: {
+        messageStartSent: false,
+        messageCompleted: false,
+        contentBlockIndex: 0,
+        contentBlockOpen: false,
+        toolCalls: {},
+        thinkingBlockOpen: false,
+      },
+    }
+
+    try {
+      try {
+        for await (const guarded of guardChatCompletionsStream(
+          options.response,
+          {
+            reportPostFinishErrors: true,
+            onFailureDrainTimeout: () => {
+              session.failureDrainTimedOut = true
+              options.drainAbort.abort(
+                new Error("Failed stream usage drain deadline exceeded"),
+              )
+            },
+          },
+        )) {
+          await processMessagesChatStreamEvent(session, guarded)
+        }
+      } catch {
+        session.streamInterrupted = true
+        session.logger.warn("Chat completions stream interrupted")
+      }
+
+      await flushMessagesChatStream(session)
+      session.loopCompleted = true
+    } finally {
+      await finalizeMessagesChatStream(session)
+    }
+  })
+}
+
+export const handleWithChatCompletions = async (
+  c: Context,
+  anthropicPayload: AnthropicMessagesPayload,
+  options: ChatCompletionsFlowOptions,
+) => {
+  const {
+    logger,
+    selectedModel,
+    subagentMarker,
+    requestId,
+    sessionId,
+    compactType,
+  } = options
+  const openAIPayload = prepareOpenAIPayloadForMessages(
+    anthropicPayload,
+    selectedModel,
+  )
   const recordUsage = createCopilotUsageRecorder({
     endpoint: options.usageEndpoint ?? "chat_completions",
     fallbackSessionId: sessionId,
@@ -183,10 +544,17 @@ export const handleWithChatCompletions = async (
   })
   debugJson(logger, "Translated OpenAI request payload:", openAIPayload)
 
+  const drainAbort = new AbortController()
+  const clientSignal = c.req?.raw?.signal
+  const upstreamSignal =
+    clientSignal ?
+      AbortSignal.any([clientSignal, drainAbort.signal])
+    : drainAbort.signal
+
   const response = await messagesApiFlowDependencies.createChatCompletions(
     openAIPayload,
     {
-      clientSignal: c.req?.raw?.signal,
+      clientSignal: upstreamSignal,
       subagentMarker,
       requestId,
       sessionId,
@@ -196,153 +564,218 @@ export const handleWithChatCompletions = async (
   const sourceHeaders = getAttachedResponseHeaders(response)
 
   if (!isAsyncIterable(response)) {
-    recordUsage(normalizeOpenAIUsage(response.usage), response.copilot_usage)
-    const failure = getChatCompletionFailure(response)
-    if (failure) {
-      logger.warn("Chat completions generation failed", {
-        type: failure.type,
-        code: failure.code,
-        message: failure.message,
-      })
-      return jsonWithForwardedHeaders(
-        translateErrorToAnthropicErrorEvent(failure),
-        sourceHeaders,
-        { status: 502 },
-      )
-    }
-    debugJson(logger, "Non-streaming response from Copilot:", response)
-    const anthropicResponse = translateToAnthropic(
-      response as ChatCompletionResponse,
+    return handleNonStreamingChatResult(
+      { logger, sourceHeaders, recordUsage },
+      response,
     )
-    debugJson(logger, "Translated Anthropic response:", anthropicResponse)
-    return jsonWithForwardedHeaders(anthropicResponse, sourceHeaders)
   }
 
-  logger.debug("Streaming response from Copilot")
-  applyForwardableResponseHeaders(c, sourceHeaders)
+  return streamMessagesViaChat(c, {
+    response,
+    sourceHeaders,
+    logger,
+    model: openAIPayload.model,
+    drainAbort,
+    recordUsage,
+  })
+}
+
+const parseResponsesStreamEvent = (
+  data: string,
+  logger: ConsolaInstance,
+): ResponseStreamEvent | null => {
+  try {
+    return JSON.parse(data) as ResponseStreamEvent
+  } catch (error) {
+    logger.warn(
+      "Responses stream event is not valid JSON; stopping translation",
+      error,
+    )
+    return null
+  }
+}
+
+const updateResponsesStreamUsage = (
+  session: MessagesResponsesStreamSession,
+  responseEvent: ResponseStreamEvent,
+): void => {
+  if (!("response" in responseEvent)) {
+    return
+  }
+  const nextUsage = responseEvent.response.usage
+  if (nextUsage) {
+    session.responseUsage = {
+      ...session.responseUsage,
+      ...nextUsage,
+      input_tokens_details: {
+        ...session.responseUsage.input_tokens_details,
+        ...nextUsage.input_tokens_details,
+      },
+    }
+  }
+  const resolvedCopilotUsage = resolveResponsesStreamCopilotUsage(responseEvent)
+  session.usage = mergeAnthropicUsage(session.usage, {
+    ...(nextUsage ? normalizeResponsesUsage(session.responseUsage) : {}),
+    cache_creation_input_tokens: normalizeOptionalToken(
+      session.responseUsage.input_tokens_details?.cache_write_tokens,
+    ),
+    total_nano_aiu: resolvedCopilotUsage.totalNanoAiu,
+  })
+  if (resolvedCopilotUsage.copilotUsage) {
+    session.copilotUsage = mergeCopilotUsage(session.copilotUsage ?? {}, {
+      ...resolvedCopilotUsage.copilotUsage,
+      total_nano_aiu: resolvedCopilotUsage.totalNanoAiu,
+    })
+  }
+}
+
+const processMessagesResponsesChunk = async (
+  session: MessagesResponsesStreamSession,
+  chunk: CopilotResponsesStreamChunk,
+): Promise<boolean> => {
+  session.chunks += 1
+  writeStreamLog({ model: session.model, chunks: session.chunks, done: false })
+  if (chunk.event === "ping") {
+    await writeSSEIfConnected(session.stream, {
+      event: "ping",
+      data: '{"type":"ping"}',
+    })
+    return false
+  }
+
+  const data = chunk.data
+  if (!data || data === "[DONE]") {
+    return false
+  }
+
+  debugLazy(session.logger, () => ["Responses raw stream event:", data])
+  const responseEvent = parseResponsesStreamEvent(data, session.logger)
+  if (!responseEvent) {
+    return true
+  }
+  recordResponsesFirstToken(responseEvent)
+  updateResponsesStreamUsage(session, responseEvent)
+  if (TERMINAL_RESPONSES_EVENT_TYPES.has(responseEvent.type)) {
+    session.terminalEventType = responseEvent.type
+  }
+
+  for (const event of translateResponsesStreamEvent(
+    responseEvent,
+    session.streamState,
+  )) {
+    await writeAnthropicStreamEvent(session, event)
+  }
+
+  if (session.streamState.messageCompleted) {
+    session.logger.debug("Message completed, ending stream")
+    return true
+  }
+  return false
+}
+
+const finalizeMessagesResponsesStream = async (
+  session: MessagesResponsesStreamSession,
+): Promise<void> => {
+  try {
+    session.recordUsage(session.usage, session.copilotUsage)
+    finishMessagesStreamLog({
+      response: session.response,
+      model: session.model,
+      chunks: session.chunks,
+      completed:
+        session.loopCompleted
+        && session.terminalEventType === "response.completed"
+        && !session.stream.aborted
+        && !session.clientSignal?.aborted,
+    })
+  } finally {
+    if (!session.stream.closed) {
+      await session.stream.close()
+    }
+  }
+}
+
+const streamMessagesViaResponses = (
+  c: Context,
+  options: StreamMessagesViaResponsesOptions,
+) => {
+  options.logger.debug("Streaming response from Copilot (Responses API)")
+  applyForwardableResponseHeaders(c, options.sourceHeaders)
+  const clientSignal = c.req?.raw?.signal
   return streamSSE(c, async (stream) => {
-    let usage: UsageTokens = {}
-    let copilotUsage: CopilotUsageTokens = {}
-    let failure: ChatCompletionFailure | undefined
-    let terminalEvent: AnthropicMessageDeltaEvent | undefined
-    let chunks = 0
-    let streamInterrupted = false
-    let loopCompleted = false
-    const streamState: AnthropicStreamState = {
-      messageStartSent: false,
-      messageCompleted: false,
-      contentBlockIndex: 0,
-      contentBlockOpen: false,
-      toolCalls: {},
-      thinkingBlockOpen: false,
+    const session: MessagesResponsesStreamSession = {
+      stream,
+      logger: options.logger,
+      model: options.responsesModel,
+      response: options.response,
+      clientSignal,
+      recordUsage: options.recordUsage,
+      streamState: createResponsesStreamState({
+        toolSearchName: resolveResponsesToolSearchName({
+          model: options.anthropicPayload.model,
+          tools: options.anthropicPayload.tools,
+        }),
+      }),
+      usage: {},
+      copilotUsage: null,
+      responseUsage: {},
+      chunks: 0,
+      terminalEventType: undefined,
+      loopCompleted: false,
     }
 
     try {
       try {
-        for await (const guarded of guardChatCompletionsStream(response, {
-          reportPostFinishErrors: true,
-        })) {
-          if (guarded.failure) {
-            failure = guarded.failure
-            streamInterrupted = true
-            logger.warn("Chat completions generation failed", {
-              type: failure.type,
-              code: failure.code,
-              message: failure.message,
-            })
-            continue
-          }
-          const { message: rawEvent, completion: chunk } = guarded
-          if (!chunk || !rawEvent.data || rawEvent.data === "[DONE]") {
-            continue
-          }
-          debugJson(logger, "Copilot raw stream event:", rawEvent)
-          chunks += 1
-          writeStreamLog({ model: openAIPayload.model, chunks, done: false })
-          recordChatCompletionFirstToken(chunk)
-          if (chunk.usage) {
-            usage = mergeAnthropicUsage(
-              usage,
-              normalizeOpenAIUsage(chunk.usage),
-            )
-          }
-          if (chunk.copilot_usage) {
-            copilotUsage = mergeCopilotUsage(copilotUsage, chunk.copilot_usage)
-          }
-          const events = translateChunkToAnthropicEvents(chunk, streamState)
-
-          for (const event of events) {
-            // A tool-call finish can be followed by more output or a failure.
-            if (event.type === "message_delta") {
-              terminalEvent = event
-              continue
-            }
-            if (event.type === "message_stop") {
-              continue
-            }
-            const eventData = JSON.stringify(event)
-            debugLazy(logger, () => ["Translated Anthropic event:", eventData])
-            await writeSSEIfConnected(stream, {
-              event: event.type,
-              data: eventData,
-            })
+        for await (const chunk of options.response) {
+          if (await processMessagesResponsesChunk(session, chunk)) {
+            break
           }
         }
-      } catch {
-        streamInterrupted = true
-        logger.warn("Chat completions stream interrupted")
+        session.loopCompleted = true
+      } catch (error) {
+        session.logger.warn("Responses stream interrupted:", error)
       }
 
-      const finalEvents = flushPendingAnthropicStreamEvents(
-        streamState,
-        failure,
-      )
-      if (!failure && finalEvents.length === 0 && terminalEvent) {
-        finalEvents.push(terminalEvent, { type: "message_stop" })
-      }
-      for (const event of finalEvents) {
-        const eventData = JSON.stringify(event)
-        if (event.type !== "error") {
-          debugLazy(logger, () => ["Translated Anthropic event:", eventData])
-        }
-        await writeSSEIfConnected(stream, {
-          event: event.type,
-          data: eventData,
-        })
-      }
-
-      if (!streamState.messageCompleted && !streamState.failureEmitted) {
-        logger.warn(
-          "Chat completions stream ended without completion; sending error event",
+      if (!session.streamState.messageCompleted) {
+        session.logger.warn(
+          "Responses stream ended without completion; sending error event",
         )
-        const errorEvent = translateErrorToAnthropicErrorEvent()
+        const errorEvent = buildErrorEvent(
+          "Responses stream ended without completion, retry your request.",
+        )
         await writeSSEIfConnected(stream, {
           event: errorEvent.type,
           data: JSON.stringify(errorEvent),
         })
       }
-      loopCompleted = true
     } finally {
-      try {
-        recordUsage(usage, copilotUsage)
-        finishMessagesStreamLog({
-          response,
-          model: openAIPayload.model,
-          chunks,
-          completed:
-            loopCompleted
-            && streamState.messageCompleted
-            && !streamInterrupted
-            && !stream.aborted
-            && !c.req.raw.signal.aborted,
-        })
-      } finally {
-        if (!stream.closed) {
-          await stream.close()
-        }
-      }
+      await finalizeMessagesResponsesStream(session)
     }
   })
+}
+
+const handleNonStreamingResponsesResult = (
+  context: NonStreamingResponsesResultContext,
+  responsesResult: ResponsesResult,
+): Response => {
+  debugJson(context.logger, "Non-streaming Responses result:", responsesResult)
+  const anthropicResponse = translateResponsesResultToAnthropic(
+    responsesResult,
+    {
+      toolSearchName: resolveResponsesToolSearchName({
+        model: context.anthropicPayload.model,
+        tools: context.anthropicPayload.tools,
+      }),
+    },
+  )
+  context.recordUsage({
+    ...normalizeResponsesUsage(responsesResult.usage),
+    total_nano_aiu: normalizeOptionalToken(
+      responsesResult.copilot_usage?.total_nano_aiu,
+    ),
+  })
+  debugJson(context.logger, "Translated Anthropic response:", anthropicResponse)
+  return jsonWithForwardedHeaders(anthropicResponse, context.sourceHeaders)
 }
 
 export const handleWithResponsesApi = async (
@@ -396,176 +829,139 @@ export const handleWithResponsesApi = async (
   const sourceHeaders = getAttachedResponseHeaders(response)
 
   if (responsesPayload.stream && isAsyncIterable(response)) {
-    logger.debug("Streaming response from Copilot (Responses API)")
-    applyForwardableResponseHeaders(c, sourceHeaders)
-    return streamSSE(c, async (stream) => {
-      const streamState = createResponsesStreamState({
-        toolSearchName: resolveResponsesToolSearchName({
-          model: anthropicPayload.model,
-          tools: anthropicPayload.tools,
-        }),
-      })
-      let usage: UsageTokens = {}
-      let copilotUsage: CopilotUsageTokens | null = null
-      let responseUsage: NonNullable<
-        Parameters<typeof normalizeResponsesUsage>[0]
-      > = {}
-      let chunks = 0
-      let terminalEventType: ResponseStreamEvent["type"] | undefined
-      let loopCompleted = false
-
-      try {
-        try {
-          for await (const chunk of response) {
-            chunks += 1
-            writeStreamLog({
-              model: responsesPayload.model,
-              chunks,
-              done: false,
-            })
-            const eventName = chunk.event
-            if (eventName === "ping") {
-              await writeSSEIfConnected(stream, {
-                event: "ping",
-                data: '{"type":"ping"}',
-              })
-              continue
-            }
-
-            const data = chunk.data
-            if (!data || data === "[DONE]") {
-              continue
-            }
-
-            debugLazy(logger, () => ["Responses raw stream event:", data])
-
-            let responseEvent: ResponseStreamEvent
-            try {
-              responseEvent = JSON.parse(data) as ResponseStreamEvent
-            } catch (error) {
-              logger.warn(
-                "Responses stream event is not valid JSON; stopping translation",
-                error,
-              )
-              break
-            }
-            recordResponsesFirstToken(responseEvent)
-            if ("response" in responseEvent) {
-              const nextUsage = responseEvent.response.usage
-              if (nextUsage) {
-                responseUsage = {
-                  ...responseUsage,
-                  ...nextUsage,
-                  input_tokens_details: {
-                    ...responseUsage.input_tokens_details,
-                    ...nextUsage.input_tokens_details,
-                  },
-                }
-              }
-              const resolvedCopilotUsage =
-                resolveResponsesStreamCopilotUsage(responseEvent)
-              usage = mergeAnthropicUsage(usage, {
-                ...(nextUsage ? normalizeResponsesUsage(responseUsage) : {}),
-                cache_creation_input_tokens: normalizeOptionalToken(
-                  responseUsage.input_tokens_details?.cache_write_tokens,
-                ),
-                total_nano_aiu: resolvedCopilotUsage.totalNanoAiu,
-              })
-              if (resolvedCopilotUsage.copilotUsage) {
-                copilotUsage = mergeCopilotUsage(copilotUsage ?? {}, {
-                  ...resolvedCopilotUsage.copilotUsage,
-                  total_nano_aiu: resolvedCopilotUsage.totalNanoAiu,
-                })
-              }
-            }
-            if (
-              responseEvent.type === "response.completed"
-              || responseEvent.type === "response.failed"
-              || responseEvent.type === "response.incomplete"
-            ) {
-              terminalEventType = responseEvent.type
-            }
-
-            const events = translateResponsesStreamEvent(
-              responseEvent,
-              streamState,
-            )
-            for (const event of events) {
-              const eventData = JSON.stringify(event)
-              debugLazy(logger, () => [
-                "Translated Anthropic event:",
-                eventData,
-              ])
-              await writeSSEIfConnected(stream, {
-                event: event.type,
-                data: eventData,
-              })
-            }
-
-            if (streamState.messageCompleted) {
-              logger.debug("Message completed, ending stream")
-              break
-            }
-          }
-
-          loopCompleted = true
-        } catch (error) {
-          logger.warn("Responses stream interrupted:", error)
-        }
-
-        if (!streamState.messageCompleted) {
-          logger.warn(
-            "Responses stream ended without completion; sending error event",
-          )
-          const errorEvent = buildErrorEvent(
-            "Responses stream ended without completion, retry your request.",
-          )
-          await writeSSEIfConnected(stream, {
-            event: errorEvent.type,
-            data: JSON.stringify(errorEvent),
-          })
-        }
-      } finally {
-        try {
-          recordUsage(usage, copilotUsage)
-          finishMessagesStreamLog({
-            response,
-            model: responsesPayload.model,
-            chunks,
-            completed:
-              loopCompleted
-              && terminalEventType === "response.completed"
-              && !stream.aborted
-              && !c.req.raw.signal.aborted,
-          })
-        } finally {
-          if (!stream.closed) {
-            await stream.close()
-          }
-        }
-      }
+    return streamMessagesViaResponses(c, {
+      response,
+      sourceHeaders,
+      logger,
+      anthropicPayload,
+      responsesModel: responsesPayload.model,
+      recordUsage,
     })
   }
 
-  debugJson(logger, "Non-streaming Responses result:", response)
-  const anthropicResponse = translateResponsesResultToAnthropic(
+  return handleNonStreamingResponsesResult(
+    { logger, anthropicPayload, sourceHeaders, recordUsage },
     response as ResponsesResult,
-    {
-      toolSearchName: resolveResponsesToolSearchName({
-        model: anthropicPayload.model,
-        tools: anthropicPayload.tools,
-      }),
-    },
   )
-  const responsesResult = response as ResponsesResult
-  recordUsage({
-    ...normalizeResponsesUsage(responsesResult.usage),
-    total_nano_aiu: normalizeOptionalToken(
-      responsesResult.copilot_usage?.total_nano_aiu,
-    ),
+}
+
+const mergeNativeMessagesUsage = (
+  session: NativeMessagesStreamSession,
+  parsedEvent: AnthropicStreamEventData | null,
+): void => {
+  if (parsedEvent?.type === "message_start") {
+    session.usage = mergeAnthropicUsage(session.usage, {
+      ...normalizeAnthropicUsage(parsedEvent.message.usage),
+      ...normalizeCopilotUsage(parsedEvent.message.copilot_usage),
+    })
+  } else if (parsedEvent?.type === "message_delta") {
+    session.usage = mergeAnthropicUsage(session.usage, {
+      ...normalizeAnthropicUsage(parsedEvent.usage),
+      ...normalizeCopilotUsage(parsedEvent.copilot_usage),
+    })
+  }
+}
+
+const processNativeMessagesEvent = async (
+  session: NativeMessagesStreamSession,
+  event: CopilotMessagesStreamEvent,
+): Promise<void> => {
+  const eventName = event.event
+  const data = event.data ?? ""
+  session.chunks += 1
+  writeStreamLog({ model: session.model, chunks: session.chunks, done: false })
+  debugLazy(session.logger, () => ["Messages raw stream event:", data])
+  const parsedEvent = parseAnthropicStreamEvent(data)
+  recordAnthropicFirstToken(parsedEvent)
+  mergeNativeMessagesUsage(session, parsedEvent)
+  if (parsedEvent?.type === "message_stop" || eventName === "message_stop") {
+    session.messageStopSeen = true
+  }
+  if (parsedEvent?.type === "error" || eventName === "error") {
+    session.errorSeen = true
+  }
+  await writeSSEIfConnected(
+    session.stream,
+    { event: eventName, data },
+    parsedEvent?.type,
+  )
+}
+
+const finalizeNativeMessagesStream = async (
+  session: NativeMessagesStreamSession,
+): Promise<void> => {
+  try {
+    session.recordUsage(session.usage)
+    finishMessagesStreamLog({
+      response: session.response,
+      model: session.model,
+      chunks: session.chunks,
+      completed:
+        session.messageStopSeen
+        && !session.errorSeen
+        && !session.streamInterrupted
+        && !session.stream.aborted
+        && !session.clientSignal?.aborted,
+    })
+  } finally {
+    if (!session.stream.closed) {
+      await session.stream.close()
+    }
+  }
+}
+
+const streamNativeMessages = (
+  c: Context,
+  options: StreamNativeMessagesOptions,
+) => {
+  options.logger.debug("Streaming response from Copilot (Messages API)")
+  applyForwardableResponseHeaders(c, options.sourceHeaders)
+  const clientSignal = c.req?.raw?.signal
+  return streamSSE(c, async (stream) => {
+    const session: NativeMessagesStreamSession = {
+      stream,
+      logger: options.logger,
+      model: options.model,
+      response: options.response,
+      clientSignal,
+      recordUsage: options.recordUsage,
+      usage: {},
+      chunks: 0,
+      messageStopSeen: false,
+      errorSeen: false,
+      streamInterrupted: false,
+    }
+
+    try {
+      try {
+        for await (const event of options.response) {
+          if (event.data === "[DONE]") {
+            break
+          }
+          if (!event.data) {
+            continue
+          }
+          await processNativeMessagesEvent(session, event)
+        }
+      } catch (error) {
+        session.streamInterrupted = true
+        session.logger.warn("Messages stream interrupted:", error)
+      }
+
+      if (!session.messageStopSeen && !session.errorSeen) {
+        session.logger.warn(
+          "Messages stream ended without completion; sending error event",
+        )
+        const errorEvent = translateErrorToAnthropicErrorEvent()
+        await writeSSEIfConnected(stream, {
+          event: errorEvent.type,
+          data: JSON.stringify(errorEvent),
+        })
+      }
+    } finally {
+      await finalizeNativeMessagesStream(session)
+    }
   })
-  debugJson(logger, "Translated Anthropic response:", anthropicResponse)
-  return jsonWithForwardedHeaders(anthropicResponse, sourceHeaders)
 }
 
 export const handleWithMessagesApi = async (
@@ -607,96 +1003,12 @@ export const handleWithMessagesApi = async (
   const sourceHeaders = getAttachedResponseHeaders(response)
 
   if (isAsyncIterable(response)) {
-    logger.debug("Streaming response from Copilot (Messages API)")
-    applyForwardableResponseHeaders(c, sourceHeaders)
-    return streamSSE(c, async (stream) => {
-      let usage: UsageTokens = {}
-      let chunks = 0
-      let messageStopSeen = false
-      let errorSeen = false
-      let streamInterrupted = false
-
-      try {
-        try {
-          for await (const event of response) {
-            const eventName = event.event
-            const data = event.data ?? ""
-            if (data === "[DONE]") {
-              break
-            }
-            if (!data) {
-              continue
-            }
-            chunks += 1
-            writeStreamLog({
-              model: anthropicPayload.model,
-              chunks,
-              done: false,
-            })
-            debugLazy(logger, () => ["Messages raw stream event:", data])
-            const parsedEvent = parseAnthropicStreamEvent(data)
-            recordAnthropicFirstToken(parsedEvent)
-            if (parsedEvent?.type === "message_start") {
-              usage = mergeAnthropicUsage(usage, {
-                ...normalizeAnthropicUsage(parsedEvent.message.usage),
-                ...normalizeCopilotUsage(parsedEvent.message.copilot_usage),
-              })
-            } else if (parsedEvent?.type === "message_delta") {
-              usage = mergeAnthropicUsage(usage, {
-                ...normalizeAnthropicUsage(parsedEvent.usage),
-                ...normalizeCopilotUsage(parsedEvent.copilot_usage),
-              })
-            }
-            if (
-              parsedEvent?.type === "message_stop"
-              || eventName === "message_stop"
-            ) {
-              messageStopSeen = true
-            }
-            if (parsedEvent?.type === "error" || eventName === "error") {
-              errorSeen = true
-            }
-            await writeSSEIfConnected(
-              stream,
-              { event: eventName, data },
-              parsedEvent?.type,
-            )
-          }
-        } catch (error) {
-          streamInterrupted = true
-          logger.warn("Messages stream interrupted:", error)
-        }
-
-        if (!messageStopSeen && !errorSeen) {
-          logger.warn(
-            "Messages stream ended without completion; sending error event",
-          )
-          const errorEvent = translateErrorToAnthropicErrorEvent()
-          await writeSSEIfConnected(stream, {
-            event: errorEvent.type,
-            data: JSON.stringify(errorEvent),
-          })
-        }
-      } finally {
-        try {
-          recordUsage(usage)
-          finishMessagesStreamLog({
-            response,
-            model: anthropicPayload.model,
-            chunks,
-            completed:
-              messageStopSeen
-              && !errorSeen
-              && !streamInterrupted
-              && !stream.aborted
-              && !c.req.raw.signal.aborted,
-          })
-        } finally {
-          if (!stream.closed) {
-            await stream.close()
-          }
-        }
-      }
+    return streamNativeMessages(c, {
+      response,
+      sourceHeaders,
+      logger,
+      model: anthropicPayload.model,
+      recordUsage,
     })
   }
 

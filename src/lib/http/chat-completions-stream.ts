@@ -26,189 +26,324 @@ export function getChatCompletionFailure(
   value: unknown,
   event?: string,
 ): ChatCompletionFailure | null {
-  const record =
-    typeof value === "object" && value !== null && !Array.isArray(value) ?
-      (value as {
-        choices?: unknown
-        error?: unknown
-        copilot_errors?: unknown
-      })
-    : null
-  const finishFailed =
-    Array.isArray(record?.choices)
-    && record.choices.some(
-      (choice: unknown) =>
-        typeof choice === "object"
-        && choice !== null
-        && "finish_reason" in choice
-        && choice.finish_reason === "error",
-    )
-  const error = record?.error
-  const hasError =
-    typeof error === "string" ? error.trim().length > 0
-    : typeof error === "object" && error !== null ?
-      Object.keys(error).length > 0
-    : Boolean(error)
-  if (!finishFailed && !hasError && event !== "error") return null
+  if (!isRecord(value)) {
+    if (event !== "error") return null
+    return buildChatCompletionFailure(readFailureDetails(value), false)
+  }
+  return getRecordCompletionFailure(value, event)
+}
 
-  const details =
-    readFailureDetails(hasError ? error : record?.copilot_errors)
-    ?? (event === "error" ? readFailureDetails(value) : null)
-  const code = safeErrorIdentifier(details?.code)
-  const type = safeErrorIdentifier(details?.type) ?? "api_error"
-  const message = safeErrorMessage(details?.message)
+function getRecordCompletionFailure(
+  record: Record<string, unknown>,
+  event?: string,
+): ChatCompletionFailure | null {
+  const hasError = hasUpstreamErrorValue(record.error)
+  const finishFailedOnly = !hasError && hasErrorFinishReason(record)
+  if (!hasError && !finishFailedOnly && event !== "error") return null
+
+  const source = hasError ? record.error : record.copilot_errors
+  let details = readFailureDetails(source)
+  if (!details && event === "error") {
+    details = readFailureDetails(record)
+  }
+  return buildChatCompletionFailure(details, finishFailedOnly)
+}
+
+function hasErrorFinishReason(record: Record<string, unknown>): boolean {
+  if (!Array.isArray(record.choices)) return false
+  for (const choice of record.choices) {
+    if (isRecord(choice) && choice.finish_reason === "error") {
+      return true
+    }
+  }
+  return false
+}
+
+function hasUpstreamErrorValue(error: unknown): boolean {
+  if (typeof error === "string") return error.trim().length > 0
+  if (typeof error === "object" && error !== null) {
+    return Object.keys(error).length > 0
+  }
+  return Boolean(error)
+}
+
+function buildChatCompletionFailure(
+  details: FailureDetails | null,
+  finishFailedOnly: boolean,
+): ChatCompletionFailure {
   const fallback =
-    finishFailed && !hasError ?
+    finishFailedOnly ?
       "Provider returned error finish_reason"
     : "Upstream chat completion failed."
   return {
-    message: message ?? fallback,
-    type,
-    code,
+    message: safeErrorMessage(details?.message) ?? fallback,
+    type: safeErrorIdentifier(details?.type) ?? "api_error",
+    code: safeErrorIdentifier(details?.code),
   }
+}
+
+const DEFAULT_FAILURE_DRAIN_TIMEOUT_MS = 2000
+
+interface GuardChatCompletionsStreamOptions {
+  reportPostFinishErrors?: boolean
+  failureDrainTimeoutMs?: number
+  onFailureDrainTimeout?: () => void
+}
+
+interface GuardStreamState {
+  terminalSeen: boolean
+  doneSeen: boolean
+  failure: ChatCompletionFailure | null
+  upstreamError?: ChatCompletionStreamEvent["upstreamError"]
+  usage?: ChatCompletionChunk["usage"]
+  copilotUsage?: ChatCompletionChunk["copilot_usage"]
+  metadata: Partial<ChatCompletionChunk>
+  drainTimer: ReturnType<typeof setTimeout> | null
+  drainTimedOut: boolean
+  readonly failureDrainTimeoutMs: number
+  readonly reportPostFinishErrors: boolean
+  readonly onFailureDrainTimeout?: () => void
+}
+
+interface StreamFailureRecord {
+  message: ServerSentEventMessage
+  data: unknown
+  completion: ChatCompletionChunk | null
+  failure: ChatCompletionFailure
 }
 
 /** Drain failed streams so usage reaches clients before the single error. */
 export async function* guardChatCompletionsStream(
   source: AsyncIterable<unknown>,
-  options?: { reportPostFinishErrors?: boolean },
+  options?: GuardChatCompletionsStreamOptions,
 ): AsyncGenerator<ChatCompletionStreamEvent> {
-  let terminalSeen = false
-  let doneSeen = false
-  let failure: ChatCompletionFailure | null = null
-  let upstreamError: ChatCompletionStreamEvent["upstreamError"]
-  let usage: ChatCompletionChunk["usage"]
-  let copilotUsage: ChatCompletionChunk["copilot_usage"]
-  let metadata: Partial<ChatCompletionChunk> = {}
+  const state = createGuardStreamState(options)
 
   try {
     for await (const value of source) {
-      const envelope =
-        typeof value === "object"
-        && value !== null
-        && ("data" in value || "event" in value || "comment" in value)
-      const message: ServerSentEventMessage =
-        envelope ?
-          (value as ServerSentEventMessage)
-        : { data: JSON.stringify(value) }
-      const data = envelope ? parseChunkData(message.data) : value
-      const completion = parseCompletion(data)
-      const candidate =
-        typeof data === "object" && data !== null && !Array.isArray(data) ?
-          (data as Partial<ChatCompletionChunk>)
-        : null
-      if (candidate) {
-        metadata = { ...metadata, ...chunkMetadata(candidate) }
-        if (candidate.usage) {
-          usage = {
-            ...usage,
-            ...candidate.usage,
-            prompt_tokens_details:
-              candidate.usage.prompt_tokens_details ?
-                {
-                  ...usage?.prompt_tokens_details,
-                  ...candidate.usage.prompt_tokens_details,
-                }
-              : usage?.prompt_tokens_details,
-            completion_tokens_details:
-              candidate.usage.completion_tokens_details ?
-                {
-                  ...usage?.completion_tokens_details,
-                  ...candidate.usage.completion_tokens_details,
-                }
-              : usage?.completion_tokens_details,
-          }
-        }
-        if (candidate.copilot_usage) {
-          copilotUsage = mergeCopilotUsage(
-            copilotUsage ?? {},
-            candidate.copilot_usage,
-          )
-        }
-      }
-
-      if (failure) continue
-      failure = getChatCompletionFailure(data, message.event)
-      if (failure) {
-        upstreamError = { ...message, data }
-        const partial = partialCompletion(completion)
-        if (partial) {
-          yield {
-            message: { data: JSON.stringify(partial) },
-            completion: partial,
-          }
-        }
-        continue
-      }
-
-      if (message.data?.trim() === "[DONE]") {
-        terminalSeen = true
-        doneSeen = true
-      }
-      if (
-        completion?.choices?.some(
-          (choice) => typeof choice.finish_reason === "string",
-        )
-      ) {
-        terminalSeen = true
-      }
-      yield { message, completion }
+      if (state.drainTimedOut) break
+      const event = processStreamEvent(state, value)
+      if (event) yield event
     }
   } catch {
-    if (
-      !failure
-      && !doneSeen
-      && (!terminalSeen || options?.reportPostFinishErrors)
-    ) {
-      failure = {
-        type: "api_error",
-        code: "upstream_stream_error",
-        message: "Upstream chat completion stream failed, retry your request.",
-      }
-    }
+    recordStreamReadFailure(state)
+  } finally {
+    clearFailureDrainTimer(state)
   }
 
-  if (!failure && !terminalSeen) {
-    failure = {
-      type: "api_error",
-      code: "incomplete_stream",
-      message:
-        "Upstream chat completion stream ended before a terminal event, retry your request.",
-    }
-  }
-  if (!failure) return
+  finalizeIncompleteStream(state)
+  if (!state.failure) return
 
-  if (usage || copilotUsage) {
-    const completion = {
-      ...metadata,
-      choices: [],
-      ...(usage && { usage }),
-      ...(copilotUsage && { copilot_usage: copilotUsage }),
-    } as ChatCompletionChunk
-    yield { message: { data: JSON.stringify(completion) }, completion }
-  }
-  yield {
-    message: { event: "error", data: JSON.stringify({ error: failure }) },
-    completion: null,
-    failure,
-    ...(upstreamError && { upstreamError }),
+  const usageEvent = buildFinalUsageEvent(state)
+  if (usageEvent) yield usageEvent
+  yield buildFinalFailureEvent(state, state.failure)
+}
+
+function createGuardStreamState(
+  options?: GuardChatCompletionsStreamOptions,
+): GuardStreamState {
+  return {
+    terminalSeen: false,
+    doneSeen: false,
+    failure: null,
+    metadata: {},
+    drainTimer: null,
+    drainTimedOut: false,
+    failureDrainTimeoutMs:
+      options?.failureDrainTimeoutMs ?? DEFAULT_FAILURE_DRAIN_TIMEOUT_MS,
+    reportPostFinishErrors: Boolean(options?.reportPostFinishErrors),
+    onFailureDrainTimeout: options?.onFailureDrainTimeout,
   }
 }
 
+function startFailureDrainTimer(state: GuardStreamState): void {
+  state.drainTimer = setTimeout(() => {
+    state.drainTimer = null
+    state.drainTimedOut = true
+    state.onFailureDrainTimeout?.()
+  }, state.failureDrainTimeoutMs)
+}
+
+function clearFailureDrainTimer(state: GuardStreamState): void {
+  if (state.drainTimer !== null) {
+    clearTimeout(state.drainTimer)
+    state.drainTimer = null
+  }
+}
+
+function mergeStreamUsage(
+  current: ChatCompletionChunk["usage"],
+  incoming: NonNullable<ChatCompletionChunk["usage"]>,
+): NonNullable<ChatCompletionChunk["usage"]> {
+  return {
+    ...current,
+    ...incoming,
+    prompt_tokens_details:
+      incoming.prompt_tokens_details ?
+        {
+          ...current?.prompt_tokens_details,
+          ...incoming.prompt_tokens_details,
+        }
+      : current?.prompt_tokens_details,
+    completion_tokens_details:
+      incoming.completion_tokens_details ?
+        {
+          ...current?.completion_tokens_details,
+          ...incoming.completion_tokens_details,
+        }
+      : current?.completion_tokens_details,
+  }
+}
+
+function accumulateChunkTelemetry(
+  state: GuardStreamState,
+  data: unknown,
+): void {
+  if (!isRecord(data)) return
+  const candidate = data as Partial<ChatCompletionChunk>
+  Object.assign(state.metadata, chunkMetadata(candidate))
+  if (candidate.usage) {
+    state.usage = mergeStreamUsage(state.usage, candidate.usage)
+  }
+  if (candidate.copilot_usage) {
+    state.copilotUsage = mergeCopilotUsage(
+      state.copilotUsage ?? {},
+      candidate.copilot_usage,
+    )
+  }
+}
+
+function isSseEnvelope(value: unknown): value is ServerSentEventMessage {
+  return (
+    typeof value === "object"
+    && value !== null
+    && ("data" in value || "event" in value || "comment" in value)
+  )
+}
+
+function hasStringFinishReason(
+  completion: ChatCompletionChunk | null,
+): boolean {
+  if (!completion?.choices) return false
+  for (const choice of completion.choices) {
+    if (typeof choice.finish_reason === "string") return true
+  }
+  return false
+}
+
+function recordStreamFailure(
+  state: GuardStreamState,
+  { message, data, completion, failure }: StreamFailureRecord,
+): ChatCompletionStreamEvent | null {
+  state.failure = failure
+  state.upstreamError = { ...message, data }
+  startFailureDrainTimer(state)
+  const partial = partialCompletion(completion)
+  if (!partial) return null
+  return {
+    message: { data: JSON.stringify(partial) },
+    completion: partial,
+  }
+}
+
+function processStreamEvent(
+  state: GuardStreamState,
+  value: unknown,
+): ChatCompletionStreamEvent | null {
+  const envelope = isSseEnvelope(value)
+  const message: ServerSentEventMessage =
+    envelope ? value : { data: JSON.stringify(value) }
+  const data = envelope ? parseChunkData(message.data) : value
+  const completion = parseCompletion(data)
+  accumulateChunkTelemetry(state, data)
+
+  if (state.failure) return null
+
+  const failure = getChatCompletionFailure(data, message.event)
+  if (failure) {
+    return recordStreamFailure(state, { message, data, completion, failure })
+  }
+
+  if (message.data?.trim() === "[DONE]") {
+    state.terminalSeen = true
+    state.doneSeen = true
+  }
+  if (hasStringFinishReason(completion)) {
+    state.terminalSeen = true
+  }
+  return { message, completion }
+}
+
+function recordStreamReadFailure(state: GuardStreamState): void {
+  if (state.failure || state.doneSeen) return
+  if (state.terminalSeen && !state.reportPostFinishErrors) return
+  state.failure = {
+    type: "api_error",
+    code: "upstream_stream_error",
+    message: "Upstream chat completion stream failed, retry your request.",
+  }
+}
+
+function finalizeIncompleteStream(state: GuardStreamState): void {
+  if (state.failure || state.terminalSeen) return
+  state.failure = {
+    type: "api_error",
+    code: "incomplete_stream",
+    message:
+      "Upstream chat completion stream ended before a terminal event, retry your request.",
+  }
+}
+
+function buildFinalUsageEvent(
+  state: GuardStreamState,
+): ChatCompletionStreamEvent | null {
+  if (!state.usage && !state.copilotUsage) return null
+  const completion = {
+    ...state.metadata,
+    choices: [],
+    ...(state.usage && { usage: state.usage }),
+    ...(state.copilotUsage && { copilot_usage: state.copilotUsage }),
+  } as ChatCompletionChunk
+  return { message: { data: JSON.stringify(completion) }, completion }
+}
+
+function buildFinalFailureEvent(
+  state: GuardStreamState,
+  failure: ChatCompletionFailure,
+): ChatCompletionStreamEvent {
+  return {
+    message: { event: "error", data: JSON.stringify({ error: failure }) },
+    completion: null,
+    failure,
+    ...(state.upstreamError && { upstreamError: state.upstreamError }),
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function readFailureDetailsFromList(
+  items: ReadonlyArray<unknown>,
+): FailureDetails | null {
+  for (const item of items) {
+    const details = readFailureDetails(item)
+    if (details) return details
+  }
+  return null
+}
+
+function hasFailureDetailField(record: Record<string, unknown>): boolean {
+  return "message" in record || "code" in record || "type" in record
+}
+
 function readFailureDetails(value: unknown): FailureDetails | null {
-  if (typeof value === "string" && value.trim()) return { message: value }
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      const details = readFailureDetails(item)
-      if (details) return details
-    }
+  if (typeof value === "string") {
+    return value.trim() ? { message: value } : null
   }
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return null
-  }
-  if ("message" in value || "code" in value || "type" in value) {
-    return value
-  }
+  if (Array.isArray(value)) return readFailureDetailsFromList(value)
+  if (!isRecord(value)) return null
+  if (hasFailureDetailField(value)) return value
   return "error" in value ? readFailureDetails(value.error) : null
 }
 
@@ -300,33 +435,44 @@ function chunkMetadata(
   }
 }
 
+const PARTIAL_DELTA_TEXT_FIELDS = [
+  "content",
+  "role",
+  "reasoning",
+  "reasoning_text",
+  "reasoning_content",
+  "reasoning_opaque",
+] as const
+
+function hasPartialDeltaContent(
+  choice: ChatCompletionChunk["choices"][number],
+): boolean {
+  const delta = choice.delta
+  if (!delta) return false
+  if (delta.tool_calls?.length) return true
+  for (const field of PARTIAL_DELTA_TEXT_FIELDS) {
+    if (delta[field]) return true
+  }
+  return false
+}
+
 function partialCompletion(
   chunk: ChatCompletionChunk | null,
 ): ChatCompletionChunk | null {
-  const choices = chunk?.choices
-    ?.filter((choice) => {
-      const delta = choice.delta
-      return (
-        delta
-        && (delta.content
-          || delta.role
-          || delta.tool_calls?.length
-          || delta.reasoning
-          || delta.reasoning_text
-          || delta.reasoning_content
-          || delta.reasoning_opaque)
-      )
-    })
-    .map((choice) => ({
+  if (!chunk?.choices?.length) return null
+  const choices: Array<ChatCompletionChunk["choices"][number]> = []
+  for (const choice of chunk.choices) {
+    if (!hasPartialDeltaContent(choice)) continue
+    choices.push({
       index: choice.index,
       delta: choice.delta,
       finish_reason: null,
       logprobs: null,
-    }))
-  return chunk && choices?.length ?
-      ({
-        ...chunkMetadata(chunk),
-        choices,
-      } as ChatCompletionChunk)
-    : null
+    })
+  }
+  if (choices.length === 0) return null
+  return {
+    ...chunkMetadata(chunk),
+    choices,
+  } as ChatCompletionChunk
 }

@@ -1,17 +1,19 @@
 import type { Context } from "hono"
 
-import { events } from "fetch-event-stream"
-import { streamSSE } from "hono/streaming"
+import { streamSSE, type SSEStreamingApi } from "hono/streaming"
 
 import type {
   AnthropicMessageDeltaEvent,
   AnthropicMessagesPayload,
+  AnthropicStreamEventData,
   AnthropicStreamState,
 } from "~/lib/types/anthropic"
 import type {
+  ChatCompletionChunk,
   ChatCompletionErrorResponse,
   ChatCompletionResponse,
   ChatCompletionsPayload,
+  Message,
 } from "~/lib/types/chat-completions"
 
 import {
@@ -55,6 +57,7 @@ import {
 } from "~/routes/messages/completions-stream-translation"
 
 import { forwardProviderChatCompletions } from "~/services/providers/provider-proxy"
+import { createResponsesHttpEventStream } from "~/services/responses-http"
 import { applyMissingExtraBody } from "~/routes/provider/utils"
 import {
   dropUnsupportedThinkingBudget,
@@ -124,11 +127,14 @@ export const handleOpenAICompatibleProviderMessages = async (
     provider,
   })
 
+  const drainAbort = new AbortController()
+  const upstreamSignal = AbortSignal.any([c.req.raw.signal, drainAbort.signal])
+
   const upstreamResponse = await forwardProviderChatCompletions(
     providerConfig,
     openAIPayload,
     c.req.raw.headers,
-    { clientSignal: c.req.raw.signal },
+    { clientSignal: upstreamSignal },
   )
 
   if (!upstreamResponse.ok) {
@@ -150,6 +156,11 @@ export const handleOpenAICompatibleProviderMessages = async (
     return streamOpenAICompatibleProviderMessages({
       c,
       modelConfig,
+      onFailureDrainTimeout: () => {
+        drainAbort.abort(
+          new Error("Failed stream usage drain deadline exceeded"),
+        )
+      },
       payload,
       pricingCurrency: providerConfig.pricingCurrency,
       provider,
@@ -171,6 +182,50 @@ export const handleOpenAICompatibleProviderMessages = async (
   })
 }
 
+const applyOpenAICompatibleBaseOptions = (
+  openAIPayload: ChatCompletionsPayload,
+  options: {
+    isDashScopeProvider: boolean
+    payload: AnthropicMessagesPayload
+  },
+): void => {
+  if (options.isDashScopeProvider) {
+    applyOpenAICompatibleThinkingBudget(openAIPayload, options.payload)
+  } else {
+    dropUnsupportedThinkingBudget(openAIPayload)
+  }
+
+  if (options.payload.top_k !== undefined) {
+    openAIPayload.top_k = options.payload.top_k
+  }
+
+  if (openAIPayload.stream) {
+    openAIPayload.stream_options = {
+      include_usage: true,
+    }
+  }
+}
+
+const applyOpenAICompatibleFinalDefaults = (
+  openAIPayload: ChatCompletionsPayload,
+  options: {
+    contextCache: boolean | undefined
+    isDashScopeProvider: boolean
+  },
+): void => {
+  if (
+    Array.isArray(openAIPayload.tools)
+    && openAIPayload.tools.length > 0
+    && !Object.hasOwn(openAIPayload, "parallel_tool_calls")
+  ) {
+    openAIPayload.parallel_tool_calls = true
+  }
+
+  if (options.contextCache ?? options.isDashScopeProvider) {
+    applyOpenAICompatibleContextCache(openAIPayload)
+  }
+}
+
 export const createOpenAICompatiblePayload = (
   payload: AnthropicMessagesPayload,
   modelConfig: ModelConfig | undefined,
@@ -182,22 +237,10 @@ export const createOpenAICompatiblePayload = (
   })
 
   const isDashScopeProvider = isDashScopeAliyunProvider(providerConfig)
-
-  if (isDashScopeProvider) {
-    applyOpenAICompatibleThinkingBudget(openAIPayload, payload)
-  } else {
-    dropUnsupportedThinkingBudget(openAIPayload)
-  }
-
-  if (payload.top_k !== undefined) {
-    openAIPayload.top_k = payload.top_k
-  }
-
-  if (openAIPayload.stream) {
-    openAIPayload.stream_options = {
-      include_usage: true,
-    }
-  }
+  applyOpenAICompatibleBaseOptions(openAIPayload, {
+    isDashScopeProvider,
+    payload,
+  })
 
   logReasoningTextOpaqueDrops({
     messages: openAIPayload.messages,
@@ -210,35 +253,19 @@ export const createOpenAICompatiblePayload = (
     providerConfig,
   })
 
+  const extraBody = modelConfig?.extraBody
   applyOpenAICompatibleRequestOverrides(openAIPayload, {
-    extraBody: modelConfig?.extraBody,
+    extraBody,
     source: payload as unknown as Record<string, unknown>,
   })
-
-  applyMissingExtraBody(openAIPayload, {
-    extraBody: modelConfig?.extraBody,
-  })
-
-  applyOpenAICompatibleExtraBodyThinkingBudget(openAIPayload, {
-    extraBody: modelConfig?.extraBody,
-  })
-
+  applyMissingExtraBody(openAIPayload, { extraBody })
+  applyOpenAICompatibleExtraBodyThinkingBudget(openAIPayload, { extraBody })
   applyMiMoThinking(openAIPayload, payload)
-
   applyDashScopePreserveThinkingDefault(openAIPayload, providerConfig)
-
-  if (
-    Array.isArray(openAIPayload.tools)
-    && openAIPayload.tools.length > 0
-    && !Object.hasOwn(openAIPayload, "parallel_tool_calls")
-  ) {
-    openAIPayload.parallel_tool_calls = true
-  }
-
-  const contextCacheEnabled = modelConfig?.contextCache ?? isDashScopeProvider
-  if (contextCacheEnabled) {
-    applyOpenAICompatibleContextCache(openAIPayload)
-  }
+  applyOpenAICompatibleFinalDefaults(openAIPayload, {
+    contextCache: modelConfig?.contextCache,
+    isDashScopeProvider,
+  })
 
   return openAIPayload
 }
@@ -268,6 +295,40 @@ export const applyMiMoThinking = (
   }
 }
 
+const resolveOpenAICompatibleReasoningField = (
+  model: string,
+  options: {
+    modelConfig: ModelConfig | undefined
+    providerConfig: ResolvedProviderConfig
+  },
+): "reasoning" | "reasoning_content" =>
+  options.modelConfig?.reasoningField
+  ?? getProviderModelConfig(
+    options.providerConfig.name,
+    model,
+    options.providerConfig,
+  )?.reasoningField
+  ?? "reasoning_content"
+
+const normalizeAssistantReasoningMessage = (
+  message: Message,
+  reasoningField: "reasoning" | "reasoning_content",
+): void => {
+  const reasoningText =
+    message.reasoning_text ?? message.reasoning_content ?? message.reasoning
+  const unusedField: "reasoning" | "reasoning_content" =
+    reasoningField === "reasoning" ? "reasoning_content" : "reasoning"
+  if (reasoningText) {
+    message[reasoningField] ??= reasoningText
+  }
+
+  // Send exactly one reasoning field upstream, even when the history
+  // message carries an empty value in the field this model does not use
+  delete message[unusedField]
+  delete message.reasoning_text
+  delete message.reasoning_opaque
+}
+
 export const normalizeOpenAICompatibleReasoningContent = (
   payload: ChatCompletionsPayload,
   options: {
@@ -278,40 +339,15 @@ export const normalizeOpenAICompatibleReasoningContent = (
   // Some models (e.g. opencode-go hy3/hy4) follow the OpenRouter convention
   // and expect the reasoning text in the "reasoning" field of assistant
   // history messages instead of the default "reasoning_content" field
-  const reasoningField =
-    options.modelConfig?.reasoningField
-    ?? getProviderModelConfig(
-      options.providerConfig.name,
-      payload.model,
-      options.providerConfig,
-    )?.reasoningField
-    ?? "reasoning_content"
+  const reasoningField = resolveOpenAICompatibleReasoningField(
+    payload.model,
+    options,
+  )
 
   for (const message of payload.messages) {
-    if (message.role !== "assistant") {
-      continue
+    if (message.role === "assistant") {
+      normalizeAssistantReasoningMessage(message, reasoningField)
     }
-
-    const reasoningText =
-      message.reasoning_text ?? message.reasoning_content ?? message.reasoning
-    if (reasoningText && reasoningText.length > 0) {
-      if (reasoningField === "reasoning") {
-        message.reasoning ??= reasoningText
-      } else {
-        message.reasoning_content ??= reasoningText
-      }
-    }
-
-    // Send exactly one reasoning field upstream, even when the history
-    // message carries an empty value in the field this model does not use
-    if (reasoningField === "reasoning") {
-      delete message.reasoning_content
-    } else {
-      delete message.reasoning
-    }
-
-    delete message.reasoning_text
-    delete message.reasoning_opaque
   }
 }
 
@@ -330,9 +366,191 @@ export const applyOpenAICompatibleRequestOverrides = (
   }
 }
 
+type GuardedChatStreamEvent =
+  ReturnType<typeof guardChatCompletionsStream> extends (
+    AsyncGenerator<infer T>
+  ) ?
+    T
+  : never
+
+interface OpenAICompatibleMessagesStreamContext {
+  provider: string
+  stream: SSEStreamingApi
+  recordUsage: (
+    usage: UsageTokens,
+    copilotUsage?: CopilotUsageTokens | null,
+  ) => void
+  upstreamResponse: Response
+  onFailureDrainTimeout?: () => void
+  usage: UsageTokens
+  copilotUsage?: CopilotUsageTokens
+  failure?: ChatCompletionFailure
+  terminalEvent?: AnthropicMessageDeltaEvent
+  failureDrainTimedOut: boolean
+  streamState: AnthropicStreamState
+}
+
+const accumulateOpenAICompatibleUsage = (
+  context: OpenAICompatibleMessagesStreamContext,
+  parsed: ChatCompletionChunk,
+): void => {
+  if (parsed.usage) {
+    context.usage = mergeAnthropicUsage(
+      context.usage,
+      normalizeOpenAIUsage(parsed.usage),
+    )
+  }
+  if (parsed.copilot_usage) {
+    context.copilotUsage = mergeCopilotUsage(
+      context.copilotUsage ?? {},
+      copilotUsageToTokens(parsed.copilot_usage),
+    )
+  }
+}
+
+const writeAnthropicSseEvent = async (
+  stream: SSEStreamingApi,
+  event: AnthropicStreamEventData,
+): Promise<void> => {
+  const eventData = JSON.stringify(event)
+  if (event.type !== "error") {
+    debugLazy(logger, () => [
+      "provider.messages.openai_compatible.translated_event:",
+      eventData,
+    ])
+  }
+  await writeSSEIfConnected(stream, {
+    event: event.type,
+    data: eventData,
+  })
+}
+
+const forwardTranslatedChunkEvents = async (
+  context: OpenAICompatibleMessagesStreamContext,
+  parsed: ChatCompletionChunk,
+): Promise<void> => {
+  const translatedEvents = translateChunkToAnthropicEvents(
+    parsed,
+    context.streamState,
+  )
+  for (const event of translatedEvents) {
+    // A finish can still be followed by usage or failure.
+    if (event.type === "message_delta") {
+      context.terminalEvent = event
+      continue
+    }
+    if (event.type === "message_stop") {
+      continue
+    }
+    await writeAnthropicSseEvent(context.stream, event)
+  }
+}
+
+const handleOpenAICompatibleStreamEvent = async (
+  context: OpenAICompatibleMessagesStreamContext,
+  guarded: GuardedChatStreamEvent,
+): Promise<void> => {
+  if (guarded.failure) {
+    context.failure = guarded.failure
+    logger.warn("provider.messages.openai_compatible.generation_failed", {
+      provider: context.provider,
+      type: guarded.failure.type,
+      code: guarded.failure.code,
+      message: guarded.failure.message,
+      failureDrainTimedOut: context.failureDrainTimedOut,
+    })
+    return
+  }
+
+  const { message: chunk, completion: parsed } = guarded
+  if (chunk.event === "ping") {
+    await writeSSEIfConnected(context.stream, {
+      event: "ping",
+      data: '{"type":"ping"}',
+    })
+    return
+  }
+  if (!parsed || !chunk.data || chunk.data === "[DONE]") {
+    return
+  }
+
+  logger.debug(
+    "provider.messages.openai_compatible.raw_stream_event:",
+    chunk.data,
+  )
+  recordChatCompletionFirstToken(parsed)
+  accumulateOpenAICompatibleUsage(context, parsed)
+  await forwardTranslatedChunkEvents(context, parsed)
+}
+
+const flushOpenAICompatibleStreamEnd = async (
+  context: OpenAICompatibleMessagesStreamContext,
+): Promise<void> => {
+  const finalEvents = flushPendingAnthropicStreamEvents(
+    context.streamState,
+    context.failure,
+  )
+  if (!context.failure && finalEvents.length === 0 && context.terminalEvent) {
+    finalEvents.push(context.terminalEvent, { type: "message_stop" })
+  }
+  for (const event of finalEvents) {
+    await writeAnthropicSseEvent(context.stream, event)
+  }
+
+  if (
+    !context.streamState.messageCompleted
+    && !context.streamState.failureEmitted
+  ) {
+    logger.warn("provider.messages.openai_compatible.stream_incomplete:", {
+      provider: context.provider,
+    })
+    const errorEvent = translateErrorToAnthropicErrorEvent()
+    await writeSSEIfConnected(context.stream, {
+      event: errorEvent.type,
+      data: JSON.stringify(errorEvent),
+    })
+  }
+}
+
+const pumpOpenAICompatibleMessagesStream = async (
+  context: OpenAICompatibleMessagesStreamContext,
+): Promise<void> => {
+  try {
+    try {
+      for await (const guarded of guardChatCompletionsStream(
+        createResponsesHttpEventStream(context.upstreamResponse),
+        {
+          reportPostFinishErrors: true,
+          onFailureDrainTimeout: () => {
+            context.failureDrainTimedOut = true
+            context.onFailureDrainTimeout?.()
+          },
+        },
+      )) {
+        await handleOpenAICompatibleStreamEvent(context, guarded)
+      }
+    } catch {
+      logger.warn("provider.messages.openai_compatible.stream_interrupted:", {
+        provider: context.provider,
+      })
+    }
+
+    await flushOpenAICompatibleStreamEnd(context)
+  } finally {
+    try {
+      context.recordUsage(context.usage, context.copilotUsage)
+    } finally {
+      if (!context.stream.closed) {
+        await context.stream.close()
+      }
+    }
+  }
+}
+
 export const streamOpenAICompatibleProviderMessages = ({
   c,
   modelConfig,
+  onFailureDrainTimeout,
   payload,
   pricingCurrency,
   provider,
@@ -341,6 +559,7 @@ export const streamOpenAICompatibleProviderMessages = ({
 }: {
   c: Context
   modelConfig: ModelConfig | undefined
+  onFailureDrainTimeout?: () => void
   payload: AnthropicMessagesPayload
   pricingCurrency: string | undefined
   provider: string
@@ -356,139 +575,25 @@ export const streamOpenAICompatibleProviderMessages = ({
     pricingCurrency,
     usageEndpoint,
   )
-  return streamSSE(c, async (stream) => {
-    let usage: UsageTokens = {}
-    let copilotUsage: CopilotUsageTokens | undefined
-    let failure: ChatCompletionFailure | undefined
-    let terminalEvent: AnthropicMessageDeltaEvent | undefined
-    const streamState: AnthropicStreamState = {
-      messageStartSent: false,
-      messageCompleted: false,
-      contentBlockIndex: 0,
-      contentBlockOpen: false,
-      toolCalls: {},
-      thinkingBlockOpen: false,
-    }
-
-    try {
-      try {
-        for await (const guarded of guardChatCompletionsStream(
-          events(upstreamResponse),
-          { reportPostFinishErrors: true },
-        )) {
-          if (guarded.failure) {
-            failure = guarded.failure
-            logger.warn(
-              "provider.messages.openai_compatible.generation_failed",
-              {
-                provider,
-                type: failure.type,
-                code: failure.code,
-                message: failure.message,
-              },
-            )
-            continue
-          }
-          const { message: chunk, completion: parsed } = guarded
-          if (chunk.event === "ping") {
-            await writeSSEIfConnected(stream, {
-              event: "ping",
-              data: '{"type":"ping"}',
-            })
-            continue
-          }
-          if (!parsed || !chunk.data || chunk.data === "[DONE]") {
-            continue
-          }
-          logger.debug(
-            "provider.messages.openai_compatible.raw_stream_event:",
-            chunk.data,
-          )
-          recordChatCompletionFirstToken(parsed)
-          if (parsed.usage) {
-            usage = mergeAnthropicUsage(
-              usage,
-              normalizeOpenAIUsage(parsed.usage),
-            )
-          }
-          if (parsed.copilot_usage) {
-            copilotUsage = mergeCopilotUsage(
-              copilotUsage ?? {},
-              copilotUsageToTokens(parsed.copilot_usage),
-            )
-          }
-
-          const translatedEvents = translateChunkToAnthropicEvents(
-            parsed,
-            streamState,
-          )
-          for (const event of translatedEvents) {
-            // A finish can still be followed by usage or failure.
-            if (event.type === "message_delta") {
-              terminalEvent = event
-              continue
-            }
-            if (event.type === "message_stop") {
-              continue
-            }
-            const eventData = JSON.stringify(event)
-            debugLazy(logger, () => [
-              "provider.messages.openai_compatible.translated_event:",
-              eventData,
-            ])
-            await writeSSEIfConnected(stream, {
-              event: event.type,
-              data: eventData,
-            })
-          }
-        }
-      } catch {
-        logger.warn("provider.messages.openai_compatible.stream_interrupted:", {
-          provider,
-        })
-      }
-
-      const finalEvents = flushPendingAnthropicStreamEvents(
-        streamState,
-        failure,
-      )
-      if (!failure && finalEvents.length === 0 && terminalEvent) {
-        finalEvents.push(terminalEvent, { type: "message_stop" })
-      }
-      for (const event of finalEvents) {
-        const eventData = JSON.stringify(event)
-        if (event.type !== "error") {
-          debugLazy(logger, () => [
-            "provider.messages.openai_compatible.translated_event:",
-            eventData,
-          ])
-        }
-        await writeSSEIfConnected(stream, {
-          event: event.type,
-          data: eventData,
-        })
-      }
-
-      if (!streamState.messageCompleted && !streamState.failureEmitted) {
-        logger.warn("provider.messages.openai_compatible.stream_incomplete:", {
-          provider,
-        })
-        const errorEvent = translateErrorToAnthropicErrorEvent()
-        await writeSSEIfConnected(stream, {
-          event: errorEvent.type,
-          data: JSON.stringify(errorEvent),
-        })
-      }
-    } finally {
-      try {
-        recordUsage(usage, copilotUsage)
-      } finally {
-        if (!stream.closed) {
-          await stream.close()
-        }
-      }
-    }
-  })
+  return streamSSE(c, (stream) =>
+    pumpOpenAICompatibleMessagesStream({
+      failureDrainTimedOut: false,
+      onFailureDrainTimeout,
+      provider,
+      recordUsage,
+      stream,
+      streamState: {
+        messageStartSent: false,
+        messageCompleted: false,
+        contentBlockIndex: 0,
+        contentBlockOpen: false,
+        toolCalls: {},
+        thinkingBlockOpen: false,
+      },
+      upstreamResponse,
+      usage: {},
+    }),
+  )
 }
 
 export const respondOpenAICompatibleProviderMessagesJson = (

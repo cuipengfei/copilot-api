@@ -1,6 +1,6 @@
 import type { ServerSentEventMessage } from "fetch-event-stream"
 import type { Context } from "hono"
-import { streamSSE } from "hono/streaming"
+import { streamSSE, type SSEStreamingApi } from "hono/streaming"
 
 import {
   getChatCompletionFailure,
@@ -22,7 +22,10 @@ import {
   type CopilotUsageTokens,
   type UsageTokens,
 } from "~/lib/token-usage"
-import type { ChatCompletionResponse } from "~/lib/types/chat-completions"
+import type {
+  ChatCompletionErrorResponse,
+  ChatCompletionResponse,
+} from "~/lib/types/chat-completions"
 import type {
   ResponseStreamEvent,
   ResponsesPayload,
@@ -37,6 +40,7 @@ import {
   translateChatCompletionChunkToResponsesStreamEvents,
   translateChatCompletionToResponsesResult,
   translateResponsesToChatCompletions,
+  type ChatCompletionToResponsesStreamState,
 } from "./responses-from-chat"
 import { compactInputByLatestCompaction } from "./utils"
 
@@ -45,6 +49,55 @@ const logger = createHandlerLogger("responses-chat-handler")
 export const responsesChatDependencies = {
   createChatCompletions,
 }
+
+type GuardedChatStreamEvent =
+  ReturnType<typeof guardChatCompletionsStream> extends (
+    AsyncGenerator<infer Event>
+  ) ?
+    Event
+  : never
+
+type UsageRecorder = (
+  usage: UsageTokens,
+  copilotUsage?: CopilotUsageTokens | null,
+) => void
+
+interface NonStreamingChatFallbackOptions {
+  payloadModel: string
+  streamRequested: boolean
+  chatResponse: ChatCompletionResponse | ChatCompletionErrorResponse
+  upstreamHeaders: Headers | null
+  recordUsage: UsageRecorder
+}
+
+interface StreamResponsesViaChatOptions {
+  model: string
+  chatResponse: AsyncIterable<ServerSentEventMessage>
+  clientSignal: AbortSignal | undefined
+  drainAbort: AbortController
+  recordUsage: UsageRecorder
+}
+
+interface ResponsesChatStreamSession {
+  stream: SSEStreamingApi
+  state: ChatCompletionToResponsesStreamState
+  model: string
+  chatResponse: AsyncIterable<ServerSentEventMessage>
+  clientSignal: AbortSignal | undefined
+  recordUsage: UsageRecorder
+  chunkCount: number
+  terminalEventType: ResponseStreamEvent["type"] | undefined
+  streamErrored: boolean
+  failureDrainTimedOut: boolean
+  usage: UsageTokens
+  copilotUsage: CopilotUsageTokens
+}
+
+const TERMINAL_RESPONSES_EVENT_TYPES = new Set<ResponseStreamEvent["type"]>([
+  "response.completed",
+  "response.incomplete",
+  "response.failed",
+])
 
 const isChatCompletionResponse = (
   value: unknown,
@@ -56,6 +109,187 @@ const isChatCompletionResponse = (
     && value.object === "chat.completion"
   )
 }
+
+const handleNonStreamingChatFallback = (
+  c: Context,
+  options: NonStreamingChatFallbackOptions,
+): Response => {
+  const { chatResponse } = options
+  const failure = getChatCompletionFailure(chatResponse)
+  if (failure) {
+    logger.error("Chat completion failed", {
+      type: failure.type,
+      code: failure.code,
+      message: failure.message,
+    })
+  }
+  if (
+    !failure
+    && (options.streamRequested || !isChatCompletionResponse(chatResponse))
+  ) {
+    return c.json(
+      {
+        error: {
+          message: "Chat Completions fallback did not return a completion",
+          type: "invalid_request_error",
+        },
+      },
+      502,
+    )
+  }
+  options.recordUsage(
+    normalizeOpenAIUsage(chatResponse.usage),
+    copilotUsageToTokens(chatResponse.copilot_usage),
+  )
+  const result = translateChatCompletionToResponsesResult(chatResponse)
+  result.model ||= options.payloadModel
+  return jsonWithForwardedHeaders(result, options.upstreamHeaders, {
+    status: failure ? 502 : 200,
+  })
+}
+
+const emitResponsesStreamEvents = async (
+  session: ResponsesChatStreamSession,
+  events: ReadonlyArray<ResponseStreamEvent>,
+): Promise<void> => {
+  for (const event of events) {
+    if (TERMINAL_RESPONSES_EVENT_TYPES.has(event.type)) {
+      session.terminalEventType = event.type
+    }
+    await writeSSEIfConnected(session.stream, {
+      event: event.type,
+      data: JSON.stringify(event),
+    })
+  }
+}
+
+const processResponsesChatStreamEvent = async (
+  session: ResponsesChatStreamSession,
+  guarded: GuardedChatStreamEvent,
+): Promise<void> => {
+  if (guarded.failure) {
+    session.state.failure ??= guarded.failure
+    logger.error("Chat completion failed", {
+      type: guarded.failure.type,
+      code: guarded.failure.code,
+      message: guarded.failure.message,
+      failureDrainTimedOut: session.failureDrainTimedOut,
+    })
+    return
+  }
+  const chunk = guarded.completion
+  if (!chunk) return
+  session.chunkCount++
+  writeStreamLog({
+    model: session.model,
+    chunks: session.chunkCount,
+    done: false,
+  })
+  if (chunk.usage) {
+    session.usage = normalizeOpenAIUsage(chunk.usage)
+  }
+  if (chunk.copilot_usage) {
+    session.copilotUsage = mergeCopilotUsage(
+      session.copilotUsage,
+      copilotUsageToTokens(chunk.copilot_usage),
+    )
+  }
+  await emitResponsesStreamEvents(
+    session,
+    translateChatCompletionChunkToResponsesStreamEvents(chunk, session.state),
+  )
+}
+
+const handleResponsesChatStreamError = async (
+  session: ResponsesChatStreamSession,
+  error: unknown,
+): Promise<void> => {
+  session.streamErrored = true
+  if (session.state.terminalEmitted) return
+  session.state.failure ??=
+    getChatCompletionFailure(
+      { error: error instanceof Error ? error.message : error },
+      "error",
+    ) ?? undefined
+  await emitResponsesStreamEvents(
+    session,
+    flushChatCompletionToResponsesStreamEvents(session.state),
+  )
+}
+
+const finalizeResponsesChatStream = async (
+  session: ResponsesChatStreamSession,
+): Promise<void> => {
+  try {
+    session.recordUsage(session.usage, session.copilotUsage)
+    if (
+      !session.streamErrored
+      && session.terminalEventType === "response.completed"
+      && !session.stream.aborted
+      && !session.clientSignal?.aborted
+    ) {
+      logResponsesCompletion({
+        model: session.model,
+        response: session.chatResponse,
+        chunks: session.chunkCount,
+      })
+    } else if (session.chunkCount > 0) {
+      writeStreamLog(
+        { model: session.model, chunks: session.chunkCount, done: false },
+        true,
+      )
+    }
+  } finally {
+    if (!session.stream.closed) await session.stream.close()
+  }
+}
+
+const streamResponsesViaChat = (
+  c: Context,
+  options: StreamResponsesViaChatOptions,
+): Response =>
+  streamSSE(c, async (stream) => {
+    const session: ResponsesChatStreamSession = {
+      stream,
+      state: createChatCompletionToResponsesStreamState(),
+      model: options.model,
+      chatResponse: options.chatResponse,
+      clientSignal: options.clientSignal,
+      recordUsage: options.recordUsage,
+      chunkCount: 0,
+      terminalEventType: undefined,
+      streamErrored: false,
+      failureDrainTimedOut: false,
+      usage: {},
+      copilotUsage: {},
+    }
+
+    try {
+      for await (const guarded of guardChatCompletionsStream(
+        options.chatResponse,
+        {
+          reportPostFinishErrors: true,
+          onFailureDrainTimeout: () => {
+            session.failureDrainTimedOut = true
+            options.drainAbort.abort(
+              new Error("Failed stream usage drain deadline exceeded"),
+            )
+          },
+        },
+      )) {
+        await processResponsesChatStreamEvent(session, guarded)
+      }
+
+      await emitResponsesStreamEvents(
+        session,
+        flushChatCompletionToResponsesStreamEvents(session.state),
+      )
+    } catch (error) {
+      await handleResponsesChatStreamError(session, error)
+    } finally {
+      await finalizeResponsesChatStream(session)
+    }
+  })
 
 export async function handleResponsesViaChatCompletions(
   c: Context,
@@ -74,10 +308,15 @@ export async function handleResponsesViaChatCompletions(
     model: options.payload.model,
   })
   const chatPayload = translateResponsesToChatCompletions(options.payload)
+  const drainAbort = new AbortController()
+  const upstreamSignal =
+    options.clientSignal ?
+      AbortSignal.any([options.clientSignal, drainAbort.signal])
+    : drainAbort.signal
   const chatResponse = await responsesChatDependencies.createChatCompletions(
     chatPayload,
     {
-      clientSignal: options.clientSignal,
+      clientSignal: upstreamSignal,
       requestId: options.requestId,
       sessionId: options.sessionId,
       subagentMarker: options.subagentMarker,
@@ -87,36 +326,12 @@ export async function handleResponsesViaChatCompletions(
   applyForwardableResponseHeaders(c, upstreamHeaders)
 
   if (!isAsyncIterable<ServerSentEventMessage>(chatResponse)) {
-    const failure = getChatCompletionFailure(chatResponse)
-    if (failure) {
-      logger.error("Chat completion failed", {
-        type: failure.type,
-        code: failure.code,
-        message: failure.message,
-      })
-    }
-    if (
-      !failure
-      && (options.payload.stream || !isChatCompletionResponse(chatResponse))
-    ) {
-      return c.json(
-        {
-          error: {
-            message: "Chat Completions fallback did not return a completion",
-            type: "invalid_request_error",
-          },
-        },
-        502,
-      )
-    }
-    recordUsage(
-      normalizeOpenAIUsage(chatResponse.usage),
-      copilotUsageToTokens(chatResponse.copilot_usage),
-    )
-    const result = translateChatCompletionToResponsesResult(chatResponse)
-    result.model ||= options.payload.model
-    return jsonWithForwardedHeaders(result, upstreamHeaders, {
-      status: failure ? 502 : 200,
+    return handleNonStreamingChatFallback(c, {
+      payloadModel: options.payload.model,
+      streamRequested: Boolean(options.payload.stream),
+      chatResponse,
+      upstreamHeaders,
+      recordUsage,
     })
   }
 
@@ -132,113 +347,11 @@ export async function handleResponsesViaChatCompletions(
     )
   }
 
-  return streamSSE(c, async (stream) => {
-    const state = createChatCompletionToResponsesStreamState()
-    let chunkCount = 0
-    let terminalEventType: ResponseStreamEvent["type"] | undefined
-    let streamErrored = false
-    let usage: UsageTokens = {}
-    let copilotUsage: CopilotUsageTokens = {}
-    const rememberTerminalEvent = (eventType: ResponseStreamEvent["type"]) => {
-      if (
-        eventType === "response.completed"
-        || eventType === "response.incomplete"
-        || eventType === "response.failed"
-      ) {
-        terminalEventType = eventType
-      }
-    }
-
-    try {
-      for await (const {
-        completion: chunk,
-        failure,
-      } of guardChatCompletionsStream(chatResponse, {
-        reportPostFinishErrors: true,
-      })) {
-        if (failure) {
-          state.failure ??= failure
-          logger.error("Chat completion failed", {
-            type: failure.type,
-            code: failure.code,
-            message: failure.message,
-          })
-          continue
-        }
-        if (!chunk) continue
-        chunkCount++
-        writeStreamLog({
-          model: options.payload.model,
-          chunks: chunkCount,
-          done: false,
-        })
-        if (chunk.usage) {
-          usage = normalizeOpenAIUsage(chunk.usage)
-        }
-        if (chunk.copilot_usage) {
-          copilotUsage = mergeCopilotUsage(
-            copilotUsage,
-            copilotUsageToTokens(chunk.copilot_usage),
-          )
-        }
-        for (const event of translateChatCompletionChunkToResponsesStreamEvents(
-          chunk,
-          state,
-        )) {
-          rememberTerminalEvent(event.type)
-          await writeSSEIfConnected(stream, {
-            event: event.type,
-            data: JSON.stringify(event),
-          })
-        }
-      }
-
-      for (const event of flushChatCompletionToResponsesStreamEvents(state)) {
-        rememberTerminalEvent(event.type)
-        await writeSSEIfConnected(stream, {
-          event: event.type,
-          data: JSON.stringify(event),
-        })
-      }
-    } catch (error) {
-      streamErrored = true
-      if (!state.terminalEmitted) {
-        state.failure ??=
-          getChatCompletionFailure(
-            { error: error instanceof Error ? error.message : error },
-            "error",
-          ) ?? undefined
-        for (const event of flushChatCompletionToResponsesStreamEvents(state)) {
-          rememberTerminalEvent(event.type)
-          await writeSSEIfConnected(stream, {
-            event: event.type,
-            data: JSON.stringify(event),
-          })
-        }
-      }
-    } finally {
-      try {
-        recordUsage(usage, copilotUsage)
-        if (
-          !streamErrored
-          && terminalEventType === "response.completed"
-          && !stream.aborted
-          && !options.clientSignal?.aborted
-        ) {
-          logResponsesCompletion({
-            model: options.payload.model,
-            response: chatResponse,
-            chunks: chunkCount,
-          })
-        } else if (chunkCount > 0) {
-          writeStreamLog(
-            { model: options.payload.model, chunks: chunkCount, done: false },
-            true,
-          )
-        }
-      } finally {
-        if (!stream.closed) await stream.close()
-      }
-    }
+  return streamResponsesViaChat(c, {
+    model: options.payload.model,
+    chatResponse,
+    clientSignal: options.clientSignal,
+    drainAbort,
+    recordUsage,
   })
 }

@@ -3088,6 +3088,133 @@ describe("responses handler upstream header forwarding across fallbacks", () => 
     expect(entries.some((entry) => entry.includes("✓"))).toBe(false)
     expect(stdout.entries().at(-1)?.endsWith("\n")).toBe(true)
   })
+
+  test("returns 502 when a streaming chat fallback request receives a non-streaming response", async () => {
+    state.models = {
+      object: "list",
+      data: [
+        {
+          capabilities: { limits: { max_prompt_tokens: 128000 } },
+          id: "chat-fallback-test",
+          supported_endpoints: ["/v1/chat/completions"],
+        },
+      ],
+    } as typeof state.models
+    responsesChatDependencies.createChatCompletions = mock(() =>
+      Promise.resolve({
+        id: "chatcmpl-nonstream",
+        object: "chat.completion",
+        created: 1,
+        model: "chat-fallback-test",
+        choices: [
+          {
+            index: 0,
+            message: { role: "assistant", content: "unexpected json" },
+            finish_reason: "stop",
+            logprobs: null,
+          },
+        ],
+      } as ChatCompletionResponse),
+    )
+
+    const response = await createApp().request("/v1/responses", {
+      body: JSON.stringify({
+        input: "hello",
+        model: "chat-fallback-test",
+        stream: true,
+      }),
+      headers: { "content-type": "application/json" },
+      method: "POST",
+    })
+
+    expect(response.status).toBe(502)
+    expect(await response.json()).toEqual({
+      error: {
+        message: "Chat Completions fallback did not return a completion",
+        type: "invalid_request_error",
+      },
+    })
+  })
+
+  test("returns 502 when a non-streaming chat fallback request receives a stream", async () => {
+    state.models = {
+      object: "list",
+      data: [
+        {
+          capabilities: { limits: { max_prompt_tokens: 128000 } },
+          id: "chat-fallback-test",
+          supported_endpoints: ["/v1/chat/completions"],
+        },
+      ],
+    } as typeof state.models
+    responsesChatDependencies.createChatCompletions = mock(
+      (payload: ChatCompletionsPayload) =>
+        Promise.resolve(createChatStream(payload.model)),
+    ) as typeof responsesChatDependencies.createChatCompletions
+
+    const response = await createApp().request("/v1/responses", {
+      body: JSON.stringify({
+        input: "hello",
+        model: "chat-fallback-test",
+        stream: false,
+      }),
+      headers: { "content-type": "application/json" },
+      method: "POST",
+    })
+
+    expect(response.status).toBe(502)
+    expect(await response.json()).toEqual({
+      error: {
+        message: "Chat Completions fallback returned a stream",
+        type: "invalid_request_error",
+      },
+    })
+  })
+
+  test("emits response.failed without completion check when SSE writing fails during chat fallback", async () => {
+    state.models = {
+      object: "list",
+      data: [
+        {
+          capabilities: { limits: { max_prompt_tokens: 128000 } },
+          id: "chat-fallback-test",
+          supported_endpoints: ["/v1/chat/completions"],
+        },
+      ],
+    } as typeof state.models
+    responsesChatDependencies.createChatCompletions = mock(
+      (payload: ChatCompletionsPayload) =>
+        Promise.resolve(createChatStream(payload.model)),
+    ) as typeof responsesChatDependencies.createChatCompletions
+    const writeSpy = spyOn(
+      SSEStreamingApi.prototype,
+      "writeSSE",
+    ).mockRejectedValueOnce(new Error("downstream write failed"))
+    const stdout = captureStreamLogs()
+    let body: string
+
+    try {
+      const response = await createApp().request("/v1/responses", {
+        body: JSON.stringify({
+          input: "hello",
+          model: "chat-fallback-test",
+          stream: true,
+        }),
+        headers: { "content-type": "application/json" },
+        method: "POST",
+      })
+      expect(response.status).toBe(200)
+      body = await response.text()
+    } finally {
+      writeSpy.mockRestore()
+      stdout.restore()
+    }
+
+    expect(body).toContain("event: response.failed")
+    expect(body).toContain("downstream write failed")
+    expect(body).not.toContain("event: response.completed")
+    expect(stdout.entries().some((entry) => entry.includes("✓"))).toBe(false)
+  })
 })
 
 describe("Responses compaction stream IDs", () => {
