@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test"
 import { Hono } from "hono"
+import { SSEStreamingApi } from "hono/streaming"
 import { z } from "zod"
+import { HTTPError } from "~/lib/http/error"
 import { requestContext, type RequestTiming } from "~/lib/http/request-context"
 
 import type {
@@ -129,6 +131,7 @@ beforeEach(async () => {
   messagesApiFlowDependencies.createChatCompletions = createChatCompletions
   messagesApiFlowDependencies.createMessages = createMessages
   messagesApiFlowDependencies.createResponses = createResponses
+  messagesApiFlowDependencies.getRawProviderConfig = () => null
   responsesUtilsDependencies.getModelResponsesApiCompactThreshold = () =>
     undefined
   responsesUtilsDependencies.isContextManagementEnabledForMessages = () => true
@@ -183,8 +186,11 @@ test("messages Chat Completions flow shares the trace root cache key with dispat
   expect(capturedPayload?.prompt_cache_key).toBe("root")
 })
 
+const UNSUPPORTED_PDF_NOTICE =
+  "PDF/document content is not supported by this Chat Completions upstream. Use the available text extracted from the document."
+
 test.each(["catalog", "live"])(
-  "messages Chat Completions flow preserves PDFs supported by %s metadata",
+  "messages Chat Completions flow falls back to text notice for PDFs even when %s metadata advertises PDF",
   async (source) => {
     const selectedModel = createModel([])
     if (source === "live") {
@@ -235,19 +241,154 @@ test.each(["catalog", "live"])(
       expect(response.status).toBe(200)
       expect(capturedPayload?.messages[0]).toMatchObject({
         role: "user",
-        content: [
-          {
-            type: "file",
-            file: {
-              file_data: "data:application/pdf;base64,pdf-data",
-              filename: "report.pdf",
-            },
-          },
-        ],
+        content: [{ type: "text", text: UNSUPPORTED_PDF_NOTICE }],
       })
     } finally {
       installModelsDevCatalog(modelsDevCatalogFixture)
     }
+  },
+)
+
+test("messages Chat Completions flow downgrades PDFs inside tool_result by default", async () => {
+  const selectedModel = createModel([])
+  selectedModel.capabilities.limits.vision = {
+    supported_media_types: ["application/pdf"],
+  }
+
+  const response = await handleWithChatCompletions(
+    createContext(),
+    {
+      model: "gpt-test",
+      max_tokens: 128,
+      messages: [
+        { role: "user", content: "Read report.pdf" },
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "call_1",
+              name: "read_file",
+              input: { path: "report.pdf" },
+            },
+          ],
+        },
+        {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "call_1",
+              content: [
+                {
+                  type: "document",
+                  source: {
+                    type: "base64",
+                    media_type: "application/pdf",
+                    data: "pdf-data",
+                  },
+                  title: "report.pdf",
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+    { logger, requestId: "request-tool-pdf", selectedModel },
+  )
+
+  expect(response.status).toBe(200)
+  expect(capturedPayload?.messages).toHaveLength(3)
+  expect(capturedPayload?.messages[2]).toMatchObject({
+    role: "tool",
+    tool_call_id: "call_1",
+    content: UNSUPPORTED_PDF_NOTICE,
+  })
+})
+
+test.each([
+  {
+    name: "explicit true on selected raw model ID",
+    model: "client-alias",
+    withSelectedModel: true,
+    configKey: "gpt-test",
+    supportPdf: true,
+    expectedFile: true,
+  },
+  {
+    name: "explicit true on requested model ID fallback",
+    model: "client-alias",
+    withSelectedModel: true,
+    configKey: "client-alias",
+    supportPdf: true,
+    expectedFile: true,
+  },
+  {
+    name: "explicit true without selectedModel",
+    model: "gpt-test",
+    withSelectedModel: false,
+    configKey: "gpt-test",
+    supportPdf: true,
+    expectedFile: true,
+  },
+  {
+    name: "explicit false on selected raw model ID",
+    model: "gpt-test",
+    withSelectedModel: true,
+    configKey: "gpt-test",
+    supportPdf: false,
+    expectedFile: false,
+  },
+])(
+  "messages Chat Completions flow respects per-model supportPdf config ($name)",
+  async ({ model, withSelectedModel, configKey, supportPdf, expectedFile }) => {
+    messagesApiFlowDependencies.getRawProviderConfig = () => ({
+      models: { [configKey]: { supportPdf } },
+    })
+    const selectedModel = withSelectedModel ? createModel([]) : undefined
+
+    const response = await handleWithChatCompletions(
+      createContext(),
+      {
+        model,
+        max_tokens: 128,
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "document",
+                source: {
+                  type: "base64",
+                  media_type: "application/pdf",
+                  data: "pdf-data",
+                },
+                title: "report.pdf",
+              },
+            ],
+          },
+        ],
+      },
+      { logger, requestId: "request-pdf-config", selectedModel },
+    )
+
+    expect(response.status).toBe(200)
+    expect(capturedPayload?.messages[0]).toMatchObject({
+      role: "user",
+      content:
+        expectedFile ?
+          [
+            {
+              type: "file",
+              file: {
+                file_data: "data:application/pdf;base64,pdf-data",
+                filename: "report.pdf",
+              },
+            },
+          ]
+        : [{ type: "text", text: UNSUPPORTED_PDF_NOTICE }],
+    })
   },
 )
 
@@ -2434,9 +2575,203 @@ test("messages Responses flow enables vision option for tool_result images", asy
   })
 })
 
+test("messages API flows only apply schema conversion and capability checks when enabled", async () => {
+  const schemaPayload: AnthropicMessagesPayload = {
+    model: "gpt-test",
+    max_tokens: 128,
+    messages: [{ role: "user", content: "return json" }],
+    output_config: {
+      format: {
+        type: "json_schema",
+        schema: {
+          type: "object",
+          properties: { ok: { type: "boolean" } },
+        },
+      },
+    },
+  }
+
+  const chatRes = await handleWithChatCompletions(
+    createContext(),
+    schemaPayload,
+    {
+      logger,
+      requestId: "req-so-chat",
+      selectedModel: createModel([], { structuredOutputs: true }),
+      forwardStructuredOutput: true,
+    },
+  )
+  expect(chatRes.status).toBe(200)
+  expect(capturedPayload?.response_format).toEqual({
+    type: "json_schema",
+    json_schema: {
+      name: "response",
+      schema: {
+        type: "object",
+        properties: { ok: { type: "boolean" } },
+      },
+    },
+  })
+
+  const legacyOptions = {
+    logger,
+    requestId: "req-so-messages",
+    selectedModel: createModel([], { structuredOutputs: false }),
+  }
+  const legacyChat = await handleWithChatCompletions(
+    createContext(),
+    schemaPayload,
+    legacyOptions,
+  )
+  expect(legacyChat.status).toBe(200)
+  expect(capturedPayload?.response_format).toBeUndefined()
+
+  const legacyResponses = await handleWithResponsesApi(
+    createContext(),
+    schemaPayload,
+    legacyOptions,
+  )
+  expect(legacyResponses.status).toBe(200)
+  expect(capturedResponsesPayload?.text).toBeUndefined()
+
+  const legacyMessages = await handleWithMessagesApi(
+    createContext(),
+    schemaPayload,
+    legacyOptions,
+  )
+  expect(legacyMessages.status).toBe(200)
+  expect(capturedMessagesPayload?.output_config?.format).toEqual(
+    schemaPayload.output_config?.format,
+  )
+
+  const expectBadRequest = async (run: () => Promise<Response>) => {
+    let caught: unknown
+    try {
+      await run()
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(HTTPError)
+    expect((caught as HTTPError).response.status).toBe(400)
+  }
+
+  await expectBadRequest(() =>
+    handleWithChatCompletions(createContext(), schemaPayload, {
+      logger,
+      requestId: "req-so-chat-unsupported",
+      selectedModel: createModel([], { structuredOutputs: false }),
+      forwardStructuredOutput: true,
+    }),
+  )
+
+  await expectBadRequest(() =>
+    handleWithResponsesApi(createContext(), schemaPayload, {
+      logger,
+      requestId: "req-so-resp-unsupported",
+      selectedModel: createModel(["/responses"], { structuredOutputs: false }),
+      forwardStructuredOutput: true,
+    }),
+  )
+
+  await expectBadRequest(() =>
+    handleWithMessagesApi(createContext(), schemaPayload, {
+      logger,
+      requestId: "req-so-msg-unsupported",
+      selectedModel: createModel(["/v1/messages"], {
+        structuredOutputs: false,
+      }),
+      forwardStructuredOutput: true,
+    }),
+  )
+})
+
+test.each([false, true])(
+  "messages Chat Completions stream handles trailing finish-chunk signature with omitTrailingThinkingSignature=%s",
+  async (omitTrailingThinkingSignature) => {
+    createChatCompletions.mockImplementationOnce(
+      () =>
+        Promise.resolve(
+          createChatCompletionsStream([
+            {
+              id: "cmpl-gemini-flow",
+              object: "chat.completion.chunk",
+              created: 0,
+              model: "gemini-4-argon",
+              choices: [
+                {
+                  index: 0,
+                  delta: { role: "assistant", content: "Pong!" },
+                  finish_reason: null,
+                  logprobs: null,
+                },
+              ],
+            },
+            {
+              id: "cmpl-gemini-flow",
+              object: "chat.completion.chunk",
+              created: 0,
+              model: "gemini-4-argon",
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    content: null,
+                    reasoning_opaque: "gemini-signature",
+                  },
+                  finish_reason: "stop",
+                  logprobs: null,
+                },
+              ],
+            },
+            "[DONE]",
+          ]),
+        ) as unknown as Promise<ChatCompletionResponse>,
+    )
+
+    const app = new Hono()
+    app.post("/", (c) =>
+      handleWithChatCompletions(
+        c,
+        {
+          model: "gemini-4-argon",
+          max_tokens: 128,
+          stream: true,
+          messages: [{ role: "user", content: "Say pong" }],
+        },
+        {
+          logger,
+          requestId: `req-gemini-sig-${String(omitTrailingThinkingSignature)}`,
+          omitTrailingThinkingSignature,
+        },
+      ),
+    )
+
+    const response = await app.request("/", { method: "POST" })
+    expect(response.status).toBe(200)
+    const events = parseSseEvents(await response.text()).map(
+      (event) =>
+        JSON.parse(event.data) as {
+          type: string
+          content_block?: { type: string }
+        },
+    )
+    const blockTypes = events
+      .filter((event) => event.type === "content_block_start")
+      .map((event) => event.content_block?.type)
+
+    expect(blockTypes).toEqual(
+      omitTrailingThinkingSignature ? ["text"] : ["text", "thinking"],
+    )
+    expect(events.at(-1)).toEqual({ type: "message_stop" })
+  },
+)
+
 const createModel = (
   supportedEndpoints: Array<string>,
-  options: { reasoningEffort?: Array<string> } = {},
+  options: {
+    reasoningEffort?: Array<string>
+    structuredOutputs?: boolean
+  } = {},
 ): Model => ({
   capabilities: {
     family: "gpt",
@@ -2444,10 +2779,14 @@ const createModel = (
       max_prompt_tokens: 128000,
     },
     object: "model_capabilities",
-    supports:
-      options.reasoningEffort === undefined ?
+    supports: {
+      ...(options.reasoningEffort === undefined ?
         {}
-      : { reasoning_effort: options.reasoningEffort },
+      : { reasoning_effort: options.reasoningEffort }),
+      ...(options.structuredOutputs === undefined ?
+        {}
+      : { structured_outputs: options.structuredOutputs }),
+    },
     tokenizer: "o200k_base",
     type: "chat",
   },
@@ -2660,4 +2999,246 @@ test("messages Messages flow forwards upstream quota headers", async () => {
   expect(response.headers.get("x-usage-ratelimit-session")).toBe(
     "remaining=4;resetAt=2026-07-05T14:00:00.000Z",
   )
+})
+
+test("messages Responses WebSocket stream preserves source headers read before peek and iterates prepared stream", async () => {
+  async function* wsStream() {
+    await Promise.resolve()
+    yield {
+      event: "response.created",
+      data: JSON.stringify({
+        type: "response.created",
+        sequence_number: 0,
+        response: {
+          ...createResponsesResult("gpt-test"),
+          status: "in_progress",
+        },
+      }),
+    }
+    yield {
+      event: "response.output_text.delta",
+      data: JSON.stringify({
+        type: "response.output_text.delta",
+        delta: "hello",
+        item_id: "msg_1",
+        output_index: 0,
+        content_index: 0,
+        sequence_number: 1,
+      }),
+    }
+    yield {
+      event: "response.completed",
+      data: JSON.stringify({
+        type: "response.completed",
+        sequence_number: 2,
+        response: {
+          ...createResponsesResult("gpt-test"),
+          output: [
+            {
+              id: "msg_1",
+              type: "message",
+              role: "assistant",
+              status: "completed",
+              content: [
+                { type: "output_text", text: "hello", annotations: [] },
+              ],
+            },
+          ],
+          usage: {
+            input_tokens: 4,
+            output_tokens: 2,
+            total_tokens: 6,
+          },
+        },
+      }),
+    }
+  }
+
+  createResponses.mockImplementationOnce(
+    (
+      payload: ResponsesPayload,
+      options: { transport?: ResponsesTransport },
+    ) => {
+      capturedResponsesPayload = payload
+      capturedResponsesOptions = options
+      return Promise.resolve(
+        attachResponseHeaders(
+          wsStream(),
+          new Headers({
+            "x-quota-snapshot-premium_interactions": "ent=500;rem=42",
+          }),
+        ),
+      )
+    },
+  )
+
+  const app = new Hono()
+  app.post("/v1/messages", (c) =>
+    handleWithResponsesApi(
+      c,
+      {
+        max_tokens: 128,
+        messages: [{ role: "user", content: "hello" }],
+        model: "gpt-test",
+        stream: true,
+      },
+      {
+        logger,
+        requestId: "request-ws-peek-headers",
+        selectedModel: createModel(["/responses", "ws:/responses"]),
+      },
+    ),
+  )
+
+  const closeSpy = spyOn(SSEStreamingApi.prototype, "close")
+  try {
+    const response = await app.request("/v1/messages", { method: "POST" })
+
+    expect(capturedResponsesOptions?.transport).toBe("websocket")
+    expect(response.status).toBe(200)
+    expect(response.headers.get("x-quota-snapshot-premium_interactions")).toBe(
+      "ent=500;rem=42",
+    )
+    const text = await response.text()
+    expect(text).toContain("event: message_start")
+    expect(text).toContain("hello")
+    expect(text).toContain("event: message_stop")
+    expect(closeSpy).toHaveBeenCalled()
+  } finally {
+    closeSpy.mockRestore()
+  }
+})
+
+test("messages Responses WebSocket early peek error throws HTTPError with status", async () => {
+  async function* wsErrorStream() {
+    await Promise.resolve()
+    yield {
+      event: "error",
+      data: JSON.stringify({
+        type: "error",
+        code: "rate_limit_exceeded",
+        message: "Too many requests",
+        error: {
+          type: "rate_limit_error",
+          code: "rate_limit_exceeded",
+          message: "Too many requests",
+        },
+      }),
+    }
+  }
+
+  createResponses.mockImplementationOnce(
+    (
+      payload: ResponsesPayload,
+      options: { transport?: ResponsesTransport },
+    ) => {
+      capturedResponsesPayload = payload
+      capturedResponsesOptions = options
+      return Promise.resolve(wsErrorStream())
+    },
+  )
+
+  let caught: unknown
+  const app = new Hono()
+  app.post("/v1/messages", async (c) => {
+    try {
+      return await handleWithResponsesApi(
+        c,
+        {
+          max_tokens: 128,
+          messages: [{ role: "user", content: "hello" }],
+          model: "gpt-test",
+          stream: true,
+        },
+        {
+          logger,
+          requestId: "request-ws-peek-error",
+          selectedModel: createModel(["/responses", "ws:/responses"]),
+        },
+      )
+    } catch (error) {
+      caught = error
+      return c.text("caught", 500)
+    }
+  })
+
+  await app.request("/v1/messages", { method: "POST" })
+
+  expect(capturedResponsesOptions?.transport).toBe("websocket")
+  expect(caught).toBeInstanceOf(HTTPError)
+  const httpError = caught as HTTPError
+  expect(httpError.response.status).toBe(429)
+  expect(await httpError.response.json()).toMatchObject({
+    type: "error",
+    error: { message: "Too many requests" },
+  })
+})
+
+test("messages Chat Completions stream preserves guarded failure handling and closes SSE stream when omitTrailingThinkingSignature is enabled", async () => {
+  async function* failingChatStream() {
+    await Promise.resolve()
+    yield {
+      data: JSON.stringify({
+        id: "chatcmpl-fail-print",
+        object: "chat.completion.chunk",
+        created: 0,
+        model: "gemini-test",
+        choices: [
+          {
+            index: 0,
+            delta: { content: "partial" },
+            finish_reason: null,
+            logprobs: null,
+          },
+        ],
+      }),
+    }
+    yield {
+      event: "error",
+      data: JSON.stringify({
+        error: {
+          type: "server_error",
+          code: "upstream_failed",
+          message: "upstream boom",
+        },
+      }),
+    }
+  }
+
+  createChatCompletions.mockImplementationOnce(
+    () =>
+      Promise.resolve(
+        failingChatStream(),
+      ) as unknown as Promise<ChatCompletionResponse>,
+  )
+
+  const app = new Hono()
+  app.post("/v1/messages", (c) =>
+    handleWithChatCompletions(
+      c,
+      {
+        max_tokens: 128,
+        messages: [{ role: "user", content: "hello" }],
+        model: "gemini-test",
+        stream: true,
+      },
+      {
+        logger,
+        requestId: "request-chat-print-fail",
+        omitTrailingThinkingSignature: true,
+      },
+    ),
+  )
+
+  const closeSpy = spyOn(SSEStreamingApi.prototype, "close")
+  try {
+    const response = await app.request("/v1/messages", { method: "POST" })
+    expect(response.status).toBe(200)
+    const body = await response.text()
+    expect(body).toContain("event: error")
+    expect(body).toContain("upstream boom")
+    expect(closeSpy).toHaveBeenCalled()
+  } finally {
+    closeSpy.mockRestore()
+  }
 })

@@ -9,6 +9,7 @@ import type { State } from "../state"
 import { getCachedOpencodeVersion } from "./opencode"
 import { requestContext } from "../http/request-context-store"
 import { state } from "../state"
+import { rememberCopilotCredential } from "./upstream-credential"
 
 export const isOpencodeOauthApp = (): boolean => {
   return process.env.COPILOT_API_OAUTH_APP?.trim() === "opencode"
@@ -175,7 +176,17 @@ const EDITOR_WEBSOCKET_PLUGIN_VERSION = `copilot-chat/${COPILOT_WEBSOCKET_VERSIO
 const API_VERSION = "2026-08-01"
 const WEBSOCKET_API_VERSION = API_VERSION
 
+export const getCopilotBaseUrlOverride = (): string | undefined => {
+  return (
+    process.env.GITHUB_COPILOT_PROVIDER_BASE_URL?.trim().replace(/\/+$/u, "")
+    || undefined
+  )
+}
+
 export const copilotBaseUrl = (state: State) => {
+  const override = getCopilotBaseUrlOverride()
+  if (override) return override
+
   if (state.copilotApiUrl) {
     return state.copilotApiUrl
   }
@@ -187,10 +198,6 @@ export const copilotBaseUrl = (state: State) => {
 
   if (isOpencodeOauthApp()) {
     return "https://api.githubcopilot.com"
-  }
-
-  if (state.copilotApiUrl) {
-    return state.copilotApiUrl
   }
 
   return state.accountType === "individual" ?
@@ -285,6 +292,7 @@ export const copilotHeaders = (
   vision: boolean = false,
 ) => {
   assertGitHubCopilotEnabled()
+  rememberCopilotCredential(state.userName)
   if (isOpencodeOauthApp()) {
     const headers: Record<string, string> = {
       Authorization: `Bearer ${state.copilotToken}`,

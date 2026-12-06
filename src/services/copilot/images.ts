@@ -4,8 +4,12 @@ import {
   type RequestInit as UndiciRequestInit,
 } from "undici"
 
-import { copilotBaseUrl } from "~/lib/providers/api-config"
+import {
+  copilotBaseUrl,
+  getCopilotBaseUrlOverride,
+} from "~/lib/providers/api-config"
 import { logCopilotRateLimits } from "~/lib/providers/copilot-rate-limit"
+import { rememberCopilotCredential } from "~/lib/providers/upstream-credential"
 import { HTTPError } from "~/lib/http/error"
 import { assertGitHubCopilotEnabled } from "~/lib/providers/github-copilot-provider"
 import { DEFAULT_IMAGE_MODELS } from "~/lib/catalog/image-models"
@@ -28,7 +32,10 @@ export function resolveCopilotImagesUrl(
   const upstreamUrl = new URL(
     `${copilotBaseUrl(state).replace(/\/+$/u, "")}/v1/images/${operation}`,
   )
-  if (upstreamUrl.hostname === "api.githubcopilot.com") {
+  if (
+    upstreamUrl.hostname === "api.githubcopilot.com"
+    && !getCopilotBaseUrlOverride()
+  ) {
     upstreamUrl.hostname = `api.${state.accountType}.githubcopilot.com`
   }
   upstreamUrl.search = new URL(requestUrl).search
@@ -55,6 +62,7 @@ export async function forwardCopilotImages(
     )
   }
 
+  rememberCopilotCredential(state.userName)
   const init: RequestInit & { duplex: "half" } = {
     method: "POST",
     headers: {

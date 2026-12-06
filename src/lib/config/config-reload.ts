@@ -1,5 +1,7 @@
 import consola from "consola"
 
+import { syncApiKeyRateLimitKeys } from "~/lib/auth/api-key-rate-limit"
+import { normalizeApiKeyRecords } from "~/lib/config/api-key-config"
 import { getConfig, reloadConfig } from "~/lib/config/config-store"
 import { setupCopilotRuntime } from "~/lib/providers/copilot-runtime"
 import {
@@ -7,6 +9,7 @@ import {
   readGitHubTokenFromEnv,
 } from "~/lib/auth/credential-store"
 import { isGitHubCopilotEnabled } from "~/lib/providers/github-copilot-provider"
+import { upstreamCooldownTracker } from "~/lib/providers/upstream-cooldown"
 import { state } from "~/lib/state"
 import {
   invalidateCodexRuntime,
@@ -20,6 +23,17 @@ async function applyConfigReload(): Promise<void> {
   const previousConfig = getConfig()
   const wasCopilotEnabled = isGitHubCopilotEnabled(previousConfig)
   const config = reloadConfig()
+  upstreamCooldownTracker.clear()
+  try {
+    syncApiKeyRateLimitKeys(
+      normalizeApiKeyRecords(config.auth?.apiKeyConfigs).map((key) => key.id),
+    )
+  } catch (error) {
+    consola.warn(
+      "Config reload: failed to sync API key rate limit states",
+      error,
+    )
+  }
 
   // Credentials can change without changing accountId (signing in again).
   // The next Codex request reads the saved credentials and starts a fresh loop.

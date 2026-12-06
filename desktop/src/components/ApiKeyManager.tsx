@@ -1,11 +1,13 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { isValidCostAmount } from '../../../src/lib/token-usage/currency'
+import { copyTextToClipboard, generateRandomId } from '../lib/browser-compat'
 import { primaryButtonClass } from '../lib/button-styles'
 import { formatCostAmount } from '../lib/token-usage-format'
 import { useLanguage } from '../contexts/LanguageContext'
 import { resolveLanguage } from '../locales'
 import type { ApiKeyQuotaUsage, GatewayApiKeyConfig } from '../types/ipc'
 import ApiKeyExpiryPicker from './ApiKeyExpiryPicker'
+import { CheckboxSwitch } from './ui/FormControls'
 
 function generateSecret(): string {
   return (
@@ -22,9 +24,18 @@ function localExpiry(value?: string): string {
     .toISOString()
     .slice(0, 16)
 }
+function parseOptionalPositiveInteger(raw: string): number | undefined | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  if (!/^\d+$/.test(trimmed)) return null
+  const parsed = Number(trimmed)
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null
+}
 
 export default function ApiKeyManager() {
   const { langPref, t } = useLanguage()
+  const tRef = useRef(t)
+  tRef.current = t
   const locale = resolveLanguage(langPref, navigator.language)
   const displayDateTime = new Intl.DateTimeFormat(locale, {
     dateStyle: 'medium',
@@ -34,6 +45,7 @@ export default function ApiKeyManager() {
   const [keys, setKeys] = useState<GatewayApiKeyConfig[]>([])
   const [usage, setUsage] = useState<ApiKeyQuotaUsage[] | null>(null)
   const [draft, setDraft] = useState<GatewayApiKeyConfig | null>(null)
+  const [secretAutofillLocked, setSecretAutofillLocked] = useState(true)
   const [expiry, setExpiry] = useState('')
   const [models, setModels] = useState('')
   const [restricted, setRestricted] = useState(false)
@@ -41,6 +53,9 @@ export default function ApiKeyManager() {
     'none',
   )
   const [limit, setLimit] = useState('')
+  const [rpm, setRpm] = useState('')
+  const [tpm, setTpm] = useState('')
+  const [maxConcurrency, setMaxConcurrency] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [usageIsolation, setUsageIsolation] = useState<boolean | null>(null)
@@ -57,7 +72,7 @@ export default function ApiKeyManager() {
           setUsageIsolation(auth.isolateApiKeyUsage === true)
         }
       } catch {
-        if (active) setError(t('apiKeys.loadError'))
+        if (active) setError(tRef.current('apiKeys.loadError'))
       }
     })()
     const refresh = async () => {
@@ -74,7 +89,7 @@ export default function ApiKeyManager() {
       active = false
       clearInterval(timer)
     }
-  }, [t])
+  }, [])
   const saveUsageIsolation = async (enabled: boolean) => {
     setBusy(true)
     setError('')
@@ -91,11 +106,19 @@ export default function ApiKeyManager() {
   }
   const edit = (key: GatewayApiKeyConfig) => {
     setDraft({ ...key })
+    setSecretAutofillLocked(true)
     setExpiry(localExpiry(key.expiresAt))
     setModels(key.allowedModels?.join('\n') ?? '')
     setRestricted(key.allowedModels !== undefined)
     setPeriod(key.quota?.period ?? 'none')
     setLimit(key.quota ? String(key.quota.amount) : '')
+    setRpm(key.rateLimit?.rpm !== undefined ? String(key.rateLimit.rpm) : '')
+    setTpm(key.rateLimit?.tpm !== undefined ? String(key.rateLimit.tpm) : '')
+    setMaxConcurrency(
+      key.rateLimit?.maxConcurrency !== undefined ?
+        String(key.rateLimit.maxConcurrency)
+      : '',
+    )
     setError('')
   }
   const save = async () => {
@@ -107,6 +130,24 @@ export default function ApiKeyManager() {
     ) {
       setError(t('apiKeys.required'))
       return
+    }
+    const parsedRpm = parseOptionalPositiveInteger(rpm)
+    const parsedTpm = parseOptionalPositiveInteger(tpm)
+    const parsedMaxConcurrency = parseOptionalPositiveInteger(maxConcurrency)
+    if (
+      parsedRpm === null
+      || parsedTpm === null
+      || parsedMaxConcurrency === null
+    ) {
+      setError(t('apiKeys.invalidRateLimit'))
+      return
+    }
+    const rateLimit = {
+      ...(parsedRpm !== undefined ? { rpm: parsedRpm } : {}),
+      ...(parsedTpm !== undefined ? { tpm: parsedTpm } : {}),
+      ...(parsedMaxConcurrency !== undefined ?
+        { maxConcurrency: parsedMaxConcurrency }
+      : {}),
     }
     let expiresAt = expiry ? draft.expiresAt : undefined
     if (expiry && expiry !== localExpiry(expiresAt)) {
@@ -141,6 +182,7 @@ export default function ApiKeyManager() {
           }
         : {}),
         ...(period === 'none' ? {} : { quota: { period, amount } }),
+        ...(Object.keys(rateLimit).length > 0 ? { rateLimit } : {}),
       }
       setKeys(await window.electronAPI.saveManagedApiKey(key))
       setDraft(null)
@@ -193,7 +235,7 @@ export default function ApiKeyManager() {
           disabled={busy || draft !== null}
           onClick={() =>
             edit({
-              id: 'key_' + crypto.randomUUID(),
+              id: 'key_' + generateRandomId(),
               key: generateSecret(),
               enabled: true,
             })
@@ -219,21 +261,12 @@ export default function ApiKeyManager() {
             {t('apiKeys.isolateUsageHint')}
           </p>
         </div>
-        <div className="shrink-0">
-          <input
-            type="checkbox"
-            role="switch"
-            aria-label={t('apiKeys.isolateUsage')}
-            checked={usageIsolation === true}
-            disabled={busy || usageIsolation === null}
-            onChange={(event) => void saveUsageIsolation(event.target.checked)}
-            className="peer sr-only"
-          />
-          <span
-            aria-hidden="true"
-            className="relative block h-5 w-9 rounded-full bg-sunken ring-1 ring-inset ring-line transition-colors after:absolute after:left-0.5 after:top-0.5 after:h-4 after:w-4 after:rounded-full after:bg-white after:shadow-sm after:transition-transform peer-checked:bg-emerald-500 peer-checked:ring-emerald-500 peer-checked:after:translate-x-4 peer-focus-visible:ring-2 peer-focus-visible:ring-blue-400 peer-disabled:opacity-40"
-          />
-        </div>
+        <CheckboxSwitch
+          ariaLabel={t('apiKeys.isolateUsage')}
+          checked={usageIsolation === true}
+          disabled={busy || usageIsolation === null}
+          onChange={(checked) => void saveUsageIsolation(checked)}
+        />
       </label>
       <div className="grid gap-4 lg:grid-cols-2">
         {keys.length === 0 && (
@@ -289,6 +322,24 @@ export default function ApiKeyManager() {
                   {displayDateTime.format(current.resetsAt)}
                 </div>
               )}
+              {key.rateLimit && (
+                <div className="mt-1 text-ink-faint">
+                  {t('apiKeys.rateLimit')}:{' '}
+                  {[
+                    key.rateLimit.rpm !== undefined ?
+                      `RPM ${current?.rateLimit ? `${current.rateLimit.requestsInWindow.toLocaleString(locale)}/` : ''}${key.rateLimit.rpm.toLocaleString(locale)}`
+                    : null,
+                    key.rateLimit.tpm !== undefined ?
+                      `TPM ${current?.rateLimit ? `${current.rateLimit.tokensInWindow.toLocaleString(locale)}/` : ''}${key.rateLimit.tpm.toLocaleString(locale)}`
+                    : null,
+                    key.rateLimit.maxConcurrency !== undefined ?
+                      `${t('apiKeys.concurrencyShort')} ${current?.rateLimit ? `${current.rateLimit.activeRequests.toLocaleString(locale)}/` : ''}${key.rateLimit.maxConcurrency.toLocaleString(locale)}`
+                    : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </div>
+              )}
               {key.expiresAt && (
                 <div className="mt-1 text-ink-faint">
                   {t('apiKeys.expires')}:{' '}
@@ -308,9 +359,9 @@ export default function ApiKeyManager() {
                   type="button"
                   className={button}
                   onClick={() =>
-                    void navigator.clipboard
-                      .writeText(key.key)
-                      .catch(() => setError(t('apiKeys.saveError')))
+                    void copyTextToClipboard(key.key).catch(() =>
+                      setError(t('apiKeys.saveError')),
+                    )
                   }
                 >
                   {t('apiKeys.copy')}
@@ -346,6 +397,12 @@ export default function ApiKeyManager() {
             {t('apiKeys.name')}
             <input
               aria-label={t('apiKeys.name')}
+              name="gateway-api-key-name"
+              autoComplete="off"
+              data-1p-ignore="true"
+              data-lpignore="true"
+              data-bwignore="true"
+              data-form-type="other"
               className={`mt-1.5 ${field}`}
               value={draft.name ?? ''}
               onChange={(event) =>
@@ -358,10 +415,31 @@ export default function ApiKeyManager() {
             <div className="mt-1.5 flex items-center gap-3">
               <input
                 aria-label={t('apiKeys.secret')}
-                type="password"
+                name="gateway-api-key-secret"
+                type="text"
                 autoComplete="off"
-                className={field}
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
+                data-1p-ignore="true"
+                data-lpignore="true"
+                data-bwignore="true"
+                data-form-type="other"
+                readOnly={secretAutofillLocked}
+                className={`${field} secret-input`}
                 value={draft.key}
+                onPointerDown={(event) => {
+                  if (secretAutofillLocked) {
+                    event.currentTarget.readOnly = false
+                    setSecretAutofillLocked(false)
+                  }
+                }}
+                onFocus={(event) => {
+                  if (secretAutofillLocked) {
+                    event.currentTarget.readOnly = false
+                    setSecretAutofillLocked(false)
+                  }
+                }}
                 onChange={(event) =>
                   setDraft({ ...draft, key: event.target.value })
                 }
@@ -448,6 +526,44 @@ export default function ApiKeyManager() {
               />
             </label>
           )}
+          <div className="grid gap-4 sm:col-span-2 sm:grid-cols-3">
+            <label className="block text-xs text-ink-soft">
+              {t('apiKeys.rpm')}
+              <input
+                aria-label={t('apiKeys.rpm')}
+                type="text"
+                inputMode="numeric"
+                placeholder={t('apiKeys.unlimited')}
+                className={`mt-1.5 ${field}`}
+                value={rpm}
+                onChange={(event) => setRpm(event.target.value)}
+              />
+            </label>
+            <label className="block text-xs text-ink-soft">
+              {t('apiKeys.tpm')}
+              <input
+                aria-label={t('apiKeys.tpm')}
+                type="text"
+                inputMode="numeric"
+                placeholder={t('apiKeys.unlimited')}
+                className={`mt-1.5 ${field}`}
+                value={tpm}
+                onChange={(event) => setTpm(event.target.value)}
+              />
+            </label>
+            <label className="block text-xs text-ink-soft">
+              {t('apiKeys.maxConcurrency')}
+              <input
+                aria-label={t('apiKeys.maxConcurrency')}
+                type="text"
+                inputMode="numeric"
+                placeholder={t('apiKeys.unlimited')}
+                className={`mt-1.5 ${field}`}
+                value={maxConcurrency}
+                onChange={(event) => setMaxConcurrency(event.target.value)}
+              />
+            </label>
+          </div>
           <div className="flex gap-2 sm:col-span-2">
             <button type="submit" className={primaryButton} disabled={busy}>
               {t('apiKeys.save')}

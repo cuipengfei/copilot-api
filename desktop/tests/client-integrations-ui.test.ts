@@ -151,13 +151,23 @@ async function render(
     ),
   )
 }
+const AGENT_BUTTON_LABELS: Record<ClientAgent, string> = {
+  codex: 'Codex',
+  claude: 'Claude Code',
+  opencode: 'OpenCode',
+  agy: 'AGY CLI',
+  harness: 'DeepSeek Harness',
+}
+function agentButtons() {
+  return [
+    ...dom.container.querySelectorAll<HTMLButtonElement>('button'),
+  ].filter((element) =>
+    Object.values(AGENT_BUTTON_LABELS).includes(element.textContent ?? ''),
+  )
+}
 async function selectAgent(agent: ClientAgent) {
   await act(async () => {
-    const element = dom.container.querySelector<HTMLSelectElement>(
-      'select[aria-label="Agent"]',
-    )!
-    element.value = agent
-    element.dispatchEvent(new Event('change', { bubbles: true }))
+    button(dom.container, AGENT_BUTTON_LABELS[agent]).click()
   })
 }
 function card(client: string) {
@@ -240,23 +250,30 @@ describe('client integration page', () => {
     await click(dom.container, 'Refresh')
     expect(card('harness').querySelector('input')!.value).toBe('custom-profile')
   })
-  test('defaults to Codex, offers all four agents, and fetches only the selected catalogs', async () => {
+  test('defaults to Codex, offers all five horizontal agent buttons, and fetches only the selected catalogs', async () => {
     await render()
     expect(dom.container.querySelectorAll('[data-client]')).toHaveLength(1)
-    const picker = dom.container.querySelector<HTMLSelectElement>(
-      'select[aria-label="Agent"]',
-    )!
-    expect(picker.value).toBe('codex')
-    await selectAgent('codex')
-    expect(button(dom.container, 'Refresh').disabled).toBe(false)
-    expect([...picker.options].map((option) => option.textContent)).toEqual([
+    expect(dom.container.querySelector('select[aria-label="Agent"]')).toBeNull()
+    expect(agentButtons().map((element) => element.textContent)).toEqual([
       'Codex',
-      'OpenCode',
       'Claude Code',
+      'OpenCode',
+      'AGY CLI',
       'DeepSeek Harness',
     ])
+    expect(button(dom.container, 'Codex').getAttribute('aria-pressed')).toBe(
+      'true',
+    )
+    await selectAgent('codex')
+    expect(button(dom.container, 'Refresh').disabled).toBe(false)
     expect(getModels).toHaveBeenCalledWith('codex')
     await selectAgent('opencode')
+    expect(button(dom.container, 'OpenCode').getAttribute('aria-pressed')).toBe(
+      'true',
+    )
+    expect(button(dom.container, 'Codex').getAttribute('aria-pressed')).toBe(
+      'false',
+    )
     expect(card('opencode').textContent).toContain('OpenCode v2 only')
     expect(dom.container.textContent).not.toContain('OpenCode v1')
     expect(dom.container.textContent).not.toContain('private-gateway-key')
@@ -520,6 +537,62 @@ describe('client integration page', () => {
     expect(readState.mock.calls.at(-1)?.[0]).toBe('opencode')
     expect(getModels).toHaveBeenCalledTimes(1)
   })
+  test('uses the allowed models for a restricted key and prevents writing a config without one', async () => {
+    state.apiKeys.push('team-key', 'no-models-key')
+    state.restrictedKeys = [
+      { id: 'team', key: 'team-key' },
+      { id: 'none', key: 'no-models-key' },
+    ]
+    const claude = state.clients.find((client) => client.client === 'claude')!
+    claude.model = 'codex/my-claude-gpt[1m]'
+    claude.opusModel = claude.model
+    claude.reviewModel = 'codex-auto-review'
+    getModels.mockImplementation((_agent, id) =>
+      Promise.resolve({
+        data:
+          id === 'none' ?
+            []
+          : [
+              { id: 'my-claude-small[1m]', name: 'Small' },
+              ...(id ? [] : [{ id: claude.model, name: 'Large' }]),
+            ],
+      }),
+    )
+    await render(true, undefined, 'claude')
+    const keyPicker = dom.container.querySelector<HTMLSelectElement>(
+      'select[aria-label="Gateway API key"]',
+    )!
+    const chooseKey = (key: string) =>
+      act(async () => {
+        keyPicker.value = key
+        keyPicker.dispatchEvent(new Event('change', { bubbles: true }))
+      })
+    await chooseKey('team-key')
+    expect(getModels).toHaveBeenLastCalledWith('claude', 'team')
+    const clientCard = card('claude')
+    const modelPicker = clientCard.querySelector<HTMLSelectElement>(
+      'select[aria-label="Claude Code: Default model"]',
+    )!
+    expect([...modelPicker.options].map((option) => option.value)).toEqual([
+      'my-claude-small[1m]',
+    ])
+    expect(clientCard.textContent).not.toContain('codex-auto-review')
+    await click(clientCard, 'Configure client')
+    expect(setup.mock.calls.at(-1)?.[0]).toMatchObject({
+      apiKey: 'team-key',
+      model: 'my-claude-small[1m]',
+      opusModel: '',
+      reviewModel: '',
+    })
+
+    await chooseKey('no-models-key')
+    expect(getModels).toHaveBeenLastCalledWith('claude', 'none')
+    expect(dom.container.textContent).toContain(
+      'No models are available for this API key',
+    )
+    expect(button(clientCard, 'Update configuration').disabled).toBe(true)
+  })
+
   test('requires a default model and saves four Claude aliases and the review model independently', async () => {
     await render(true, undefined, 'claude')
     expect(card('claude').querySelectorAll('select')[5].value).toBe('')
@@ -772,5 +845,193 @@ describe('client integration page', () => {
     )
     await click(card('opencode'), 'Open configuration')
     expect(open).toHaveBeenCalledWith('opencode')
+  })
+  test.each([
+    {
+      language: 'en',
+      theme: 'light',
+      pickerLabel: 'Gateway API key',
+      keyLabel: 'Gateway key',
+    },
+    {
+      language: 'zh',
+      theme: 'dark',
+      pickerLabel: '网关 API Key',
+      keyLabel: '网关密钥',
+    },
+  ])(
+    'numbers API keys with matching names ($language, $theme)',
+    async ({ language, theme, pickerLabel, keyLabel }) => {
+      dom.win.localStorage.setItem('copilot-api-lang-pref', language)
+      dom.win.document.documentElement.classList.add(theme)
+      state.apiKeys = ['private-gateway-key', 'second-key', 'third-key']
+      state.apiKeyNames = [
+        { key: 'private-gateway-key', name: 'Work Key' },
+        { key: 'second-key', name: 'Work Key' },
+      ]
+      await render(true, undefined, 'opencode')
+      const keyPicker = dom.container.querySelector<HTMLSelectElement>(
+        `select[aria-label="${pickerLabel}"]`,
+      )!
+      expect(
+        [...keyPicker.options].map((option) => option.textContent),
+      ).toEqual([
+        `${keyLabel} 1 · Work Key`,
+        `${keyLabel} 2 · Work Key`,
+        `${keyLabel} 3`,
+      ])
+    },
+  )
+  test('renders read-only AGY CLI configuration without install actions and reacts to key, toggle, platform, and copy', async () => {
+    state.apiKeys = ['private-gateway-key', 'team-agy-key']
+    state.apiKeyNames = [
+      { key: 'private-gateway-key', name: 'Personal' },
+      { key: 'team-agy-key', name: 'Team AGY' },
+    ]
+    const copied: string[] = []
+    Object.defineProperty(dom.win.navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: mock((text: string) => {
+          copied.push(text)
+          return Promise.resolve()
+        }),
+      },
+    })
+    let completeAgy!: (
+      reply: ClientIntegrationReply<ClientIntegrationsState>,
+    ) => void
+    readState.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          completeAgy = resolve
+        }),
+    )
+    Object.defineProperty(dom.win, 'electronAPI', {
+      configurable: true,
+      value: {
+        getClientIntegrations: readState,
+        getClientModels: getModels,
+        setupClient: setup,
+        restoreClient: restore,
+        openClientConfig: open,
+        platform: 'win32',
+      },
+    })
+
+    await render(false, 'http://localhost:5141', 'agy')
+    expect(readState).toHaveBeenCalledWith('agy')
+    expect(getModels).not.toHaveBeenCalled()
+    expect(card('agy').textContent).not.toContain('AGY_LLM_GATEWAY_API_KEY')
+
+    await act(async () =>
+      completeAgy({
+        data: { ...structuredClone(state), clients: [], harnessProfiles: [] },
+      }),
+    )
+
+    const agyCard = card('agy')
+    expect(agyCard.textContent).not.toContain('Configure client')
+    expect(agyCard.textContent).not.toContain('Open configuration')
+    expect(agyCard.textContent).not.toContain('Restore backup')
+    expect(
+      button(agyCard, 'Windows PowerShell').getAttribute('aria-pressed'),
+    ).toBe('true')
+    expect(agyCard.textContent).toContain(
+      "$env:AGY_LLM_GATEWAY_URL = 'http://localhost:5141'",
+    )
+    expect(agyCard.textContent).toContain(
+      "$env:AGY_LLM_GATEWAY_API_KEY = 'private-gateway-key'",
+    )
+    expect(agyCard.textContent).toContain('plugin/agy/statusline')
+
+    const keyPicker = dom.container.querySelector<HTMLSelectElement>(
+      'select[aria-label="Gateway API key"]',
+    )!
+    await act(async () => {
+      keyPicker.value = 'team-agy-key'
+      keyPicker.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    expect(agyCard.textContent).toContain(
+      "$env:AGY_LLM_GATEWAY_API_KEY = 'team-agy-key'",
+    )
+
+    await click(agyCard, 'macOS / Linux')
+    expect(button(agyCard, 'macOS / Linux').getAttribute('aria-pressed')).toBe(
+      'true',
+    )
+    expect(agyCard.textContent).toContain(
+      "export AGY_LLM_GATEWAY_API_KEY='team-agy-key'",
+    )
+    expect(agyCard.textContent).toContain('curl -fsS')
+
+    await click(agyCard, 'Copy')
+    expect(copied[0]).toContain("export AGY_LLM_GATEWAY_API_KEY='team-agy-key'")
+    expect(agyCard.textContent).toContain('✓ Copied')
+
+    await act(async () => {
+      keyPicker.value = 'private-gateway-key'
+      keyPicker.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    expect(agyCard.textContent).toContain(
+      "export AGY_LLM_GATEWAY_API_KEY='private-gateway-key'",
+    )
+    expect(agyCard.textContent).not.toContain('✓ Copied')
+    expect(copied).toHaveLength(1)
+    await click(agyCard, 'Copy')
+    expect(copied[1]).toContain(
+      "export AGY_LLM_GATEWAY_API_KEY='private-gateway-key'",
+    )
+    expect(agyCard.textContent).toContain('✓ Copied')
+
+    await act(async () => {
+      agyCard
+        .querySelector<HTMLInputElement>(
+          'input[aria-label="Include AGY CLI Statusline plugin install command"]',
+        )!
+        .click()
+    })
+    expect(agyCard.textContent).not.toContain('plugin/agy/statusline')
+
+    // Switching away and returning preserves platform and statusline toggle.
+    await selectAgent('opencode')
+    expect(dom.win.localStorage.getItem('copilot-api-client-agent')).toBe(
+      'opencode',
+    )
+    await selectAgent('agy')
+    expect(dom.win.localStorage.getItem('copilot-api-client-agent')).toBe('agy')
+    expect(
+      button(card('agy'), 'macOS / Linux').getAttribute('aria-pressed'),
+    ).toBe('true')
+    expect(card('agy').textContent).not.toContain('plugin/agy/statusline')
+    expect(setup).not.toHaveBeenCalled()
+    expect(restore).not.toHaveBeenCalled()
+    expect(open).not.toHaveBeenCalled()
+  })
+  test('hides stale AGY CLI commands when a subsequent refresh fails and restores them once retry succeeds', async () => {
+    await render(true, 'http://localhost:5141', 'agy')
+    expect(card('agy').textContent).toContain(
+      "export AGY_LLM_GATEWAY_API_KEY='private-gateway-key'",
+    )
+
+    readState.mockResolvedValueOnce({ error: 'operationFailed' })
+    await click(dom.container, 'Refresh')
+    expect(dom.container.textContent).toContain('The operation failed')
+    expect(card('agy').textContent).not.toContain('AGY_LLM_GATEWAY_API_KEY')
+    expect(
+      [...card('agy').querySelectorAll('button')].some(
+        (item) => item.textContent === 'Copy',
+      ),
+    ).toBe(false)
+
+    state.baseUrl = 'http://localhost:6161'
+    state.apiKeys = ['rotated-gateway-key']
+    await click(dom.container, 'Refresh')
+    expect(card('agy').textContent).toContain(
+      "export AGY_LLM_GATEWAY_URL='http://localhost:6161'",
+    )
+    expect(card('agy').textContent).toContain(
+      "export AGY_LLM_GATEWAY_API_KEY='rotated-gateway-key'",
+    )
   })
 })

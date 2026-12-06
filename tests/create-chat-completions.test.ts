@@ -6,6 +6,7 @@ import {
   afterEach,
   describe,
   spyOn,
+  type Mock,
 } from "bun:test"
 
 import type { ChatCompletionsPayload } from "~/lib/types/chat-completions"
@@ -14,11 +15,15 @@ import type { ResponsesPayload } from "~/lib/types/responses"
 
 import * as autoSession from "../src/lib/auto-session"
 import * as configModule from "../src/lib/config"
+import { COMPACT_REQUEST } from "../src/lib/http/compact"
 import { getAttachedResponseHeaders } from "../src/lib/response-headers"
 import { state } from "../src/lib/state"
 import { translateToOpenAI } from "../src/routes/messages/completions-translation"
 import { translateResponsesToChatCompletions } from "../src/routes/responses/responses-from-chat"
-import { createChatCompletions } from "../src/services/copilot/create-chat-completions"
+import {
+  CopilotChatCompletionsContextLengthError,
+  createChatCompletions,
+} from "../src/services/copilot/create-chat-completions"
 import * as telemetryModule from "../src/services/telemetry/telemetry"
 
 /* eslint-disable @typescript-eslint/no-non-null-assertion */
@@ -495,6 +500,7 @@ describe("Initiator detection (last-message role)", () => {
 describe("default reasoning effort injection", () => {
   let upstreamBodies: Array<Record<string, unknown>> = []
   let originalModels = state.models
+  let trackRequestSentSpy: Mock<typeof telemetryModule.trackRequestSent>
 
   const createModel = (
     id: string,
@@ -573,7 +579,10 @@ describe("default reasoning effort injection", () => {
       source: "auto",
       expectedDiscount: 10,
     })
-    spyOn(telemetryModule, "trackRequestSent").mockImplementation(() => {})
+    trackRequestSentSpy = spyOn(
+      telemetryModule,
+      "trackRequestSent",
+    ).mockImplementation(() => {})
     spyOn(telemetryModule, "trackResponseSuccess").mockImplementation(() => {})
     spyOn(telemetryModule, "trackResponseError").mockImplementation(() => {})
     spyOn(telemetryModule, "scheduleFeedbackEvents").mockImplementation(
@@ -1124,5 +1133,119 @@ describe("default reasoning effort injection", () => {
     expect(upstreamBodies[0].messages).toEqual([
       { role: "user", content: "hello" },
     ])
+  })
+
+  const MIB = 1024 * 1024
+
+  const buildUtf8PayloadOfExactBytes = (
+    model: string,
+    targetBytes: number,
+  ): ChatCompletionsPayload => {
+    const overheadBytes = Buffer.byteLength(
+      JSON.stringify({ messages: [{ role: "user", content: "" }], model }),
+    )
+    const remainingBytes = targetBytes - overheadBytes
+    // "中" occupies 3 UTF-8 bytes and needs no JSON escaping.
+    const multiByteCount = Math.min(100, Math.floor(remainingBytes / 3))
+    const asciiCount = remainingBytes - multiByteCount * 3
+    return {
+      messages: [
+        {
+          role: "user",
+          content: "中".repeat(multiByteCount) + "a".repeat(asciiCount),
+        },
+      ],
+      model,
+    }
+  }
+
+  test.each([
+    { label: "normal 4 MiB", compactType: undefined, limitMiB: 4 },
+    {
+      label: "COMPACT_REQUEST 5 MiB",
+      compactType: COMPACT_REQUEST,
+      limitMiB: 5,
+    },
+  ])(
+    "enforces exact UTF-8 byte boundary for $label when applyResponsesBodyLimit is enabled",
+    async ({ compactType, limitMiB }) => {
+      installUpstreamFetch()
+      const limitBytes = limitMiB * MIB
+
+      const atLimitPayload = buildUtf8PayloadOfExactBytes(
+        "no-effort-model",
+        limitBytes,
+      )
+      await createChatCompletions(atLimitPayload, {
+        applyResponsesBodyLimit: true,
+        compactType,
+      })
+      expect(upstreamBodies).toHaveLength(1)
+      expect(trackRequestSentSpy).toHaveBeenCalledTimes(1)
+
+      upstreamBodies = []
+      trackRequestSentSpy.mockClear()
+
+      const overLimitPayload = buildUtf8PayloadOfExactBytes(
+        "no-effort-model",
+        limitBytes + 1,
+      )
+      let rejectedError: unknown
+      try {
+        await createChatCompletions(overLimitPayload, {
+          applyResponsesBodyLimit: true,
+          compactType,
+        })
+      } catch (error) {
+        rejectedError = error
+      }
+      expect(rejectedError).toBeInstanceOf(
+        CopilotChatCompletionsContextLengthError,
+      )
+      expect((rejectedError as Error).message).toContain(
+        `exceeds ${limitMiB} MiB`,
+      )
+      expect(upstreamBodies).toHaveLength(0)
+      expect(trackRequestSentSpy).not.toHaveBeenCalled()
+    },
+  )
+
+  test("measures prepared payload bytes including Gemini cache marker and default reasoning effort while allowing unlimited requests", async () => {
+    installUpstreamFetch()
+    const rawUnderLimitBytes = 4 * MIB - 16
+
+    const limitedPayload = buildUtf8PayloadOfExactBytes(
+      "metadata-gemini",
+      rawUnderLimitBytes,
+    )
+    let rejectedError: unknown
+    try {
+      await createChatCompletions(limitedPayload, {
+        applyResponsesBodyLimit: true,
+      })
+    } catch (error) {
+      rejectedError = error
+    }
+    expect(rejectedError).toBeInstanceOf(
+      CopilotChatCompletionsContextLengthError,
+    )
+    expect(upstreamBodies).toHaveLength(0)
+    expect(trackRequestSentSpy).not.toHaveBeenCalled()
+
+    const unlimitedPayload = buildUtf8PayloadOfExactBytes(
+      "metadata-gemini",
+      rawUnderLimitBytes,
+    )
+    await createChatCompletions(unlimitedPayload)
+    expect(upstreamBodies).toHaveLength(1)
+    expect(upstreamBodies[0].reasoning_effort).toBe("high")
+    expect(upstreamBodies[0].messages).toEqual([
+      {
+        role: "user",
+        content: unlimitedPayload.messages[0].content,
+        copilot_cache_control: { type: "ephemeral" },
+      },
+    ])
+    expect(trackRequestSentSpy).toHaveBeenCalledTimes(1)
   })
 })

@@ -1,7 +1,11 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import ConfigFieldEditor from '../components/ConfigFieldEditor'
+import {
+  primaryButtonClass,
+  secondaryButtonClass,
+} from '../components/ui/FormControls'
+import { TableSkeleton } from '../components/ui/LoadingState'
 import { useLanguage } from '../contexts/LanguageContext'
-import { primaryButtonClass } from '../lib/button-styles'
 import {
   equalConfigValue,
   getConfigChanges,
@@ -28,13 +32,13 @@ import {
 import {
   buildModelMappingsFromRows,
   modelMappingsToRows,
+  readModelMappingStrategy,
   type ModelMappingRow,
 } from '../lib/model-mappings-editor'
 import type { AppConfigDocument, AppConfigSaveResult } from '../types/ipc'
 import ModelMappingsPage from './ModelMappingsPage'
 
-const buttonClass =
-  'rounded-lg border border-line bg-surface px-3 py-1.5 text-[13px] text-ink-soft transition-colors hover:bg-sunken hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/20 disabled:cursor-not-allowed disabled:opacity-40'
+const buttonClass = `${secondaryButtonClass} px-3 py-1.5 text-[13px]`
 
 const sectionIconPaths: Record<ConfigSection, string> = {
   mappings: 'M4 7h15m-4-4 4 4-4 4M20 17H5m4-4-4 4 4 4',
@@ -80,12 +84,17 @@ function mappingRows(
 ): ModelMappingRow[] {
   const value = config.modelMappings ?? defaults.modelMappings
   if (!isConfigObject(value)) return []
+  const strategies = config.modelMappingStrategies
   return modelMappingsToRows(
     Object.fromEntries(
       Object.entries(value).filter(
-        (entry): entry is [string, string] => typeof entry[1] === 'string',
+        (entry): entry is [string, string | string[]] =>
+          typeof entry[1] === 'string'
+          || (Array.isArray(entry[1])
+            && entry[1].every((item) => typeof item === 'string')),
       ),
     ),
+    isConfigObject(strategies) ? strategies : undefined,
   )
 }
 
@@ -159,38 +168,76 @@ export default function AdvancedConfigPage({
     setMerged(false)
     if (!config) setMode('json')
   }
-  const load = async () => {
+  const requestSeqRef = useRef(0)
+  const busyCountRef = useRef(0)
+  const beginBusy = () => {
+    busyCountRef.current += 1
     setBusy(true)
+  }
+  const endBusy = () => {
+    busyCountRef.current = Math.max(0, busyCountRef.current - 1)
+    if (busyCountRef.current === 0) setBusy(false)
+  }
+  const load = async () => {
+    const requestId = ++requestSeqRef.current
+    beginBusy()
     setError('')
     setSaveResult(null)
     try {
-      acceptDocument(
-        unwrapConfigEditorReply(await window.electronAPI.getAppConfig()),
+      const next = unwrapConfigEditorReply(
+        await window.electronAPI.getAppConfig(),
       )
+      if (requestId !== requestSeqRef.current) return
+      acceptDocument(next)
     } catch (err) {
-      setError(errorMessage(err, 'readFailed'))
+      if (requestId === requestSeqRef.current)
+        setError(errorMessage(err, 'readFailed'))
     } finally {
-      setBusy(false)
+      endBusy()
     }
   }
+  const documentRef = useRef(document)
+  documentRef.current = document
+  const dirtyRef = useRef(dirty)
+  dirtyRef.current = dirty
+  const errorMessageRef = useRef(errorMessage)
+  errorMessageRef.current = errorMessage
+
   useEffect(() => {
-    if (!active || dirty) return
+    if (!active || dirtyRef.current) return
     setSection('mappings')
-    setMode('form')
+    setMode(
+      documentRef.current && !inspect(documentRef.current.content).config ?
+        'json'
+      : 'form',
+    )
     let current = true
-    setBusy(true)
+    const requestId = ++requestSeqRef.current
+    const isInitialLoad = documentRef.current === null
+    if (isInitialLoad) beginBusy()
     setError('')
     setSaveResult(null)
     void window.electronAPI
       .getAppConfig()
       .then((next) => {
-        if (current) acceptDocument(unwrapConfigEditorReply(next))
+        if (!current || requestId !== requestSeqRef.current || dirtyRef.current)
+          return
+        const resolved = unwrapConfigEditorReply(next)
+        if (
+          documentRef.current
+          && documentRef.current.revision === resolved.revision
+          && documentRef.current.content === resolved.content
+        ) {
+          return
+        }
+        acceptDocument(resolved)
       })
       .catch((err: unknown) => {
-        if (current) setError(errorMessage(err, 'readFailed'))
+        if (current && requestId === requestSeqRef.current)
+          setError(errorMessageRef.current(err, 'readFailed'))
       })
       .finally(() => {
-        if (current) setBusy(false)
+        if (isInitialLoad) endBusy()
       })
     return () => {
       current = false
@@ -199,6 +246,7 @@ export default function AdvancedConfigPage({
   }, [active])
 
   const updateContent = (next: string) => {
+    requestSeqRef.current += 1
     setContent(next)
     setError('')
     setSaveResult(null)
@@ -255,7 +303,25 @@ export default function AdvancedConfigPage({
   const updateField = (path: string, value: unknown) => {
     if (draft.config) updateFormConfig(setFormField(draft.config, path, value))
   }
-  const changeMappings = (nextRows: ModelMappingRow[]) => {
+  const changeMappings = (editedRows: ModelMappingRow[]) => {
+    if (!draft.config) return
+    requestSeqRef.current += 1
+    const currentStrategies = draft.config.modelMappingStrategies
+    const unmappedStrategies =
+      isConfigObject(currentStrategies) ? { ...currentStrategies } : {}
+    const currentMappings = draft.config.modelMappings ?? defaults.modelMappings
+    // Preserve strategies configured in JSON for aliases outside the form.
+    if (isConfigObject(currentMappings)) {
+      for (const source of Object.keys(currentMappings)) {
+        delete unmappedStrategies[source]
+      }
+    }
+    const nextRows = editedRows.map((row) => {
+      const strategy =
+        row.strategy
+        ?? readModelMappingStrategy(unmappedStrategies[row.source.trim()])
+      return strategy === row.strategy ? row : { ...row, strategy }
+    })
     setRows(nextRows)
     const result = buildModelMappingsFromRows(nextRows)
     if (!result.ok) {
@@ -267,13 +333,34 @@ export default function AdvancedConfigPage({
       return
     }
     setMappingError('')
-    updateField('modelMappings', result.modelMappings)
+    const strategies = {
+      ...unmappedStrategies,
+      ...result.modelMappingStrategies,
+    }
+    const next = setFormField(
+      draft.config,
+      'modelMappings',
+      result.modelMappings,
+    )
+    updateFormConfig(
+      setFormField(
+        next,
+        'modelMappingStrategies',
+        (
+          Object.keys(strategies).length > 0
+            || equalConfigValue(baseline.config?.modelMappingStrategies, {})
+        ) ?
+          strategies
+        : undefined,
+      ),
+    )
   }
   const resetGroup = () => {
     if (!draft.config) return
     let next = draft.config
     if (section === 'mappings') {
       next = setFormField(next, 'modelMappings', undefined)
+      next = setFormField(next, 'modelMappingStrategies', undefined)
       setRows(mappingRows(next, defaults))
       setMappingError('')
     } else {
@@ -294,11 +381,13 @@ export default function AdvancedConfigPage({
   }
   const recoverDraft = async () => {
     if (!document || !baseline.config || !draft.config || mappingError) return
-    setBusy(true)
+    const requestId = ++requestSeqRef.current
+    beginBusy()
     try {
       const latest = unwrapConfigEditorReply(
         await window.electronAPI.getAppConfig(),
       )
+      if (requestId !== requestSeqRef.current) return
       const disk = parseConfigContent(latest.content)
       const result = mergeConfigDraft(baseline.config, draft.config, disk)
       if (result.conflicts.length) {
@@ -311,14 +400,16 @@ export default function AdvancedConfigPage({
         })
       } else acceptMerge(latest, result.config)
     } catch (err) {
-      setError(errorMessage(err, 'readFailed'))
+      if (requestId === requestSeqRef.current)
+        setError(errorMessage(err, 'readFailed'))
     } finally {
-      setBusy(false)
+      endBusy()
     }
   }
   const save = async (applyOnly = false) => {
     if (!document || validationError || pendingMerge) return
-    setBusy(true)
+    const requestId = ++requestSeqRef.current
+    beginBusy()
     setError('')
     setShowChanges(false)
     try {
@@ -330,13 +421,16 @@ export default function AdvancedConfigPage({
             revision: document.revision,
           }),
       )
+      if (requestId !== requestSeqRef.current) return
       acceptDocument(result)
       setSaveResult(result)
     } catch (err) {
-      setConflict(err instanceof ConfigEditorError && err.code === 'conflict')
-      setError(errorMessage(err, applyOnly ? 'applyFailed' : 'saveFailed'))
+      if (requestId === requestSeqRef.current) {
+        setConflict(err instanceof ConfigEditorError && err.code === 'conflict')
+        setError(errorMessage(err, applyOnly ? 'applyFailed' : 'saveFailed'))
+      }
     } finally {
-      setBusy(false)
+      endBusy()
     }
   }
   const jsonPreview =
@@ -410,6 +504,7 @@ export default function AdvancedConfigPage({
             disabled={busy || !dirty || !document}
             onClick={() => {
               if (document) {
+                requestSeqRef.current += 1
                 acceptDocument(document)
                 setError('')
                 setSaveResult(null)
@@ -585,9 +680,13 @@ export default function AdvancedConfigPage({
             </button>
           </div>
           {busy && !document ?
-            <p className="px-4 py-8 text-[13px] text-ink-soft">
-              {t('dashboard.loading')}
-            </p>
+            <div className="px-2 py-2">
+              <TableSkeleton
+                heightClass="h-56"
+                rows={4}
+                label={t('dashboard.loading')}
+              />
+            </div>
           : section === 'mappings' ?
             <ModelMappingsPage
               active={active}

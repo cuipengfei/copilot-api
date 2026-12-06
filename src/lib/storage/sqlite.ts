@@ -82,9 +82,16 @@ export class UnsupportedNodeSqliteRuntimeError extends Error {
 async function openBunDatabase(dbPath: string): Promise<SqliteDatabase> {
   const specifier = ["bun", "sqlite"].join(":")
   const sqlite = (await import(specifier)) as {
-    Database: new (filename: string) => SqliteDatabase
+    Database: new (filename: string) => Omit<SqliteDatabase, "close"> & {
+      close: (throwOnError?: boolean) => void
+    }
   }
-  return new sqlite.Database(dbPath)
+  const db = new sqlite.Database(dbPath)
+  return {
+    exec: (sql) => db.exec(sql),
+    prepare: <Row = SqliteRow>(sql: string) => db.prepare<Row>(sql),
+    close: () => db.close(true),
+  }
 }
 
 async function loadNodeSqliteModule(): Promise<{

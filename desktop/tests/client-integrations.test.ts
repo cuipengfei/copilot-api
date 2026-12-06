@@ -550,6 +550,7 @@ describe('client setup and restore', () => {
       features: {
         keep: true,
         instant_interrupt: false,
+        unified_image_budget: false,
         remote_compaction_v2: true,
         api_key_model_discovery: true,
         default_mode_request_user_input: true,
@@ -582,7 +583,7 @@ describe('client setup and restore', () => {
   })
   test('fills empty Codex defaults and retains nonempty custom values, false and zero', async () => {
     const source =
-      'model_reasoning_effort = "high"\nmodel_reasoning_summary = ""\nmodel_context_window = ""\nservice_tier = " "\nsandbox_mode = "read-only"\nsuppress_unstable_features_warning = false\n[features]\nremote_compaction_v2 = false\napi_key_model_discovery = false\ninstant_interrupt = true\ndaemon_auto_start = true\n[desktop]\nenabled-reasoning-efforts = []\n[analytics]\nenabled = true\n[model_providers.copilot_api]\nrequest_max_retries = 0\nstream_max_retries = 8\nstream_idle_timeout_ms = 12345\nsupports_standalone_web_search = false\n'
+      'model_reasoning_effort = "high"\nmodel_reasoning_summary = ""\nmodel_context_window = ""\nservice_tier = " "\nsandbox_mode = "read-only"\nsuppress_unstable_features_warning = false\n[features]\nremote_compaction_v2 = false\napi_key_model_discovery = false\ninstant_interrupt = true\nunified_image_budget = true\ndaemon_auto_start = true\n[desktop]\nenabled-reasoning-efforts = []\n[analytics]\nenabled = true\n[model_providers.copilot_api]\nrequest_max_retries = 0\nstream_max_retries = 8\nstream_idle_timeout_ms = 12345\nsupports_standalone_web_search = false\n'
     persist('.codex/config.toml', source)
     const manager = fixture()
     await manager.setup(await input(manager, 'codex'))
@@ -598,6 +599,7 @@ describe('client setup and restore', () => {
         remote_compaction_v2: false,
         api_key_model_discovery: false,
         instant_interrupt: true,
+        unified_image_budget: true,
         daemon_auto_start: true,
       },
       analytics: { enabled: true },
@@ -1249,6 +1251,60 @@ describe('client setup and restore', () => {
       { id: 'codex/no-levels', name: 'codex/no-levels' },
       { id: 'codex/empty', name: 'codex/empty' },
     ])
+  })
+  test('loads the catalog for a restricted gateway key through the admin endpoint', async () => {
+    const allowed = [
+      { id: 'codex/mini', name: 'Mini', reasoningEfforts: ['high'] },
+    ]
+    const fetchModels = mock((_url: unknown, _options?: RequestInit) =>
+      Promise.resolve(Response.json(allowed)),
+    )
+    const manager = fixture({
+      fetch: fetchModels as unknown as typeof fetch,
+      getAdminHeaders: () => Promise.resolve({ 'x-api-key': 'test-admin' }),
+    })
+    expect(await manager.getModels('codex', 'team')).toEqual(allowed)
+    const [url, options] = fetchModels.mock.calls[0]
+    expect(url).toBe(
+      `${gateway.baseUrl}/admin/clients/models?client=codex&apiKeyId=team&client_version=0.160.0`,
+    )
+    expect(recordHeaders(options).get('x-api-key')).toBe('test-admin')
+    expect(options?.redirect).toBe('error')
+    fetchModels.mockResolvedValueOnce(new Response(null, { status: 503 }))
+    await expect(manager.getModels('claude', 'team')).rejects.toThrow(
+      'modelsFailed',
+    )
+    fetchModels.mockResolvedValueOnce(Response.json({ models: allowed }))
+    await expect(manager.getModels('claude', 'team')).rejects.toThrow(
+      'modelsFailed',
+    )
+    await expect(fixture().getModels('claude', 'team')).rejects.toThrow(
+      'modelsFailed',
+    )
+  })
+  test('returns gateway-only state for AGY CLI without scanning client configs or allowing installs', async () => {
+    persist('.dsh/profiles/web.yaml', 'name: web\n')
+    const manager = fixture({
+      getGateway: () =>
+        Promise.resolve({
+          ...gateway,
+          apiKeyNames: [{ key: 'test-gateway-key', name: 'Work Key' }],
+        }),
+    })
+    const state = await manager.getState('agy')
+    expect(state).toEqual({
+      baseUrl: gateway.baseUrl,
+      apiKeys: gateway.apiKeys,
+      apiKeyNames: [{ key: 'test-gateway-key', name: 'Work Key' }],
+      clients: [],
+      harnessProfiles: [],
+    })
+    await expect(
+      manager.setup({ client: 'agy', revision: '0'.repeat(64) }),
+    ).rejects.toThrow('invalidInput')
+    await expect(manager.restore('agy', '0'.repeat(64))).rejects.toThrow()
+    expect(() => manager.openPath('agy')).toThrow()
+    await expect(manager.getModels('agy')).rejects.toThrow()
   })
 })
 function recordHeaders(options?: RequestInit) {

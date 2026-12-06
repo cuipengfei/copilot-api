@@ -7,9 +7,10 @@ import {
   parseProviderModelAlias,
   type ProviderModelAlias,
 } from "~/lib/catalog/provider-model"
+import { HTTPError } from "~/lib/http/http-error"
 import { state } from "~/lib/state"
 import { setupCodexToken } from "~/lib/auth/token"
-import { getXaiAccessToken } from "~/lib/auth/xai-token"
+import { getXaiAuthContext } from "~/lib/auth/xai-token"
 import { XAI_API_BASE_URL } from "~/lib/auth/oauth/xai"
 
 const AZURE_OPENAI_SCOPE = "https://cognitiveservices.azure.com/.default"
@@ -54,6 +55,32 @@ function isMissingCodexCredentialsError(error: unknown): boolean {
   )
 }
 
+function toCodexRefreshHttpError(error: unknown): HTTPError | null {
+  if (!(error instanceof Error)) return null
+
+  const match = /^Codex token refresh failed \((\d{3})\)/u.exec(error.message)
+  if (!match && !error.message.startsWith("Codex token refresh timed out")) {
+    return null
+  }
+  const upstreamStatus = match ? Number(match[1]) : 503
+  const status =
+    upstreamStatus === 400 ? 401
+    : upstreamStatus >= 400 && upstreamStatus <= 599 ? upstreamStatus
+    : 503
+  return new HTTPError(
+    error.message,
+    Response.json(
+      {
+        error: {
+          message: error.message,
+          type: status >= 500 ? "upstream_error" : "authentication_error",
+        },
+      },
+      { status },
+    ),
+  )
+}
+
 export async function resolveProviderConfig(
   providerName: string,
   getAzureAccessToken: () => Promise<string> = getDefaultAzureAccessToken,
@@ -75,7 +102,7 @@ export async function resolveProviderConfig(
       if (isMissingCodexCredentialsError(error)) {
         return null
       }
-      throw error
+      throw toCodexRefreshHttpError(error) ?? error
     }
 
     const providerConfig = getProviderConfig(normalizedProviderName)
@@ -91,15 +118,16 @@ export async function resolveProviderConfig(
 
   const providerConfig = getProviderConfig(normalizedProviderName)
   if (providerConfig?.name === "xai" && providerConfig.authType === "oauth2") {
-    const accessToken = await getXaiAccessToken()
-    return accessToken ?
+    const auth = await getXaiAuthContext()
+    return auth ?
         {
           ...providerConfig,
           baseUrl:
             providerConfig.baseUrl === "https://api.x.ai" ?
               XAI_API_BASE_URL
             : providerConfig.baseUrl,
-          apiKey: accessToken,
+          apiKey: auth.accessToken,
+          oauthAccountId: auth.accountId,
         }
       : null
   }

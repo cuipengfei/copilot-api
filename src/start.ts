@@ -125,6 +125,10 @@ export async function runServer(options: RunServerOptions): Promise<void> {
   const tlsModule = await import("./lib/http/tls")
   tlsModule.enableSystemCACompat()
 
+  const { attachConsolaLogBuffer } =
+    await import("./lib/logs/server-log-buffer")
+  attachConsolaLogBuffer()
+
   consola.options.throttle = 0
 
   const config = mergeConfigWithDefaults()
@@ -174,9 +178,8 @@ export async function runServer(options: RunServerOptions): Promise<void> {
     await setupProviderMode(`listen-${options.port}`)
   }
 
-  consola.box(
-    `🌐 Dashboard Viewer: ${serverUrl}/usage-viewer?endpoint=${serverUrl}/usage`,
-  )
+  const { hasBuiltConsoleWebDir } = await import("./routes/console/route")
+  consola.box(formatStartupLinks(serverUrl, hasBuiltConsoleWebDir()).join("\n"))
 
   const { createServer } = await import("./server")
   const plugins = await loadGatewayPlugins(process.env.COPILOT_API_PLUGINS, {
@@ -305,6 +308,16 @@ export const start = defineCommand({
     })
   },
 })
+
+export function formatStartupLinks(
+  serverUrl: string,
+  includeWebConsole: boolean,
+): Array<string> {
+  return [
+    ...(includeWebConsole ? [`💻 Web Console:      ${serverUrl}/console`] : []),
+    `🌐 Dashboard Viewer: ${serverUrl}/usage-viewer`,
+  ]
+}
 
 export function parseServerPort(value: string): number | null {
   const trimmed = value.trim()

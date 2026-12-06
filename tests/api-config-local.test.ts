@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 
 import type { State } from "../src/lib/state"
 
@@ -24,12 +24,30 @@ const baseState = (): State => ({
 
 describe("copilotBaseUrl", () => {
   const originalEnterpriseUrl = process.env.COPILOT_API_ENTERPRISE_URL
+  const originalOauthApp = process.env.COPILOT_API_OAUTH_APP
+  const originalUpstreamBaseUrl = process.env.GITHUB_COPILOT_PROVIDER_BASE_URL
+
+  beforeEach(() => {
+    delete process.env.COPILOT_API_ENTERPRISE_URL
+    delete process.env.COPILOT_API_OAUTH_APP
+    delete process.env.GITHUB_COPILOT_PROVIDER_BASE_URL
+  })
 
   afterEach(() => {
     if (originalEnterpriseUrl === undefined) {
       delete process.env.COPILOT_API_ENTERPRISE_URL
     } else {
       process.env.COPILOT_API_ENTERPRISE_URL = originalEnterpriseUrl
+    }
+    if (originalOauthApp === undefined) {
+      delete process.env.COPILOT_API_OAUTH_APP
+    } else {
+      process.env.COPILOT_API_OAUTH_APP = originalOauthApp
+    }
+    if (originalUpstreamBaseUrl === undefined) {
+      delete process.env.GITHUB_COPILOT_PROVIDER_BASE_URL
+    } else {
+      process.env.GITHUB_COPILOT_PROVIDER_BASE_URL = originalUpstreamBaseUrl
     }
   })
 
@@ -67,6 +85,32 @@ describe("copilotBaseUrl", () => {
 
     expect(copilotBaseUrl(state)).toBe("https://copilot-api.company.ghe.com")
     expect(copilotHeaders(state)).not.toHaveProperty("host")
+  })
+
+  test("prefers explicit GITHUB_COPILOT_PROVIDER_BASE_URL over token endpoint and fallback settings", () => {
+    process.env.GITHUB_COPILOT_PROVIDER_BASE_URL =
+      "  https://copilot-mirror.example/api///  "
+    process.env.COPILOT_API_ENTERPRISE_URL = "company.ghe.com"
+    process.env.COPILOT_API_OAUTH_APP = "opencode"
+    const state = {
+      ...baseState(),
+      accountType: "enterprise",
+      copilotApiUrl: "https://api.enterprise.githubcopilot.com",
+    }
+
+    expect(copilotBaseUrl(state)).toBe("https://copilot-mirror.example/api")
+  })
+
+  test("prefers token-provided copilotApiUrl over enterprise and opencode fallbacks when env override is absent", () => {
+    process.env.COPILOT_API_ENTERPRISE_URL = "company.ghe.com"
+    process.env.COPILOT_API_OAUTH_APP = "opencode"
+    const state = {
+      ...baseState(),
+      accountType: "business",
+      copilotApiUrl: "https://api.business.githubcopilot.com",
+    }
+
+    expect(copilotBaseUrl(state)).toBe("https://api.business.githubcopilot.com")
   })
 
   test("does not forward an explicit Host header to WebSocket requests", () => {

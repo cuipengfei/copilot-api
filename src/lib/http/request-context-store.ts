@@ -1,13 +1,18 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 
 import type { SubagentMarker } from "./subagent"
-import type { GatewayApiKeyConfig } from "../types/api-key"
+import type {
+  ApiKeyRateLimitLease,
+  GatewayApiKeyConfig,
+} from "../types/api-key"
 import type { RequestEventObserver } from "../types/gateway-plugins"
 import type { RequestTiming } from "../types/token-usage"
 
 export interface RequestContext {
   apiKey?: GatewayApiKeyConfig
   apiKeyUsageIds?: Set<string>
+  upstreamCredentials?: Map<string, string>
+  rateLimitLease?: ApiKeyRateLimitLease
   traceId: string
   startTime: number
   port?: number

@@ -7,6 +7,7 @@ import {
   spyOn,
   test,
 } from "bun:test"
+import type { ReadableStreamDefaultReader as WebStreamReader } from "node:stream/web"
 import { Hono } from "hono"
 
 import type { ResolvedProviderConfig } from "~/lib/config"
@@ -1200,5 +1201,543 @@ describe("provider Messages per-model type override auth", () => {
     const headers = lastUpstreamHeaders()
     expect(headers["x-api-key"]).toBe("provider-key")
     expect(headers.authorization).toBeUndefined()
+  })
+
+  test.each([
+    {
+      userAgent: "claude-cli/2.1.258 (external, sdk-cli)",
+      expectedBlocks: ["text"],
+    },
+    {
+      userAgent: "claude-cli/2.1.258 (external, cli)",
+      expectedBlocks: ["text", "thinking"],
+    },
+    {
+      userAgent: "vscode_claude_code/2.1.258 (external, sdk-ts)",
+      expectedBlocks: ["text", "thinking"],
+    },
+  ])(
+    "openai-compatible stream emits $expectedBlocks for user-agent $userAgent",
+    async ({ userAgent, expectedBlocks }) => {
+      stubResolvedConfig({
+        apiKey: "provider-key",
+        authType: "authorization",
+        baseUrl: "https://compat.example/v1",
+        name: "compat",
+        type: "openai-compatible",
+      })
+      upstreamResponseFactory = () => {
+        const chunks = [
+          {
+            id: "cmpl-compat-gemini",
+            object: "chat.completion.chunk",
+            created: 0,
+            model: "gemini-4-argon",
+            choices: [
+              {
+                index: 0,
+                delta: { role: "assistant", content: "Pong!" },
+                finish_reason: null,
+                logprobs: null,
+              },
+            ],
+          },
+          {
+            id: "cmpl-compat-gemini",
+            object: "chat.completion.chunk",
+            created: 0,
+            model: "gemini-4-argon",
+            choices: [
+              {
+                index: 0,
+                delta: {
+                  content: null,
+                  reasoning_opaque: "gemini-signature",
+                },
+                finish_reason: "stop",
+                logprobs: null,
+              },
+            ],
+          },
+        ]
+        return new Response(
+          `${chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("")}data: [DONE]\n\n`,
+          {
+            headers: { "content-type": "text/event-stream; charset=utf-8" },
+          },
+        )
+      }
+
+      const response = await createApp().request("/compat/v1/messages", {
+        body: JSON.stringify(
+          createMessagesPayload({ model: "gemini-4-argon", stream: true }),
+        ),
+        headers: {
+          "content-type": "application/json",
+          "user-agent": userAgent,
+        },
+        method: "POST",
+      })
+
+      expect(response.status).toBe(200)
+      const events = parseStreamData(await response.text())
+      const blockTypes = events
+        .filter((event) => event.type === "content_block_start")
+        .map(
+          (event) =>
+            (event as { content_block?: { type?: string } }).content_block
+              ?.type,
+        )
+      expect<ReadonlyArray<string | undefined>>(blockTypes).toEqual(
+        expectedBlocks,
+      )
+      expect(events.at(-1)).toEqual({ type: "message_stop" })
+    },
+  )
+})
+
+describe("provider Messages Responses early-error header forwarding", () => {
+  test("merges sourceHeaders and error headers without polluting Hono context on early websocket error", async () => {
+    const { streamResponsesProviderMessages } =
+      await import("~/routes/provider/messages/handlers/openai-responses")
+    const config: ResolvedProviderConfig = {
+      ...createProviderConfig("codex"),
+      authType: "oauth2",
+      type: "openai-responses",
+    }
+    let contextHasSourceHeaderAfterCall = false
+    const app = new Hono()
+    app.post("/test", async (c) => {
+      const errorStream = (async function* () {
+        await Promise.resolve()
+        yield {
+          event: "error",
+          data: JSON.stringify({
+            type: "error",
+            status_code: 429,
+            message: "rate limited",
+            headers: {
+              "retry-after": "12",
+              "x-ratelimit-remaining-requests": "0",
+            },
+          }),
+        }
+      })()
+      const response = await streamResponsesProviderMessages({
+        c,
+        modelConfig: undefined,
+        payload: createMessagesPayload({
+          model: "gpt-5.4",
+          stream: true,
+        }) as AnthropicMessagesPayload,
+        peekEarlyWebSocketError: true,
+        pricingCurrency: undefined,
+        provider: "codex",
+        providerConfig: config,
+        sourceHeaders: new Headers({
+          "x-ratelimit-limit-requests": "100",
+          "x-ratelimit-remaining-requests": "50",
+        }),
+        upstreamResponse: errorStream,
+      })
+      contextHasSourceHeaderAfterCall = c.res.headers.has(
+        "x-ratelimit-limit-requests",
+      )
+      return response
+    })
+
+    const res = await app.request("/test", { method: "POST" })
+    expect(res.status).toBe(429)
+    expect(contextHasSourceHeaderAfterCall).toBe(false)
+    expect(res.headers.get("content-type")).toContain("application/json")
+    expect(res.headers.get("x-ratelimit-limit-requests")).toBe("100")
+    expect(res.headers.get("x-ratelimit-remaining-requests")).toBe("0")
+    expect(res.headers.get("retry-after")).toBe("12")
+    expect(await res.json()).toEqual({
+      type: "error",
+      error: {
+        type: "rate_limit_error",
+        message: "rate limited",
+      },
+    })
+  })
+
+  test("forwards sourceHeaders on successful streamResponsesProviderMessages SSE response", async () => {
+    const { streamResponsesProviderMessages } =
+      await import("~/routes/provider/messages/handlers/openai-responses")
+    const config: ResolvedProviderConfig = {
+      ...createProviderConfig("codex"),
+      authType: "oauth2",
+      type: "openai-responses",
+    }
+    const app = new Hono()
+    app.post("/test", async (c) => {
+      const okStream = (async function* () {
+        await Promise.resolve()
+        yield {
+          event: "response.completed",
+          data: JSON.stringify({
+            type: "response.completed",
+            sequence_number: 1,
+            response: {
+              id: "resp-ok",
+              object: "response",
+              created_at: 0,
+              model: "gpt-5.4",
+              output: [
+                {
+                  id: "msg-1",
+                  type: "message",
+                  role: "assistant",
+                  status: "completed",
+                  content: [
+                    { type: "output_text", text: "ok", annotations: [] },
+                  ],
+                },
+              ],
+              output_text: "ok",
+              status: "completed",
+              error: null,
+              incomplete_details: null,
+              instructions: null,
+              metadata: null,
+              parallel_tool_calls: false,
+              temperature: null,
+              tool_choice: "auto",
+              tools: [],
+              top_p: null,
+              usage: null,
+            } satisfies ResponsesResult,
+          }),
+        }
+      })()
+      return await streamResponsesProviderMessages({
+        c,
+        modelConfig: undefined,
+        payload: createMessagesPayload({
+          model: "gpt-5.4",
+          stream: true,
+        }) as AnthropicMessagesPayload,
+        peekEarlyWebSocketError: true,
+        pricingCurrency: undefined,
+        provider: "codex",
+        providerConfig: config,
+        sourceHeaders: new Headers({
+          "x-ratelimit-remaining-requests": "77",
+        }),
+        upstreamResponse: okStream,
+      })
+    })
+
+    const res = await app.request("/test", { method: "POST" })
+    expect(res.status).toBe(200)
+    expect(res.headers.get("content-type")).toContain("text/event-stream")
+    expect(res.headers.get("x-ratelimit-remaining-requests")).toBe("77")
+    expect(await res.text()).toContain("message_stop")
+  })
+})
+
+describe("provider Messages Responses stream lifecycle cleanup", () => {
+  const readStreamToEnd = async (response: Response): Promise<string> => {
+    const reader = response.body!.getReader() as WebStreamReader<Uint8Array>
+    const decoder = new TextDecoder()
+    let text = ""
+    while (true) {
+      const result = await reader.read()
+      if (result.done) break
+      text += decoder.decode(result.value, { stream: true })
+    }
+    text += decoder.decode()
+    return text
+  }
+
+  test("closes SSE stream and records usage on normal completion", async () => {
+    const { streamResponsesProviderMessages } =
+      await import("~/routes/provider/messages/handlers/openai-responses")
+    const config: ResolvedProviderConfig = {
+      ...createProviderConfig("codex"),
+      authType: "oauth2",
+      type: "openai-responses",
+    }
+    const app = new Hono()
+    app.post("/test", async (c) => {
+      const okStream = (async function* () {
+        await Promise.resolve()
+        yield {
+          event: "response.output_text.delta",
+          data: JSON.stringify({
+            type: "response.output_text.delta",
+            delta: "hello",
+            item_id: "msg-1",
+            output_index: 0,
+            content_index: 0,
+            sequence_number: 1,
+          }),
+        }
+        yield {
+          event: "response.completed",
+          data: JSON.stringify({
+            type: "response.completed",
+            sequence_number: 2,
+            response: {
+              id: "resp-done",
+              object: "response",
+              created_at: 0,
+              model: "gpt-5.4",
+              output: [
+                {
+                  id: "msg-1",
+                  type: "message",
+                  role: "assistant",
+                  status: "completed",
+                  content: [
+                    { type: "output_text", text: "hello", annotations: [] },
+                  ],
+                },
+              ],
+              output_text: "hello",
+              status: "completed",
+              error: null,
+              incomplete_details: null,
+              instructions: null,
+              metadata: null,
+              parallel_tool_calls: false,
+              temperature: null,
+              tool_choice: "auto",
+              tools: [],
+              top_p: null,
+              usage: { input_tokens: 12, output_tokens: 5, total_tokens: 17 },
+            } satisfies ResponsesResult,
+          }),
+        }
+      })()
+      return await streamResponsesProviderMessages({
+        c,
+        modelConfig: undefined,
+        payload: createMessagesPayload({
+          model: "gpt-5.4",
+          stream: true,
+        }) as AnthropicMessagesPayload,
+        pricingCurrency: undefined,
+        provider: "codex",
+        providerConfig: config,
+        upstreamResponse: okStream,
+      })
+    })
+
+    const res = await app.request("/test", { method: "POST" })
+    const text = await readStreamToEnd(res)
+    const events = parseStreamData(text)
+    expect(events.at(-1)).toEqual({ type: "message_stop" })
+    expect(recordedUsages).toHaveLength(1)
+    expect(recordedUsages[0]).toMatchObject({
+      input_tokens: 12,
+      output_tokens: 5,
+    })
+  })
+
+  test("emits error event, closes stream, and records usage when upstream stream throws mid-flight", async () => {
+    const { streamResponsesProviderMessages } =
+      await import("~/routes/provider/messages/handlers/openai-responses")
+    const config: ResolvedProviderConfig = {
+      ...createProviderConfig("codex"),
+      authType: "oauth2",
+      type: "openai-responses",
+    }
+    const app = new Hono()
+    app.post("/test", async (c) => {
+      const brokenStream = (async function* () {
+        await Promise.resolve()
+        yield {
+          event: "response.output_text.delta",
+          data: JSON.stringify({
+            type: "response.output_text.delta",
+            delta: "partial",
+            item_id: "msg-1",
+            output_index: 0,
+            content_index: 0,
+            sequence_number: 1,
+          }),
+        }
+        throw new Error("upstream socket reset")
+      })()
+      return await streamResponsesProviderMessages({
+        c,
+        modelConfig: undefined,
+        payload: createMessagesPayload({
+          model: "gpt-5.4",
+          stream: true,
+        }) as AnthropicMessagesPayload,
+        pricingCurrency: undefined,
+        provider: "codex",
+        providerConfig: config,
+        upstreamResponse: brokenStream,
+      })
+    })
+
+    const res = await app.request("/test", { method: "POST" })
+    const text = await readStreamToEnd(res)
+    const events = parseStreamData(text)
+    expect(events.at(-1)).toMatchObject({
+      type: "error",
+      error: { message: "upstream socket reset" },
+    })
+    expect(recordedUsages).toHaveLength(1)
+  })
+
+  test("emits terminal error event, closes stream, and records usage on premature EOF without completion", async () => {
+    const { streamResponsesProviderMessages } =
+      await import("~/routes/provider/messages/handlers/openai-responses")
+    const config: ResolvedProviderConfig = {
+      ...createProviderConfig("codex"),
+      authType: "oauth2",
+      type: "openai-responses",
+    }
+    const app = new Hono()
+    app.post("/test", async (c) => {
+      const truncatedStream = (async function* () {
+        await Promise.resolve()
+        yield {
+          event: "response.output_text.delta",
+          data: JSON.stringify({
+            type: "response.output_text.delta",
+            delta: "half",
+            item_id: "msg-1",
+            output_index: 0,
+            content_index: 0,
+            sequence_number: 1,
+          }),
+        }
+      })()
+      return await streamResponsesProviderMessages({
+        c,
+        modelConfig: undefined,
+        payload: createMessagesPayload({
+          model: "gpt-5.4",
+          stream: true,
+        }) as AnthropicMessagesPayload,
+        pricingCurrency: undefined,
+        provider: "codex",
+        providerConfig: config,
+        upstreamResponse: truncatedStream,
+      })
+    })
+
+    const res = await app.request("/test", { method: "POST" })
+    const text = await readStreamToEnd(res)
+    const events = parseStreamData(text)
+    expect(events.at(-1)).toMatchObject({
+      type: "error",
+      error: {
+        message:
+          "codex stream ended without a completion event, retry your request.",
+      },
+    })
+    expect(recordedUsages).toHaveLength(1)
+  })
+
+  test("closes stream and records usage without synthetic error event on client abort", async () => {
+    const { streamResponsesProviderMessages } =
+      await import("~/routes/provider/messages/handlers/openai-responses")
+    const config: ResolvedProviderConfig = {
+      ...createProviderConfig("codex"),
+      authType: "oauth2",
+      type: "openai-responses",
+    }
+    const abortController = new AbortController()
+    let upstreamAborted = false
+    let resolveUpstreamReady!: () => void
+    const upstreamReady = new Promise<void>((resolve) => {
+      resolveUpstreamReady = resolve
+    })
+    const app = new Hono()
+    app.post("/test", async (c) => {
+      const cancellableStream = (async function* () {
+        await Promise.resolve()
+        yield {
+          event: "response.created",
+          data: JSON.stringify({
+            type: "response.created",
+            sequence_number: 0,
+            response: {
+              id: "resp-abort",
+              object: "response",
+              created_at: 0,
+              model: "gpt-5.4",
+              output: [],
+              output_text: "",
+              status: "in_progress",
+              error: null,
+              incomplete_details: null,
+              instructions: null,
+              metadata: null,
+              parallel_tool_calls: false,
+              temperature: null,
+              tool_choice: "auto",
+              tools: [],
+              top_p: null,
+              usage: null,
+            } satisfies ResponsesResult,
+          }),
+        }
+        yield {
+          event: "response.output_text.delta",
+          data: JSON.stringify({
+            type: "response.output_text.delta",
+            delta: "first",
+            item_id: "msg-1",
+            output_index: 0,
+            content_index: 0,
+            sequence_number: 1,
+          }),
+        }
+        await new Promise<void>((resolve) => {
+          const onAbort = (): void => {
+            upstreamAborted = true
+            resolve()
+          }
+          if (c.req.raw.signal.aborted) {
+            onAbort()
+            resolveUpstreamReady()
+            return
+          }
+          c.req.raw.signal.addEventListener("abort", onAbort, { once: true })
+          resolveUpstreamReady()
+        })
+      })()
+      return await streamResponsesProviderMessages({
+        c,
+        modelConfig: undefined,
+        payload: createMessagesPayload({
+          model: "gpt-5.4",
+          stream: true,
+        }) as AnthropicMessagesPayload,
+        pricingCurrency: undefined,
+        provider: "codex",
+        providerConfig: config,
+        upstreamResponse: cancellableStream,
+      })
+    })
+
+    const res = await app.request("/test", {
+      method: "POST",
+      signal: abortController.signal,
+    })
+    const bodyPromise = readStreamToEnd(res)
+    await upstreamReady
+    abortController.abort(new Error("client cancelled"))
+    const text = await bodyPromise
+
+    const events = parseStreamData(text)
+    expect(upstreamAborted).toBe(true)
+    expect(events.some((event) => event.type === "message_start")).toBe(true)
+    expect(
+      events.find((event) => event.type === "content_block_delta"),
+    ).toMatchObject({
+      delta: { type: "text_delta", text: "first" },
+      type: "content_block_delta",
+    })
+    expect(events.some((event) => event.type === "error")).toBe(false)
+    expect(recordedUsages).toHaveLength(1)
   })
 })

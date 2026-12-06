@@ -1320,6 +1320,39 @@ describe('desktop token usage sessions', () => {
       2,
       5,
     )
+    const upstream = { provider: 'xai', credential: 'oauth2:subject' }
+    await preloadApi.fetchTokenUsage('today', undefined, upstream)
+    await preloadApi.fetchTokenUsageDaily('today', 'client', upstream)
+    await preloadApi.fetchTokenUsageEvents('today', 1, 10, 'client', upstream)
+    await preloadApi.fetchTokenUsageSessions('today', 2, 5, 'client', upstream)
+    expect(rendererInvoke).toHaveBeenCalledWith(
+      'server:fetch-token-usage',
+      'today',
+      undefined,
+      upstream,
+    )
+    expect(rendererInvoke).toHaveBeenCalledWith(
+      'server:fetch-token-usage-daily',
+      'today',
+      'client',
+      upstream,
+    )
+    expect(rendererInvoke).toHaveBeenCalledWith(
+      'server:fetch-token-usage-events',
+      'today',
+      1,
+      10,
+      'client',
+      upstream,
+    )
+    expect(rendererInvoke).toHaveBeenLastCalledWith(
+      'server:fetch-token-usage-sessions',
+      'today',
+      2,
+      5,
+      'client',
+      upstream,
+    )
   })
 })
 
@@ -1432,6 +1465,7 @@ describe('desktop client integration IPC', () => {
     if (!preloadApi) throw new Error('Preload bridge was not exposed')
     await preloadApi.getClientIntegrations('claude')
     await preloadApi.getClientModels('claude')
+    await preloadApi.getClientModels('codex', 'team-key-id')
     const input = {
       client: 'claude' as const,
       revision: 'revision',
@@ -1458,6 +1492,11 @@ describe('desktop client integration IPC', () => {
     await preloadApi.setupClient(harnessInput)
     expect(rendererInvoke).toHaveBeenCalledWith('clients:get-state', 'claude')
     expect(rendererInvoke).toHaveBeenCalledWith('clients:get-models', 'claude')
+    expect(rendererInvoke).toHaveBeenCalledWith(
+      'clients:get-models',
+      'codex',
+      'team-key-id',
+    )
     expect(rendererInvoke).toHaveBeenCalledWith('clients:setup', input)
     expect(rendererInvoke).toHaveBeenCalledWith(
       'clients:restore',
@@ -1468,20 +1507,53 @@ describe('desktop client integration IPC', () => {
     expect(rendererInvoke).toHaveBeenCalledWith('clients:setup', harnessInput)
   })
   test('uses the actual running or saved gateway address and never supplies the admin key', async () => {
+    spyOn(serverAuth, 'readManagedApiKeys').mockReturnValue([
+      {
+        id: 'model-restricted',
+        key: 'old-api',
+        name: 'Team Key',
+        allowedModels: ['codex/mini'],
+      },
+      { id: 'disabled', key: 'disabled-key', name: 'Disabled', enabled: false },
+    ])
     const runningState = (await invoke('clients:get-state', 'opencode')) as {
       data: {
         baseUrl: string
         apiKeys: string[]
+        apiKeyNames?: Array<{ key: string; name: string }>
         clients: Array<{ client: string }>
         harnessProfiles: string[]
       }
     }
     expect(runningState.data.baseUrl).toBe('http://127.0.0.1:4141')
     expect(runningState.data.apiKeys).toEqual(['old-api'])
+    expect(runningState.data.apiKeyNames).toEqual([
+      { key: 'old-api', name: 'Team Key' },
+    ])
+    expect(runningState.data).toHaveProperty('restrictedKeys', [
+      { id: 'model-restricted', key: 'old-api' },
+    ])
+    expect(runningState.data).not.toHaveProperty('adminApiKey')
     expect(runningState.data.clients.map((item) => item.client)).toEqual([
       'opencode',
     ])
     expect(runningState.data.harnessProfiles).toEqual([])
+    const agyState = (await invoke('clients:get-state', 'agy')) as {
+      data: {
+        baseUrl: string
+        apiKeys: string[]
+        apiKeyNames?: Array<{ key: string; name: string }>
+        clients: Array<{ client: string }>
+        harnessProfiles: string[]
+      }
+    }
+    expect(agyState.data).toMatchObject({
+      baseUrl: 'http://127.0.0.1:4141',
+      apiKeys: ['old-api'],
+      apiKeyNames: [{ key: 'old-api', name: 'Team Key' }],
+      clients: [],
+      harnessProfiles: [],
+    })
     running = false
     settings.lastPort = 6161
     settings.host = '0.0.0.0'
@@ -1685,9 +1757,16 @@ describe('IPC submodules: shared, server-usage and window-shell', () => {
     await invoke('server:fetch-token-usage-daily', 'last_7_days', 'k1')
     await invoke('server:fetch-token-usage-events', 'today', 0, -5, 'k1')
     await invoke('server:fetch-token-usage-sessions', 'this_month', 2, 10, 'k1')
+    await invoke('server:fetch-token-usage', 'today', undefined, {
+      provider: 'custom/foundry',
+      credential: 'azure-entra:tenant/object',
+    })
 
     expect(requestedUrls).toContain(
       'http://127.0.0.1:4141/admin/token-usage?period=today&api_key_id=k%2F1',
+    )
+    expect(requestedUrls).toContain(
+      'http://127.0.0.1:4141/admin/token-usage?period=today&upstream_provider=custom%2Ffoundry&upstream_credential=azure-entra%3Atenant%2Fobject',
     )
     expect(requestedUrls).toContain(
       'http://127.0.0.1:4141/admin/token-usage/daily?period=last_7_days&api_key_id=k1',
@@ -1729,5 +1808,33 @@ describe('IPC submodules: shared, server-usage and window-shell', () => {
     ).toMatchObject({
       running: false,
     })
+  })
+
+  test('validates settings:preview-theme IPC payloads and wires preload previewTheme', async () => {
+    const onPreviewTheme = mock(
+      (theme: 'light' | 'dark' | 'auto') => theme === 'dark',
+    )
+    handlers.clear()
+    ipcListeners.clear()
+    registerIpcHandlers({ once: () => {} } as unknown as BrowserWindow, {
+      onPreviewTheme,
+    })
+
+    expect(await invoke('settings:preview-theme', 'dark')).toBe(true)
+    expect(await invoke('settings:preview-theme', 'auto')).toBe(false)
+    expect(await invoke('settings:preview-theme', 'light')).toBe(false)
+    expect(await invoke('settings:preview-theme', 'invalid')).toBeUndefined()
+    expect(await invoke('settings:preview-theme', 123)).toBeUndefined()
+    expect(onPreviewTheme).toHaveBeenCalledTimes(3)
+
+    if (!preloadApi) await import('../electron/preload')
+    if (!preloadApi?.previewTheme) {
+      throw new Error('Preload previewTheme bridge was not exposed')
+    }
+    await preloadApi.previewTheme('auto')
+    expect(rendererInvoke).toHaveBeenCalledWith(
+      'settings:preview-theme',
+      'auto',
+    )
   })
 })

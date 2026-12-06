@@ -206,6 +206,82 @@ describe('desktop menu shortcuts', () => {
     expect(container.querySelector('textarea')).toBeNull()
     expect(container.textContent).toContain('Enter Copilot token manually')
   })
+
+  test('lazy-loads settings and provider modals from header actions', async () => {
+    const onSettingsClose = mock(() => {})
+    const onProvidersClose = mock(() => {})
+    const initial: AppUpdateStatus = {
+      phase: 'idle',
+      currentVersion: '2.6.31',
+      manualInstall: false,
+      releaseUrl: 'https://github.com/caozhiyuan/copilot-api/releases',
+    }
+    Object.assign(window.electronAPI, {
+      windowIsMaximized: () => Promise.resolve(false),
+      onWindowMaximizeChange: () => () => {},
+      getAppUpdateStatus: () => Promise.resolve(initial),
+      onAppUpdateStatus: () => () => {},
+      getProviderManagementConfig: () =>
+        Promise.resolve({ configPath: 'config.json', providers: [] }),
+      getProviderModelOptions: () =>
+        Promise.resolve({ providers: {}, fetchedAt: Date.now() }),
+    })
+    await act(async () => {
+      root.render(
+        createElement(LanguageProvider, {
+          children: createElement(ThemeProvider, {
+            children: createElement(Header, {
+              onChangeAuth: () => {},
+              onSettingsClose,
+              onProvidersClose,
+            }),
+          }),
+        }),
+      )
+    })
+
+    const settingsButton = container.querySelector<HTMLButtonElement>(
+      'button[title="Settings"]',
+    )
+    expect(settingsButton).not.toBeNull()
+    await act(async () => settingsButton!.click())
+    await click('App settings')
+    expect(container.querySelector('select')).not.toBeNull()
+    await click('Cancel')
+    expect(onSettingsClose).toHaveBeenCalledTimes(1)
+
+    await click('Providers')
+    const deadline = Date.now() + 2000
+    while (
+      container.querySelector('[role="dialog"]') === null
+      && Date.now() < deadline
+    ) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      })
+    }
+    expect(container.querySelector('[role="dialog"]')).not.toBeNull()
+    const closeProviders = container.querySelector<HTMLButtonElement>(
+      '[role="dialog"] button[aria-label]',
+    )
+    expect(closeProviders).not.toBeNull()
+    await act(async () => closeProviders!.click())
+    expect(onProvidersClose).toHaveBeenCalledTimes(1)
+
+    await click('Help')
+    await click('About')
+    expect(
+      container.querySelector('[aria-labelledby="about-title"]'),
+    ).not.toBeNull()
+    const closeAbout = container.querySelector<HTMLButtonElement>(
+      '[aria-labelledby="about-title"] button[aria-label="About"]',
+    )
+    expect(closeAbout).not.toBeNull()
+    await act(async () => closeAbout!.click())
+    expect(
+      container.querySelector('[aria-labelledby="about-title"]'),
+    ).toBeNull()
+  })
 })
 
 async function click(label: string) {
@@ -214,6 +290,9 @@ async function click(label: string) {
   )
   if (!button) throw new Error(`Missing button: ${label}`)
   await act(async () => button.click())
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0))
+  })
 }
 
 async function changeText(
@@ -470,5 +549,108 @@ describe('settings modal partial saves', () => {
     expect(settings.apiHome).toBe('new-api-home')
     expect(alert.mock.calls[0]?.[0]).toContain('Restart the app')
     expect(onClose).toHaveBeenCalledTimes(1)
+  })
+
+  test('reverts previewed theme without polluting localStorage on Cancel or close', async () => {
+    const previewTheme = mock((theme: DesktopSettings['theme']) =>
+      Promise.resolve(theme === 'dark'),
+    )
+    Object.assign(window.electronAPI, { previewTheme })
+    win.localStorage.setItem('copilot-api-theme-pref', 'light')
+
+    await render()
+    await click('Dark')
+    expect(document.documentElement.classList.contains('dark')).toBe(true)
+    expect(previewTheme).toHaveBeenCalledWith('dark')
+    expect(win.localStorage.getItem('copilot-api-theme-pref')).toBe('light')
+
+    await click('Cancel')
+    expect(document.documentElement.classList.contains('dark')).toBe(false)
+    expect(previewTheme).toHaveBeenLastCalledWith('light')
+    expect(win.localStorage.getItem('copilot-api-theme-pref')).toBe('light')
+    expect(onClose).toHaveBeenCalledTimes(1)
+
+    await render()
+    await click('Dark')
+    expect(document.documentElement.classList.contains('dark')).toBe(true)
+    const closeButton = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Cancel"]',
+    )
+    expect(closeButton).not.toBeNull()
+    await act(async () => closeButton!.click())
+    expect(document.documentElement.classList.contains('dark')).toBe(false)
+    expect(previewTheme).toHaveBeenLastCalledWith('light')
+    expect(win.localStorage.getItem('copilot-api-theme-pref')).toBe('light')
+    expect(onClose).toHaveBeenCalledTimes(2)
+  })
+
+  test('reverts previewed theme on unmount when modal closes without saving', async () => {
+    const previewTheme = mock((theme: DesktopSettings['theme']) =>
+      Promise.resolve(theme === 'dark'),
+    )
+    Object.assign(window.electronAPI, { previewTheme })
+
+    await render()
+    await click('Dark')
+    expect(document.documentElement.classList.contains('dark')).toBe(true)
+
+    await act(async () => {
+      root.render(
+        createElement(LanguageProvider, {
+          children: createElement(ThemeProvider, {
+            children: createElement('div', null, 'closed'),
+          }),
+        }),
+      )
+    })
+    expect(document.documentElement.classList.contains('dark')).toBe(false)
+    expect(previewTheme).toHaveBeenLastCalledWith('light')
+  })
+
+  test('resolves Follow System theme preview from main process even after saving Light', async () => {
+    Object.defineProperty(win, 'matchMedia', {
+      configurable: true,
+      value: () => ({
+        matches: false,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      }),
+    })
+    const previewTheme = mock((theme: DesktopSettings['theme']) =>
+      Promise.resolve(theme === 'auto' || theme === 'dark'),
+    )
+    Object.assign(window.electronAPI, { previewTheme })
+
+    await render()
+    expect(document.documentElement.classList.contains('dark')).toBe(false)
+    await click('Follow system')
+    expect(previewTheme).toHaveBeenCalledWith('auto')
+    expect(document.documentElement.classList.contains('dark')).toBe(true)
+
+    await click('Cancel')
+    expect(previewTheme).toHaveBeenLastCalledWith('light')
+    expect(document.documentElement.classList.contains('dark')).toBe(false)
+  })
+
+  test('gives accessible names to all toggle switches in General and Startup sections', async () => {
+    await render()
+    const generalSwitches = [
+      ...container.querySelectorAll<HTMLButtonElement>('button[role="switch"]'),
+    ]
+    expect(generalSwitches.map((el) => el.getAttribute('aria-label'))).toEqual([
+      'Launch at login',
+      'Start server on launch',
+      'Minimize to tray',
+      'Show create',
+    ])
+
+    await click('Startup')
+    const startupSwitches = [
+      ...container.querySelectorAll<HTMLButtonElement>('button[role="switch"]'),
+    ]
+    expect(startupSwitches.map((el) => el.getAttribute('aria-label'))).toEqual([
+      'Verbose logging',
+      'Show token',
+    ])
   })
 })

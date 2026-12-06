@@ -1,10 +1,15 @@
 import { useEffect, useState } from 'react'
+import { formSelectClass } from '../components/ui/FormControls'
 import { useLanguage } from '../contexts/LanguageContext'
 import {
   createModelMappingRow,
   mergeModelMappingRows,
+  parseModelMappingTargets,
   type ModelMappingRow,
 } from '../lib/model-mappings-editor'
+
+const targetModelExample =
+  'deepseek/deepseek-flash, openrouter/deepseek/deepseek-v4.1-flash'
 
 interface ModelMappingsPageProps {
   rows: ModelMappingRow[]
@@ -28,35 +33,51 @@ export default function ModelMappingsPage({
   useEffect(() => {
     if (!active || disabled) return
     let current = true
-    setEnabledProviders([])
-    setCodexModels([])
     setModelsError(false)
     const load = async () => {
-      // Reuse Providers' availability check, including Copilot's saved token.
-      const config = await window.electronAPI.getProviderManagementConfig()
-      if (!current) return
-      const enabled = config.providers
-        .filter((provider) => provider.enabled)
-        .map((provider) => provider.name)
-      setEnabledProviders(enabled)
-      if (enabled.includes('codex')) {
+      let enabled: string[]
+      try {
+        // Reuse Providers' availability check, including Copilot's saved token.
+        const config = await window.electronAPI.getProviderManagementConfig()
+        if (!current) return
+        enabled = config.providers
+          .filter((provider) => provider.enabled)
+          .map((provider) => provider.name)
+        setEnabledProviders(enabled)
+      } catch {
+        if (current) {
+          setEnabledProviders([])
+          setCodexModels([])
+          setModelsError(true)
+        }
+        return
+      }
+      if (!enabled.includes('codex')) {
+        setCodexModels([])
+        return
+      }
+      try {
         const options = await window.electronAPI.getProviderModelOptions()
         if (current) setCodexModels(options.codex ?? [])
+      } catch {
+        if (current) {
+          setCodexModels([])
+          setModelsError(true)
+        }
       }
     }
-    void load().catch(() => {
-      if (current) setModelsError(true)
-    })
+    void load()
     return () => {
       current = false
     }
   }, [active, disabled])
   const codexEnabled = enabledProviders.includes('codex')
   const copilotEnabled = enabledProviders.includes('github-copilot')
-  const changeRow = (id: string, field: 'source' | 'target', value: string) => {
-    onChange(
-      rows.map((row) => (row.id === id ? { ...row, [field]: value } : row)),
-    )
+  const changeRow = (
+    id: string,
+    update: Partial<Omit<ModelMappingRow, 'id'>>,
+  ) => {
+    onChange(rows.map((row) => (row.id === id ? { ...row, ...update } : row)))
   }
   return (
     <div>
@@ -151,8 +172,8 @@ export default function ModelMappingsPage({
             <input
               value={row.source}
               disabled={disabled}
-              onChange={(e) => changeRow(row.id, 'source', e.target.value)}
-              placeholder="gpt-5.5"
+              onChange={(e) => changeRow(row.id, { source: e.target.value })}
+              placeholder="deepseek-flash"
               className="w-full min-w-0 rounded-lg border border-line bg-canvas px-2.5 py-1.5 text-[13px] text-ink transition-colors focus:border-blue-400 focus:outline-none focus:ring-2 focus:ring-blue-500/15 disabled:opacity-50"
             />
           </label>
@@ -180,8 +201,9 @@ export default function ModelMappingsPage({
             <input
               value={row.target}
               disabled={disabled}
-              onChange={(e) => changeRow(row.id, 'target', e.target.value)}
-              placeholder="codex/gpt-5.5"
+              onChange={(e) => changeRow(row.id, { target: e.target.value })}
+              placeholder={targetModelExample}
+              title={row.target ? undefined : targetModelExample}
               className="w-full min-w-0 rounded-lg border border-line bg-canvas px-2.5 py-1.5 text-[13px] text-ink transition-colors focus:border-blue-400 focus:outline-none focus:ring-2 focus:ring-blue-500/15 disabled:opacity-50"
             />
           </label>
@@ -193,6 +215,31 @@ export default function ModelMappingsPage({
           >
             {t('advancedConfig.remove')}
           </button>
+          {parseModelMappingTargets(row.target).length > 1 && (
+            <label className="flex flex-wrap items-center gap-2 text-[12px] text-ink-soft sm:col-span-4 sm:justify-end">
+              {t('advancedConfig.targetStrategy')}
+              <select
+                className={`${formSelectClass} max-w-52`}
+                value={row.strategy ?? 'failover'}
+                disabled={disabled}
+                onChange={(event) =>
+                  changeRow(row.id, {
+                    strategy:
+                      event.target.value === 'session-balanced' ?
+                        'session-balanced'
+                      : undefined,
+                  })
+                }
+              >
+                <option value="failover">
+                  {t('routingStrategy.failover')}
+                </option>
+                <option value="session-balanced">
+                  {t('routingStrategy.sessionBalanced')}
+                </option>
+              </select>
+            </label>
+          )}
         </div>
       ))}
       <p className="bg-sunken px-4 py-3 text-[11px] leading-relaxed text-ink-soft">

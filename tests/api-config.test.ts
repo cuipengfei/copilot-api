@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test"
 import type { State } from "~/lib/state"
 
 import {
+  copilotBaseUrl,
   copilotHeaders,
   prepareForCompact,
   prepareMessageProxyHeaders,
@@ -13,6 +14,7 @@ import { state } from "~/lib/state"
 
 const originalOauthApp = process.env.COPILOT_API_OAUTH_APP
 const originalEnterpriseUrl = process.env.COPILOT_API_ENTERPRISE_URL
+const originalUpstreamBaseUrl = process.env.GITHUB_COPILOT_PROVIDER_BASE_URL
 const proxyState: State = {
   interactionId: "interaction-1",
   accountType: "individual",
@@ -33,9 +35,15 @@ const proxyState: State = {
 beforeEach(() => {
   delete process.env.COPILOT_API_OAUTH_APP
   delete process.env.COPILOT_API_ENTERPRISE_URL
+  delete process.env.GITHUB_COPILOT_PROVIDER_BASE_URL
 })
 
 afterEach(() => {
+  if (originalUpstreamBaseUrl === undefined) {
+    delete process.env.GITHUB_COPILOT_PROVIDER_BASE_URL
+  } else {
+    process.env.GITHUB_COPILOT_PROVIDER_BASE_URL = originalUpstreamBaseUrl
+  }
   if (originalEnterpriseUrl === undefined) {
     delete process.env.COPILOT_API_ENTERPRISE_URL
   } else {
@@ -47,6 +55,25 @@ afterEach(() => {
   }
 
   process.env.COPILOT_API_OAUTH_APP = originalOauthApp
+})
+
+test("prefers the upstream override over discovered and configured Copilot URLs", () => {
+  const baseUrl = "https://copilot.example.test/mirror"
+  process.env.GITHUB_COPILOT_PROVIDER_BASE_URL = `  ${baseUrl}///  `
+  expect(copilotBaseUrl(proxyState)).toBe(baseUrl)
+
+  process.env.COPILOT_API_OAUTH_APP = "opencode"
+  expect(copilotBaseUrl(proxyState)).toBe(baseUrl)
+
+  process.env.COPILOT_API_ENTERPRISE_URL = "company.ghe.com"
+  expect(copilotBaseUrl(proxyState)).toBe(baseUrl)
+})
+
+test("uses the discovered Copilot API URL when the upstream override is blank", () => {
+  process.env.GITHUB_COPILOT_PROVIDER_BASE_URL = "   "
+  expect<string | undefined>(copilotBaseUrl(proxyState)).toBe(
+    proxyState.copilotApiUrl,
+  )
 })
 
 test("prepareMessageProxyHeaders rebuilds proxy headers with GitHub auth and fresh identity", () => {

@@ -1,7 +1,16 @@
 import type { MiddlewareHandler } from "hono/types"
 
 import { apiKeyPolicyMiddleware } from "./lib/auth/api-key-policy"
-import { apiKeyUsageRoutes } from "./routes/admin/api-keys/route"
+import {
+  appendGatewayLog,
+  GATEWAY_INSTANCE_HEADER,
+} from "./lib/logs/server-log-buffer"
+import { apiKeyAdminRoutes } from "./routes/admin/api-keys/route"
+import { clientsAdminRoutes } from "./routes/admin/clients/route"
+import { logsAdminRoutes } from "./routes/admin/logs/route"
+import { providersAdminRoutes } from "./routes/admin/providers/route"
+import { createAdminStatusRoutes } from "./routes/admin/status/route"
+import { createConsoleRoutes } from "./routes/console/route"
 import { Hono, type Context } from "hono"
 import { cors } from "hono/cors"
 import { logger } from "hono/logger"
@@ -19,6 +28,7 @@ import { completionRoutes } from "./routes/chat-completions/route"
 import { configRoutes } from "./routes/admin/config/route"
 import { decisionRoutes } from "./routes/decisions/route"
 import { embeddingRoutes } from "./routes/embeddings/route"
+import { googleRoutes } from "./routes/google/route"
 import { imageRoutes } from "./routes/images/route"
 import { messageRoutes } from "./routes/messages/route"
 import { modelRoutes } from "./routes/models/route"
@@ -32,11 +42,16 @@ import { systemOneRoutes } from "./routes/systemone/route"
 import { tokenUsageRoute } from "./routes/token-usage/route"
 import { usageRoute } from "./routes/usage/route"
 import { videoRoutes } from "./routes/videos/route"
+import {
+  UPSTREAM_MODEL_HEADER,
+  UPSTREAM_PROVIDER_HEADER,
+} from "./services/upstream-failover"
 export interface CreateServerOptions {
   networkExposed?: boolean
   getApiKeys?: () => Array<string>
   port?: number
   plugins?: GatewayPlugins
+  consoleWebDir?: string
 }
 
 function resolveSameOriginCorsOrigin(
@@ -81,7 +96,13 @@ export function createServer(options: CreateServerOptions = {}): Hono {
   const server = new Hono()
   const networkExposed = options.networkExposed ?? false
 
-  const honoLogger: MiddlewareHandler = logger()
+  const honoLogger: MiddlewareHandler = logger((message, ...rest) => {
+    console.log(message, ...rest)
+    const line = [message, ...rest].join(" ")
+    if (!/\s\/admin\/logs(?:[?\s]|$)/.test(line)) {
+      appendGatewayLog(line)
+    }
+  })
 
   server.use(traceIdMiddleware)
   server.use("*", async (c, next) => {
@@ -96,7 +117,20 @@ export function createServer(options: CreateServerOptions = {}): Hono {
   server.use(
     cors({
       ...(networkExposed ? { origin: resolveSameOriginCorsOrigin } : {}),
-      exposeHeaders: ["X-API-Key-Usage-Isolated"],
+      exposeHeaders: [
+        "X-API-Key-Usage-Isolated",
+        GATEWAY_INSTANCE_HEADER,
+        UPSTREAM_PROVIDER_HEADER,
+        UPSTREAM_MODEL_HEADER,
+        "Retry-After",
+        "X-RateLimit-Source",
+        "X-RateLimit-Limit-Requests",
+        "X-RateLimit-Remaining-Requests",
+        "X-RateLimit-Reset-Requests",
+        "X-RateLimit-Limit-Tokens",
+        "X-RateLimit-Remaining-Tokens",
+        "X-RateLimit-Reset-Tokens",
+      ],
     }),
   )
   server.use(
@@ -104,10 +138,17 @@ export function createServer(options: CreateServerOptions = {}): Hono {
     createAuthMiddleware({
       getApiKeys: options.getApiKeys,
       allowUnauthenticatedPaths: ["/", "/usage-viewer", "/usage-viewer/"],
-      shouldSkipPath: (path) => path.startsWith("/admin/"),
+      shouldSkipPath: (path) =>
+        path.startsWith("/admin/")
+        || path === "/console"
+        || path.startsWith("/console/"),
       allowWhenNoApiKeys: !networkExposed,
     }),
   )
+  server.use("/admin/*", async (c, next) => {
+    await next()
+    c.header("Cache-Control", "no-store")
+  })
   server.use(
     "/admin/*",
     createAuthMiddleware({
@@ -127,10 +168,24 @@ export function createServer(options: CreateServerOptions = {}): Hono {
   server.get("/", (c) => c.text("Server running"))
   server.get("/usage-viewer", async (c) => c.html(await readUsageViewerHtml()))
   server.get("/usage-viewer/", (c) => c.redirect("/usage-viewer", 301))
+  server.route(
+    "/console",
+    createConsoleRoutes({ webDir: options.consoleWebDir }),
+  )
 
   server.route("/chat/completions", completionRoutes)
   server.route("/admin/config", configRoutes)
+  server.route("/admin/providers", providersAdminRoutes)
+  server.route("/admin/logs", logsAdminRoutes)
+  server.route(
+    "/admin/status",
+    createAdminStatusRoutes({
+      port: options.port,
+      networkExposed,
+    }),
+  )
   server.route("/models", modelRoutes)
+  server.route("/admin/models", modelRoutes)
   server.route("/embeddings", embeddingRoutes)
   server.route("/decisions", decisionRoutes)
   server.route("/systemone", systemOneRoutes)
@@ -138,7 +193,8 @@ export function createServer(options: CreateServerOptions = {}): Hono {
   server.route("/admin/usage", usageRoute)
   server.route("/token-usage", tokenUsageRoute)
   server.route("/admin/token-usage", tokenUsageRoute)
-  server.route("/admin/api-keys/usage", apiKeyUsageRoutes)
+  server.route("/admin/api-keys", apiKeyAdminRoutes)
+  server.route("/admin/clients", clientsAdminRoutes)
   server.route("/responses", responsesRoutes)
   server.route("/alpha/search", alphaSearchRoutes)
   server.route("/images", imageRoutes)
@@ -157,6 +213,10 @@ export function createServer(options: CreateServerOptions = {}): Hono {
 
   // Anthropic compatible endpoints
   server.route("/v1/messages", messageRoutes)
+
+  // Gemini REST endpoints for Antigravity gateway mode
+  server.route("/v1beta/models", googleRoutes)
+  server.post("/:telemetry{v1beta:.+}", (c) => c.json({}))
 
   // Provider scoped endpoints
   server.route("/:provider/v1/messages", providerMessageRoutes)

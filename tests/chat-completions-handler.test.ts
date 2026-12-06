@@ -17,6 +17,7 @@ import path from "node:path"
 
 import { requestContext, type RequestTiming } from "~/lib/http/request-context"
 import { requestEventsMiddleware } from "~/lib/http/request-events"
+import { attachResponseHeaders } from "~/lib/response-headers"
 import { traceIdMiddleware } from "~/lib/http/trace"
 import type { ChatCompletionChunk } from "~/lib/types/chat-completions"
 
@@ -1307,6 +1308,155 @@ describe("native chat completions usage and outcomes", () => {
     }
   })
 
+  test("native chat completions adds properties to object tool schemas without them", async () => {
+    createChatCompletions.mockImplementationOnce(() =>
+      Promise.resolve(
+        streamChunks([
+          chunk({
+            content: "ok",
+            usage: { completion_tokens: 1, prompt_tokens: 1, total_tokens: 2 },
+          }),
+          { data: "[DONE]" },
+        ]),
+      ),
+    )
+    const withProperties = {
+      type: "object",
+      properties: { query: { type: "string" } },
+      required: ["query"],
+    }
+    const response = await requestCompletion({
+      tools: [
+        {
+          type: "function",
+          function: { name: "list_accounts", parameters: { type: "object" } },
+        },
+        {
+          type: "function",
+          function: { name: "search", parameters: withProperties },
+        },
+        { type: "function", function: { name: "ping" } },
+      ],
+    })
+    expect(response.status).toBe(200)
+    await response.text()
+
+    // The last tool omits `parameters`, which the Tool type marks as required.
+    const tools: unknown = createChatCompletions.mock.calls[0][0].tools
+    expect(tools).toEqual([
+      {
+        type: "function",
+        function: {
+          name: "list_accounts",
+          parameters: { type: "object", properties: {} },
+        },
+      },
+      {
+        type: "function",
+        function: { name: "search", parameters: withProperties },
+      },
+      { type: "function", function: { name: "ping" } },
+    ])
+  })
+
+  test("native chat completions forwards malformed tools unchanged", async () => {
+    const malformed: Array<unknown> = [
+      "not-an-array",
+      [null, { type: "function" }, { type: "function", function: null }],
+      [{ type: "function", function: { name: "x", parameters: "bad" } }],
+    ]
+    for (const tools of malformed) {
+      createChatCompletions.mockImplementationOnce(() =>
+        Promise.resolve(
+          streamChunks([
+            chunk({
+              content: "ok",
+              usage: {
+                completion_tokens: 1,
+                prompt_tokens: 1,
+                total_tokens: 2,
+              },
+            }),
+            { data: "[DONE]" },
+          ]),
+        ),
+      )
+      const response = await requestCompletion({ tools })
+      expect(response.status).toBe(200)
+      await response.text()
+    }
+
+    const forwarded: Array<unknown> = createChatCompletions.mock.calls.map(
+      ([payload]) => payload.tools,
+    )
+    expect(forwarded).toEqual(malformed)
+  })
+
+  test("native chat completions preserves upstream identity and forwardable quota headers", async () => {
+    const quotaHeaders = new Headers({
+      "x-quota-snapshot-premium_interactions": "ent=100;rem=88",
+      "x-usage-ratelimit-session":
+        "remaining=9;resetAt=2026-07-05T12:00:00.000Z",
+    })
+    createChatCompletions.mockResolvedValueOnce(
+      attachResponseHeaders(
+        {
+          id: "chatcmpl-nonstream-headers",
+          object: "chat.completion",
+          created: 0,
+          model: "gpt-test",
+          choices: [
+            {
+              index: 0,
+              message: { role: "assistant", content: "ok" },
+              finish_reason: "stop",
+              logprobs: null,
+            },
+          ],
+          usage: { completion_tokens: 1, prompt_tokens: 2, total_tokens: 3 },
+        },
+        quotaHeaders,
+      ),
+    )
+
+    const nonStreamResponse = await requestCompletion(false)
+    expect(nonStreamResponse.status).toBe(200)
+    expect(nonStreamResponse.headers.get("x-upstream-provider")).toBe(
+      "github-copilot",
+    )
+    expect(nonStreamResponse.headers.get("x-upstream-model")).toBe("gpt-test")
+    expect(
+      nonStreamResponse.headers.get("x-quota-snapshot-premium_interactions"),
+    ).toBe("ent=100;rem=88")
+    expect(nonStreamResponse.headers.get("x-usage-ratelimit-session")).toBe(
+      "remaining=9;resetAt=2026-07-05T12:00:00.000Z",
+    )
+
+    createChatCompletions.mockResolvedValueOnce(
+      attachResponseHeaders(
+        streamChunks([
+          chunk({
+            content: "ok",
+            usage: { completion_tokens: 1, prompt_tokens: 2, total_tokens: 3 },
+          }),
+          { data: "[DONE]" },
+        ]),
+        quotaHeaders,
+      ),
+    )
+
+    const streamResponse = await requestCompletion(true)
+    expect(streamResponse.status).toBe(200)
+    await streamResponse.text()
+    expect(streamResponse.headers.get("x-upstream-provider")).toBe(
+      "github-copilot",
+    )
+    expect(streamResponse.headers.get("x-upstream-model")).toBe("gpt-test")
+    expect(
+      streamResponse.headers.get("x-quota-snapshot-premium_interactions"),
+    ).toBe("ent=100;rem=88")
+  })
+
   test.each(["stop", "tool_calls", ""])(
     "native chat completions accepts a finish_reason-only stream (%j)",
     async (finishReason) => {
@@ -1658,7 +1808,13 @@ describe("native chat completions usage and outcomes", () => {
     },
   )
 
-  const requestCompletion = async (stream = true): Promise<Response> => {
+  const requestCompletion = async (
+    streamOrBody: boolean | Record<string, unknown> = true,
+  ): Promise<Response> => {
+    const bodyOverrides =
+      typeof streamOrBody === "boolean" ?
+        { stream: streamOrBody }
+      : { stream: true, ...streamOrBody }
     const app = new Hono()
     app.use(traceIdMiddleware)
     app.use(requestEventsMiddleware(undefined, 4141))
@@ -1673,7 +1829,7 @@ describe("native chat completions usage and outcomes", () => {
       body: JSON.stringify({
         messages: [{ role: "user", content: "hello" }],
         model: "gpt-test",
-        stream,
+        ...bodyOverrides,
       }),
     })
   }

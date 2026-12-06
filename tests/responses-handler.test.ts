@@ -11,6 +11,9 @@ import { Hono, type Context } from "hono"
 import { SSEStreamingApi } from "hono/streaming"
 
 import { attachResponseHeaders } from "../src/lib/response-headers"
+import * as autoSession from "~/lib/auto-session"
+import * as configModule from "~/lib/config"
+import { HTTPError } from "~/lib/http/error"
 import { requestEventsMiddleware } from "~/lib/http/request-events"
 import type { TokenUsageEventRecord } from "~/lib/token-usage"
 import type {
@@ -22,9 +25,9 @@ import type {
   ChatCompletionsPayload,
   ChatCompletionResponse,
 } from "~/lib/types/chat-completions"
-import { HTTPError } from "~/lib/http/error"
 import type {
   ResponseInputReasoning,
+  ResponsesPayload,
   ResponsesResult,
   ResponsesStream,
   ResponseStreamEvent,
@@ -35,8 +38,10 @@ import {
   encodeMessagesCompaction,
   MESSAGES_TOOL_CALL_TIPS,
 } from "~/routes/responses/messages-translation"
+import { CopilotChatCompletionsContextLengthError } from "~/services/copilot/create-chat-completions"
 import type { createResponses as createCopilotResponses } from "~/services/copilot/create-responses"
 import { createResponsesWebSocketStreamChunk } from "~/services/copilot/create-responses"
+import * as telemetryModule from "~/services/telemetry/telemetry"
 
 import { createResponsesResult } from "./fixtures/responses"
 
@@ -114,7 +119,8 @@ const { responsesChatDependencies } =
   await import("~/routes/responses/chat-handler")
 const { responsesRoutes } = await import("~/routes/responses/route")
 const { taskTitleDependencies } = await import("~/routes/responses/task-title")
-const { responsesUtilsDependencies } = await import("~/routes/responses/utils")
+const { normalizeResponsesReasoningContext, responsesUtilsDependencies } =
+  await import("~/routes/responses/utils")
 const { generateRequestIdFromPayload, getUUID } = await import("~/lib/utils")
 
 const defaultResponsesHandlerDependencies = {
@@ -227,7 +233,7 @@ beforeEach(async () => {
     state.models?.data.find((candidate) => candidate.id === model) ?? undefined
   responsesHandlerDependencies.createResponses = createResponses
   responsesHandlerDependencies.isResponsesApiWebSearchEnabled = () => true
-  responsesHandlerDependencies.resolveMappedModel = (model) => model
+  responsesHandlerDependencies.resolveMappedModelTargets = (model) => [model]
   responsesUtilsDependencies.getModelResponsesApiCompactThreshold = () =>
     undefined
   responsesUtilsDependencies.isContextManagementEnabledForMessages = () => true
@@ -286,8 +292,8 @@ describe("Responses reasoning summary defaults", () => {
     for (const [scenario, reasoning, expectedReasoning] of [
       [
         "effort is set",
-        { effort: "high", context: "all_turns" },
-        { effort: "high", context: "all_turns", summary: "auto" },
+        { effort: "high", context: "current_turn" },
+        { effort: "high", context: "current_turn", summary: "auto" },
       ],
       [
         "effort is none",
@@ -350,6 +356,280 @@ describe("Responses reasoning summary defaults", () => {
         expect(createResponses.mock.calls[0][1].transport).toBe(transport)
       })
     }
+  }
+})
+
+describe("Responses reasoning context normalization", () => {
+  test.each([
+    "gpt-5.3-codex",
+    "gpt-5.2-codex",
+    "gpt-5-mini",
+    "gpt-5.4-nano",
+    "mai-code-2",
+    "grok-code-fast-1",
+  ])("downgrades all_turns to auto for unsupported model %s", (model) => {
+    const payload: ResponsesPayload = {
+      input: "hello",
+      model,
+      reasoning: {
+        context: "all_turns",
+        effort: "high",
+      },
+    }
+
+    expect(normalizeResponsesReasoningContext(payload)).toEqual({
+      from: "all_turns",
+      to: "auto",
+    })
+    expect(payload.reasoning).toEqual({
+      context: "auto",
+      effort: "high",
+    })
+  })
+
+  test.each([
+    "gpt-5.4",
+    "gpt-5.4-mini",
+    "gpt-5.5",
+    "gpt-5.6",
+    "gpt-5.6-codex",
+    "gpt-5.6-sol",
+    "gpt-5.7",
+    "gpt-6",
+    "gpt-6-luna",
+    "codex-auto-review",
+    "gpt-reserve",
+  ])("preserves all_turns for supported model %s", (model) => {
+    const payload: ResponsesPayload = {
+      input: "hello",
+      model,
+      reasoning: {
+        context: "all_turns",
+        effort: "high",
+      },
+    }
+
+    expect(normalizeResponsesReasoningContext(payload)).toBeUndefined()
+    expect(payload.reasoning).toEqual({
+      context: "all_turns",
+      effort: "high",
+    })
+  })
+
+  test.each<{
+    label: string
+    reasoning: ResponsesPayload["reasoning"]
+  }>([
+    {
+      label: "current_turn",
+      reasoning: { effort: "high", context: "current_turn" },
+    },
+    { label: "auto", reasoning: { effort: "high", context: "auto" } },
+    { label: "null context", reasoning: { effort: "high", context: null } },
+    { label: "omitted context", reasoning: { effort: "high" } },
+    { label: "null reasoning", reasoning: null },
+    { label: "omitted reasoning", reasoning: undefined },
+  ])("leaves $label unchanged on unsupported models", ({ reasoning }) => {
+    const payload: ResponsesPayload = {
+      input: "hello",
+      model: "gpt-5.3-codex",
+      reasoning:
+        reasoning && typeof reasoning === "object" ?
+          { ...reasoning }
+        : reasoning,
+    }
+
+    expect(normalizeResponsesReasoningContext(payload)).toBeUndefined()
+    expect(payload.reasoning).toEqual(reasoning)
+  })
+
+  for (const [transport, supportedEndpoints] of [
+    ["http", ["/responses"]],
+    ["websocket", ["/responses", "ws:/responses"]],
+  ] as const) {
+    test.each([
+      {
+        label: "gpt-5.3-codex downgrades all_turns to auto",
+        requestedModel: "gpt-5.3-codex",
+        mappedModel: "gpt-5.3-codex",
+        endpointModelId: "gpt-5.3-codex",
+        reasoning: { effort: "high", context: "all_turns" },
+        expectedReasoning: { effort: "high", context: "auto", summary: "auto" },
+      },
+      {
+        label:
+          "mapped mai-code-2 -> gpt-5.3-codex downgrades all_turns to auto",
+        requestedModel: "mai-code-2",
+        mappedModel: "gpt-5.3-codex",
+        endpointModelId: "gpt-5.3-codex",
+        reasoning: { effort: "high", context: "all_turns" },
+        expectedReasoning: { effort: "high", context: "auto", summary: "auto" },
+      },
+      {
+        label:
+          "endpoint alias mai-code-2 -> gpt-5.3-codex downgrades all_turns to auto",
+        requestedModel: "mai-code-2",
+        mappedModel: "mai-code-2",
+        endpointModelId: "gpt-5.3-codex",
+        reasoning: { effort: "high", context: "all_turns" },
+        expectedReasoning: { effort: "high", context: "auto", summary: "auto" },
+      },
+      {
+        label:
+          "mapped gpt-5.4 -> gpt-5.3-codex uses final mapped model and downgrades",
+        requestedModel: "gpt-5.4",
+        mappedModel: "gpt-5.3-codex",
+        endpointModelId: "gpt-5.3-codex",
+        reasoning: { effort: "high", context: "all_turns" },
+        expectedReasoning: { effort: "high", context: "auto", summary: "auto" },
+      },
+      {
+        label: "gpt-5.4 preserves all_turns",
+        requestedModel: "gpt-5.4",
+        mappedModel: "gpt-5.4",
+        endpointModelId: "gpt-5.4",
+        reasoning: { effort: "high", context: "all_turns" },
+        expectedReasoning: {
+          effort: "high",
+          context: "all_turns",
+          summary: "auto",
+        },
+      },
+      {
+        label: "gpt-5.4-mini preserves all_turns",
+        requestedModel: "gpt-5.4-mini",
+        mappedModel: "gpt-5.4-mini",
+        endpointModelId: "gpt-5.4-mini",
+        reasoning: { effort: "high", context: "all_turns" },
+        expectedReasoning: {
+          effort: "high",
+          context: "all_turns",
+          summary: "auto",
+        },
+      },
+      {
+        label: "gpt-5.5 preserves all_turns",
+        requestedModel: "gpt-5.5",
+        mappedModel: "gpt-5.5",
+        endpointModelId: "gpt-5.5",
+        reasoning: { effort: "high", context: "all_turns" },
+        expectedReasoning: {
+          effort: "high",
+          context: "all_turns",
+          summary: "auto",
+        },
+      },
+      {
+        label: "gpt-5.6 preserves all_turns",
+        requestedModel: "gpt-5.6",
+        mappedModel: "gpt-5.6",
+        endpointModelId: "gpt-5.6",
+        reasoning: { effort: "high", context: "all_turns" },
+        expectedReasoning: {
+          effort: "high",
+          context: "all_turns",
+          summary: "auto",
+        },
+      },
+      {
+        label: "mapped alias -> gpt-5.6-codex preserves all_turns",
+        requestedModel: "custom-codex",
+        mappedModel: "gpt-5.6-codex",
+        endpointModelId: "gpt-5.6-codex",
+        reasoning: { effort: "high", context: "all_turns" },
+        expectedReasoning: {
+          effort: "high",
+          context: "all_turns",
+          summary: "auto",
+        },
+      },
+      {
+        label: "gpt-6 preserves all_turns",
+        requestedModel: "gpt-6",
+        mappedModel: "gpt-6",
+        endpointModelId: "gpt-6",
+        reasoning: { effort: "high", context: "all_turns" },
+        expectedReasoning: {
+          effort: "high",
+          context: "all_turns",
+          summary: "auto",
+        },
+      },
+      {
+        label: "gpt-5.3-codex preserves current_turn",
+        requestedModel: "gpt-5.3-codex",
+        mappedModel: "gpt-5.3-codex",
+        endpointModelId: "gpt-5.3-codex",
+        reasoning: { effort: "high", context: "current_turn" },
+        expectedReasoning: {
+          effort: "high",
+          context: "current_turn",
+          summary: "auto",
+        },
+      },
+      {
+        label: "gpt-5.3-codex preserves auto",
+        requestedModel: "gpt-5.3-codex",
+        mappedModel: "gpt-5.3-codex",
+        endpointModelId: "gpt-5.3-codex",
+        reasoning: { effort: "high", context: "auto" },
+        expectedReasoning: { effort: "high", context: "auto", summary: "auto" },
+      },
+      {
+        label: "gpt-5.3-codex preserves omitted context",
+        requestedModel: "gpt-5.3-codex",
+        mappedModel: "gpt-5.3-codex",
+        endpointModelId: "gpt-5.3-codex",
+        reasoning: { effort: "high" },
+        expectedReasoning: { effort: "high", summary: "auto" },
+      },
+    ])(`$label over ${transport}`, async (scenario) => {
+      const endpointModel = {
+        capabilities: { limits: { max_prompt_tokens: 128000 } },
+        id: scenario.endpointModelId,
+        supported_endpoints: [...supportedEndpoints],
+      }
+      state.models = {
+        object: "list",
+        data: [endpointModel],
+      } as typeof state.models
+      responsesHandlerDependencies.resolveMappedModelTargets = (model) => [
+        model === scenario.requestedModel ? scenario.mappedModel : model,
+      ]
+      responsesHandlerDependencies.findEndpointModel = (model) =>
+        model === scenario.mappedModel ?
+          (endpointModel as NonNullable<typeof state.models>["data"][number])
+        : undefined
+      createResponses.mockImplementation((payload) =>
+        Promise.resolve(
+          payload.stream ?
+            streamChunks([])
+          : createResponsesResult(payload.model),
+        ),
+      )
+
+      const response = await createApp().request("/v1/responses", {
+        body: JSON.stringify({
+          input: "hello",
+          model: scenario.requestedModel,
+          reasoning: scenario.reasoning,
+          stream: transport === "websocket",
+        }),
+        headers: { "content-type": "application/json" },
+        method: "POST",
+      })
+      await response.text()
+
+      expect(response.status).toBe(200)
+      expect(createResponses).toHaveBeenCalledTimes(1)
+      expect(createResponses.mock.calls[0][0].model).toBe(
+        scenario.endpointModelId,
+      )
+      expect<unknown>(createResponses.mock.calls[0][0].reasoning).toEqual(
+        scenario.expectedReasoning,
+      )
+      expect(createResponses.mock.calls[0][1].transport).toBe(transport)
+    })
   }
 })
 
@@ -440,8 +720,9 @@ describe("Codex task title model routing on Responses", () => {
 
   test("keeps request tools without remapping the configured small model", async () => {
     taskTitleDependencies.getSmallModelForProvider = () => "gpt-small"
-    responsesHandlerDependencies.resolveMappedModel = (model) =>
-      model === "gpt-small" ? "gpt-test" : model
+    responsesHandlerDependencies.resolveMappedModelTargets = (model) => [
+      model === "gpt-small" ? "gpt-test" : model,
+    ]
     const tools = [
       {
         type: "function",
@@ -478,6 +759,188 @@ describe("Codex task title model routing on Responses", () => {
       ...titleInput,
     ])
   })
+})
+
+describe("Codex Responses via Copilot Chat Completions request size", () => {
+  test.each([
+    {
+      imageMiB: 3,
+      stream: false,
+      compaction: false,
+      forwarded: true,
+      nonCodex: false,
+    },
+    {
+      imageMiB: 4,
+      stream: false,
+      compaction: false,
+      forwarded: false,
+      nonCodex: false,
+    },
+    {
+      imageMiB: 4,
+      stream: true,
+      compaction: false,
+      forwarded: false,
+      nonCodex: false,
+    },
+    {
+      imageMiB: 4,
+      stream: false,
+      compaction: true,
+      forwarded: true,
+      nonCodex: false,
+    },
+    {
+      imageMiB: 5,
+      stream: false,
+      compaction: true,
+      forwarded: false,
+      nonCodex: false,
+    },
+    {
+      imageMiB: 4,
+      stream: false,
+      compaction: false,
+      forwarded: true,
+      nonCodex: true,
+    },
+  ])(
+    "handles $imageMiB MiB image (stream: $stream, compact: $compaction, non-Codex: $nonCodex)",
+    async ({ imageMiB, stream, compaction, forwarded, nonCodex }) => {
+      responsesMessagesDependencies.handleCompletionPayload =
+        defaultResponsesMessagesDependencies.handleCompletionPayload
+      state.models = {
+        object: "list",
+        data: [
+          {
+            capabilities: { limits: {}, supports: {} },
+            id: "gemini-test",
+            supported_endpoints:
+              nonCodex ?
+                ["/v1/messages", "/chat/completions"]
+              : ["/chat/completions"],
+          },
+        ],
+      } as typeof state.models
+      const autoSessionSpy = spyOn(
+        autoSession,
+        "getAutoSessionForModel",
+      ).mockResolvedValue(undefined)
+      const messagesApiSpy =
+        nonCodex ?
+          spyOn(configModule, "isMessagesApiEnabled").mockReturnValue(false)
+        : undefined
+      const telemetrySpies = [
+        spyOn(telemetryModule, "trackRequestSent").mockImplementation(() => {}),
+        spyOn(telemetryModule, "trackResponseSuccess").mockImplementation(
+          () => {},
+        ),
+        spyOn(telemetryModule, "trackResponseError").mockImplementation(
+          () => {},
+        ),
+        spyOn(telemetryModule, "scheduleFeedbackEvents").mockImplementation(
+          () => {},
+        ),
+        spyOn(telemetryModule, "schedulePostResponseEvents").mockImplementation(
+          () => {},
+        ),
+      ]
+      const upstream = spyOn(globalThis, "fetch").mockResolvedValue(
+        Response.json({
+          id: "chatcmpl-test",
+          object: "chat.completion",
+          created: 0,
+          model: "gemini-test",
+          choices: [
+            {
+              index: 0,
+              message: { content: "Summary", role: "assistant" },
+              finish_reason: "stop",
+              logprobs: null,
+            },
+          ],
+          usage: {
+            prompt_tokens: 10,
+            completion_tokens: 1,
+            total_tokens: 11,
+          },
+        }),
+      )
+      try {
+        const imageUrl = `data:image/png;base64,${"A".repeat(imageMiB * 1024 * 1024)}`
+        const response = await createApp().request("/v1/responses", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "user-agent": nonCodex ? "test-client" : "Codex/0.173.0",
+          },
+          body: JSON.stringify({
+            model: "gemini-test",
+            stream,
+            input: [
+              {
+                role: "user",
+                content: [{ type: "input_image", image_url: imageUrl }],
+              },
+              ...(compaction ? [{ type: "compaction_trigger" }] : []),
+            ],
+          }),
+        })
+        if (forwarded) {
+          expect(response.status).toBe(200)
+          expect(upstream).toHaveBeenCalledTimes(1)
+          const [url, init] = upstream.mock.calls[0]
+          expect(
+            typeof url === "string" && url.endsWith("/chat/completions"),
+          ).toBe(true)
+          expect(typeof init?.body).toBe("string")
+          const forwardedPayload = JSON.parse(
+            init?.body as string,
+          ) as ChatCompletionsPayload
+          const imageUrls = forwardedPayload.messages.flatMap((message) =>
+            Array.isArray(message.content) ?
+              message.content.flatMap((part) =>
+                part.type === "image_url" ? [part.image_url.url] : [],
+              )
+            : [],
+          )
+          expect(imageUrls).toEqual([imageUrl])
+        } else if (stream) {
+          expect(response.status).toBe(200)
+          const events = (await response.text())
+            .split("\n")
+            .filter((line) => line.startsWith("data: "))
+            .map((line) => JSON.parse(line.slice(6)) as ResponseStreamEvent)
+          expect(events.map((event) => event.type)).toEqual([
+            "error",
+            "response.failed",
+          ])
+          expect(events[1]).toMatchObject({
+            response: { error: { code: "context_length_exceeded" } },
+          })
+          expect(upstream).not.toHaveBeenCalled()
+        } else {
+          expect(response.status).toBe(400)
+          const body = (await response.json()) as {
+            error: { message: string }
+          }
+          expect(body).toMatchObject({
+            error: { code: "context_length_exceeded", param: "input" },
+          })
+          expect(body.error.message).toContain(compaction ? "5 MiB" : "4 MiB")
+          expect(upstream).not.toHaveBeenCalled()
+        }
+      } finally {
+        upstream.mockRestore()
+        autoSessionSpy.mockRestore()
+        messagesApiSpy?.mockRestore()
+        for (const spy of telemetrySpies) {
+          spy.mockRestore()
+        }
+      }
+    },
+  )
 })
 
 describe("responses injected page context", () => {
@@ -1262,6 +1725,9 @@ describe("responses handler token usage", () => {
     expect(codexDeepSeekResponse.status).toBe(200)
     expect(otherResponse.status).toBe(200)
     expect(handleMessages).toHaveBeenCalledTimes(3)
+    expect(MESSAGES_TOOL_CALL_TIPS).toContain(
+      "Do not call `notify()` in `functions.exec` scripts.",
+    )
     expect(handleMessages.mock.calls[0]?.[1].system).toEqual([
       {
         type: "text",
@@ -1410,6 +1876,43 @@ describe("responses handler token usage", () => {
     expect(createResponses).toHaveBeenCalledTimes(1)
     expect(createResponses.mock.calls[0][1]?.transport).toBe("http")
   })
+
+  test.each([
+    [true, true, true],
+    [false, true, false],
+    [true, false, false],
+  ])(
+    "enables compaction HTTP fallback with HTTP support %s and final trigger %s",
+    async (supportsHttp, triggerLast, expected) => {
+      const model = state.models?.data.find(
+        (candidate) => candidate.id === "gpt-test",
+      )
+      if (!model) throw new Error("Missing test model")
+      model.supported_endpoints =
+        supportsHttp ? ["/responses", "ws:/responses"] : ["ws:/responses"]
+      createResponses.mockClear()
+      createResponses.mockImplementation((payload) =>
+        Promise.resolve(createResponsesResult(payload.model)),
+      )
+      const trigger = { type: "compaction_trigger" }
+      const message = { role: "user", content: "hello" }
+      const response = await createApp().request("/v1/responses", {
+        body: JSON.stringify({
+          input: triggerLast ? [message, trigger] : [trigger, message],
+          model: "gpt-test",
+        }),
+        headers: { "content-type": "application/json" },
+        method: "POST",
+      })
+
+      expect(response.status).toBe(200)
+      expect(createResponses).toHaveBeenCalledTimes(1)
+      expect(createResponses.mock.calls[0][1]).toMatchObject({
+        allowCompactionHttpFallback: expected,
+        transport: "websocket",
+      })
+    },
+  )
 
   test("keeps HTTP transport when the selected model only supports /responses", async () => {
     createResponses.mockImplementation((payload) =>
@@ -2289,6 +2792,88 @@ describe("responses handler token usage", () => {
       },
     ])
   })
+
+  const imageInput = (count: number, compaction = false) => {
+    const image = {
+      image_url: `data:image/png;base64,${"A".repeat(8)}`,
+      type: "input_image",
+    }
+    return [
+      { content: [image, image], role: "user" },
+      {
+        call_id: "call_1",
+        output: Array.from({ length: count - 2 }, () => image),
+        type: "custom_tool_call_output",
+      },
+      ...(compaction ? [{ type: "compaction_trigger" }] : []),
+    ]
+  }
+
+  test("fails a streamed request with 45 input images as context_length_exceeded", async () => {
+    const response = await createApp().request("/v1/responses", {
+      body: JSON.stringify({
+        input: imageInput(45),
+        model: "gpt-test",
+        stream: true,
+      }),
+      headers: { "content-type": "application/json" },
+      method: "POST",
+    })
+
+    expect(response.status).toBe(200)
+    const events = (await response.text())
+      .split("\n")
+      .filter((line) => line.startsWith("data: "))
+      .map((line) => JSON.parse(line.slice(6)) as ResponseStreamEvent)
+    expect(events.map((event) => event.type)).toEqual([
+      "error",
+      "response.failed",
+    ])
+    const failed = events[1]
+    expect(failed.type === "response.failed" && failed.response.error).toEqual({
+      code: "context_length_exceeded",
+      message: expect.stringContaining("has 45 images") as unknown as string,
+    })
+    expect(createResponses).not.toHaveBeenCalled()
+  })
+
+  test("rejects a non-streaming request with 45 input images with HTTP 400", async () => {
+    const response = await createApp().request("/v1/responses", {
+      body: JSON.stringify({ input: imageInput(45), model: "gpt-test" }),
+      headers: { "content-type": "application/json" },
+      method: "POST",
+    })
+
+    expect(response.status).toBe(400)
+    expect(await response.json()).toMatchObject({
+      error: { code: "context_length_exceeded", type: "invalid_request_error" },
+    })
+    expect(createResponses).not.toHaveBeenCalled()
+  })
+
+  test.each([
+    { compaction: false, images: 44 },
+    { compaction: true, images: 49 },
+  ])(
+    "forwards $images input images (compaction trigger: $compaction)",
+    async ({ compaction, images }) => {
+      createResponses.mockImplementation((payload) =>
+        Promise.resolve(createResponsesResult(payload.model)),
+      )
+
+      const response = await createApp().request("/v1/responses", {
+        body: JSON.stringify({
+          input: imageInput(images, compaction),
+          model: "gpt-test",
+        }),
+        headers: { "content-type": "application/json" },
+        method: "POST",
+      })
+
+      expect(response.status).toBe(200)
+      expect(createResponses).toHaveBeenCalledTimes(1)
+    },
+  )
 
   test("enables vision header option when input images appear only in tool call outputs", async () => {
     createResponses.mockImplementation((payload) =>
@@ -4576,5 +5161,394 @@ describe("Responses 413 payload retries", () => {
     const retriedImage = content.find((part) => part.type === "input_image")
     expect(retriedImage?.image_url).toMatch(/^data:image\/png;base64,/)
     expect(retriedImage?.image_url).not.toBe(imageUrl)
+  })
+})
+
+describe("Responses Chat fallback body limit, headers, and stream cleanup", () => {
+  const parseSseEvents = (body: string): Array<ResponseStreamEvent> =>
+    body
+      .split("\n")
+      .filter((line) => line.startsWith("data: "))
+      .map((line) => JSON.parse(line.slice(6)) as ResponseStreamEvent)
+
+  test("rejects >4 MiB regular chat fallback locally and allows >4 MiB compaction_trigger with upstream and quota headers", async () => {
+    state.models = {
+      object: "list",
+      data: [
+        {
+          capabilities: { limits: { max_prompt_tokens: 128000 } },
+          id: "chat-fallback-test",
+          supported_endpoints: ["/v1/chat/completions"],
+        },
+      ],
+    } as typeof state.models
+
+    const originalFetch = globalThis.fetch
+    let chatFetchCalls = 0
+    globalThis.fetch = mock((input: string | URL | Request) => {
+      const url =
+        typeof input === "string" ? input
+        : input instanceof URL ? input.toString()
+        : input.url
+      if (!url.includes("/chat/completions")) {
+        return Promise.resolve(new Response(null, { status: 500 }))
+      }
+      chatFetchCalls += 1
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            id: "chatcmpl-compact",
+            object: "chat.completion",
+            created: 0,
+            model: "chat-fallback-test",
+            choices: [
+              {
+                index: 0,
+                message: { role: "assistant", content: "compacted" },
+                finish_reason: "stop",
+                logprobs: null,
+              },
+            ],
+            usage: {
+              completion_tokens: 2,
+              prompt_tokens: 4,
+              total_tokens: 6,
+            },
+          }),
+          {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              "x-quota-snapshot-premium_interactions": "ent=100;rem=90",
+            },
+          },
+        ),
+      )
+    }) as unknown as typeof fetch
+
+    const oversizedText = "a".repeat(4 * 1024 * 1024 + 4096)
+    try {
+      const regularRes = await createApp().request("/v1/responses", {
+        body: JSON.stringify({
+          input: oversizedText,
+          model: "chat-fallback-test",
+          stream: false,
+        }),
+        headers: { "content-type": "application/json" },
+        method: "POST",
+      })
+      expect(chatFetchCalls).toBe(0)
+      expect(regularRes.status).toBe(400)
+      expect(regularRes.headers.get("x-upstream-provider")).toBe(
+        "github-copilot",
+      )
+      expect(regularRes.headers.get("x-upstream-model")).toBe(
+        "chat-fallback-test",
+      )
+      expect(await regularRes.json()).toEqual({
+        error: {
+          code: "context_length_exceeded",
+          message: expect.stringContaining(
+            "exceeds 4 MiB",
+          ) as unknown as string,
+          param: "input",
+          type: "invalid_request_error",
+        },
+      })
+
+      const compactRes = await createApp().request("/v1/responses", {
+        body: JSON.stringify({
+          input: [
+            {
+              type: "message",
+              role: "user",
+              content: [{ type: "input_text", text: oversizedText }],
+            },
+            { type: "compaction_trigger" },
+          ],
+          model: "chat-fallback-test",
+          stream: false,
+        }),
+        headers: { "content-type": "application/json" },
+        method: "POST",
+      })
+      expect(chatFetchCalls).toBe(1)
+      expect(compactRes.status).toBe(200)
+      expect(compactRes.headers.get("x-upstream-provider")).toBe(
+        "github-copilot",
+      )
+      expect(compactRes.headers.get("x-upstream-model")).toBe(
+        "chat-fallback-test",
+      )
+      expect(
+        compactRes.headers.get("x-quota-snapshot-premium_interactions"),
+      ).toBe("ent=100;rem=90")
+      const compactBody = (await compactRes.json()) as ResponsesResult
+      expect(compactBody.status).toBe("completed")
+      expect(compactBody.output_text).toBe("compacted")
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  test("maps CopilotChatCompletionsContextLengthError to complete error + response.failed events and closes stream for streaming chat fallback", async () => {
+    state.models = {
+      object: "list",
+      data: [
+        {
+          capabilities: { limits: { max_prompt_tokens: 128000 } },
+          id: "chat-fallback-test",
+          supported_endpoints: ["/v1/chat/completions"],
+        },
+      ],
+    } as typeof state.models
+
+    const errorMessage =
+      "The GitHub Copilot Chat Completions request exceeds 4 MiB."
+    responsesChatDependencies.createChatCompletions = mock(() =>
+      Promise.reject(
+        new CopilotChatCompletionsContextLengthError(errorMessage),
+      ),
+    )
+
+    const closeSpy = spyOn(SSEStreamingApi.prototype, "close")
+    try {
+      const response = await createApp().request("/v1/responses", {
+        body: JSON.stringify({
+          input: "hello",
+          model: "chat-fallback-test",
+          stream: true,
+        }),
+        headers: { "content-type": "application/json" },
+        method: "POST",
+      })
+      expect(response.status).toBe(200)
+      expect(response.headers.get("x-upstream-provider")).toBe("github-copilot")
+      expect(response.headers.get("x-upstream-model")).toBe(
+        "chat-fallback-test",
+      )
+      const events = parseSseEvents(await response.text())
+      expect(events.map((event) => event.type)).toEqual([
+        "error",
+        "response.failed",
+      ])
+      expect(events[0]).toEqual({
+        code: "context_length_exceeded",
+        message: errorMessage,
+        param: null,
+        sequence_number: 0,
+        type: "error",
+      })
+      expect(
+        events[1].type === "response.failed" && {
+          status: events[1].response.status,
+          error: events[1].response.error,
+        },
+      ).toEqual({
+        status: "failed",
+        error: {
+          code: "context_length_exceeded",
+          message: errorMessage,
+        },
+      })
+      expect(closeSpy).toHaveBeenCalled()
+    } finally {
+      closeSpy.mockRestore()
+    }
+  })
+})
+
+describe("Responses Messages fallback SSE cleanup, local image-limit usage guard, and WebSocket peek headers", () => {
+  const parseSseEvents = (body: string): Array<ResponseStreamEvent> =>
+    body
+      .split("\n")
+      .filter((line) => line.startsWith("data: "))
+      .map((line) => JSON.parse(line.slice(6)) as ResponseStreamEvent)
+
+  test("emits complete error + response.failed events and closes SSE stream on CopilotChatCompletionsContextLengthError in messages fallback", async () => {
+    state.models = {
+      object: "list",
+      data: [
+        {
+          capabilities: { limits: { max_prompt_tokens: 128000 } },
+          id: "claude-messages-test",
+          supported_endpoints: ["/v1/messages"],
+        },
+      ],
+    } as typeof state.models
+
+    const errorMessage =
+      "The GitHub Copilot Chat Completions request exceeds 4 MiB."
+    responsesMessagesDependencies.handleCompletionPayload = mock(() =>
+      Promise.reject(
+        new CopilotChatCompletionsContextLengthError(errorMessage),
+      ),
+    )
+
+    const closeSpy = spyOn(SSEStreamingApi.prototype, "close")
+    try {
+      const response = await createApp().request("/v1/responses", {
+        body: JSON.stringify({
+          input: "hello",
+          model: "claude-messages-test",
+          stream: true,
+        }),
+        headers: { "content-type": "application/json" },
+        method: "POST",
+      })
+      expect(response.status).toBe(200)
+      const events = parseSseEvents(await response.text())
+      expect(events.map((event) => event.type)).toEqual([
+        "error",
+        "response.failed",
+      ])
+      expect(events[0]).toEqual({
+        code: "context_length_exceeded",
+        message: errorMessage,
+        param: null,
+        sequence_number: 0,
+        type: "error",
+      })
+      expect(
+        events[1].type === "response.failed" && {
+          status: events[1].response.status,
+          error: events[1].response.error,
+        },
+      ).toEqual({
+        status: "failed",
+        error: {
+          code: "context_length_exceeded",
+          message: errorMessage,
+        },
+      })
+      expect(closeSpy).toHaveBeenCalled()
+    } finally {
+      closeSpy.mockRestore()
+    }
+  })
+
+  test("does not record upstream token usage when locally rejecting a 45-image streamed Responses request", async () => {
+    const images = Array.from({ length: 45 }, () => ({
+      image_url: "data:image/png;base64,AA==",
+      type: "input_image",
+    }))
+    const closeSpy = spyOn(SSEStreamingApi.prototype, "close")
+    try {
+      const response = await createApp().request("/v1/responses", {
+        body: JSON.stringify({
+          input: [{ content: images, role: "user", type: "message" }],
+          model: "gpt-test",
+          stream: true,
+        }),
+        headers: { "content-type": "application/json" },
+        method: "POST",
+      })
+      expect(response.status).toBe(200)
+      const events = parseSseEvents(await response.text())
+      expect(events.map((event) => event.type)).toEqual([
+        "error",
+        "response.failed",
+      ])
+      expect(closeSpy).toHaveBeenCalled()
+      expect(createResponses).not.toHaveBeenCalled()
+
+      const pageResponse = await createApp().request(
+        "/token-usage/events?period=day&page=1&page_size=10",
+      )
+      const page = (await pageResponse.json()) as {
+        items: Array<TokenUsageEventRecord>
+      }
+      expect(page.items).toHaveLength(0)
+    } finally {
+      closeSpy.mockRestore()
+    }
+  })
+
+  test("preserves sourceHeaders read before WebSocket peek alongside upstream headers and cleans up stream", async () => {
+    const model = "gpt-responses-ws"
+    state.models = {
+      object: "list",
+      data: [
+        {
+          capabilities: { limits: { max_prompt_tokens: 128000 } },
+          id: model,
+          supported_endpoints: ["/responses"],
+        },
+      ],
+    } as typeof state.models
+    responsesHandlerDependencies.resolveMappedModelTargets = () => [
+      model,
+      "gpt-fallback-target",
+    ]
+
+    let returned = false
+    const rawStream = {
+      [Symbol.asyncIterator]() {
+        let index = 0
+        const items = [
+          {
+            data: JSON.stringify({
+              response: {
+                ...createResponsesResult(model),
+                usage: {
+                  input_tokens: 2,
+                  output_tokens: 1,
+                  total_tokens: 3,
+                },
+              },
+              sequence_number: 1,
+              type: "response.completed",
+            }),
+            event: "response.completed",
+          },
+        ]
+        return {
+          next: async () => {
+            await Promise.resolve()
+            if (index >= items.length) {
+              return { done: true as const, value: undefined }
+            }
+            return { done: false as const, value: items[index++] }
+          },
+          return: async () => {
+            await Promise.resolve()
+            returned = true
+            return { done: true as const, value: undefined }
+          },
+        }
+      },
+    }
+
+    createResponses.mockImplementationOnce(() =>
+      Promise.resolve(
+        attachResponseHeaders(
+          rawStream as unknown as ResponsesStream,
+          new Headers({
+            "x-quota-snapshot-premium_interactions": "ent=400;rem=77",
+          }),
+        ),
+      ),
+    )
+
+    const closeSpy = spyOn(SSEStreamingApi.prototype, "close")
+    try {
+      const response = await createApp().request("/v1/responses", {
+        body: JSON.stringify({ input: "hello", model, stream: true }),
+        headers: { "content-type": "application/json" },
+        method: "POST",
+      })
+      expect(response.status).toBe(200)
+      expect(response.headers.get("x-upstream-provider")).toBe("github-copilot")
+      expect(response.headers.get("x-upstream-model")).toBe(model)
+      expect(
+        response.headers.get("x-quota-snapshot-premium_interactions"),
+      ).toBe("ent=400;rem=77")
+      const events = parseSseEvents(await response.text())
+      expect(events.map((event) => event.type)).toEqual(["response.completed"])
+      expect(returned).toBe(true)
+      expect(closeSpy).toHaveBeenCalled()
+    } finally {
+      closeSpy.mockRestore()
+    }
   })
 })

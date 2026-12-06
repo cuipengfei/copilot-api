@@ -6,6 +6,7 @@ import {
   getChatCompletionFailure,
   guardChatCompletionsStream,
 } from "~/lib/http/chat-completions-stream"
+import { COMPACT_REQUEST } from "~/lib/http/compact"
 import { createHandlerLogger, writeStreamLog } from "~/lib/logger"
 import {
   applyForwardableResponseHeaders,
@@ -27,11 +28,15 @@ import type {
   ChatCompletionResponse,
 } from "~/lib/types/chat-completions"
 import type {
+  ResponseErrorEvent,
   ResponseStreamEvent,
   ResponsesPayload,
 } from "~/lib/types/responses"
 import { isAsyncIterable } from "~/lib/utils"
-import { createChatCompletions } from "~/services/copilot/create-chat-completions"
+import {
+  CopilotChatCompletionsContextLengthError,
+  createChatCompletions,
+} from "~/services/copilot/create-chat-completions"
 
 import { logResponsesCompletion } from "./local-behavior"
 import {
@@ -42,7 +47,11 @@ import {
   translateResponsesToChatCompletions,
   type ChatCompletionToResponsesStreamState,
 } from "./responses-from-chat"
-import { compactInputByLatestCompaction } from "./utils"
+import { createResponsesStreamTerminalTracker } from "./stream-failure"
+import {
+  compactInputByLatestCompaction,
+  hasTerminalCompactionTrigger,
+} from "./utils"
 
 const logger = createHandlerLogger("responses-chat-handler")
 
@@ -301,27 +310,81 @@ export async function handleResponsesViaChatCompletions(
     sessionId?: string
   },
 ): Promise<Response> {
+  const isCompactionRequest = hasTerminalCompactionTrigger(options.payload)
   compactInputByLatestCompaction(options.payload)
-  const recordUsage = createCopilotTokenUsageRecorder({
-    endpoint: "responses",
-    fallbackSessionId: options.sessionId,
-    model: options.payload.model,
-  })
   const chatPayload = translateResponsesToChatCompletions(options.payload)
   const drainAbort = new AbortController()
   const upstreamSignal =
     options.clientSignal ?
       AbortSignal.any([options.clientSignal, drainAbort.signal])
     : drainAbort.signal
-  const chatResponse = await responsesChatDependencies.createChatCompletions(
-    chatPayload,
-    {
-      clientSignal: upstreamSignal,
-      requestId: options.requestId,
-      sessionId: options.sessionId,
-      subagentMarker: options.subagentMarker,
-    },
-  )
+  let chatResponse: Awaited<
+    ReturnType<typeof responsesChatDependencies.createChatCompletions>
+  >
+  try {
+    chatResponse = await responsesChatDependencies.createChatCompletions(
+      chatPayload,
+      {
+        clientSignal: upstreamSignal,
+        requestId: options.requestId,
+        sessionId: options.sessionId,
+        subagentMarker: options.subagentMarker,
+        compactType: isCompactionRequest ? COMPACT_REQUEST : undefined,
+        applyResponsesBodyLimit: true,
+      },
+    )
+  } catch (error) {
+    if (error instanceof CopilotChatCompletionsContextLengthError) {
+      logger.warn(
+        `Rejected Copilot Chat Completions request locally (context_length_exceeded): ${error.message}`,
+      )
+      const code = "context_length_exceeded"
+      if (!options.payload.stream) {
+        return c.json(
+          {
+            error: {
+              code,
+              message: error.message,
+              param: "input",
+              type: "invalid_request_error",
+            },
+          },
+          400,
+        )
+      }
+      const event: ResponseErrorEvent = {
+        code,
+        message: error.message,
+        param: null,
+        sequence_number: 0,
+        type: "error",
+      }
+      const tracker = createResponsesStreamTerminalTracker(
+        options.payload.model,
+      )
+      tracker.observe(event)
+      const failure = tracker.finalize()
+      return streamSSE(c, async (stream) => {
+        try {
+          await writeSSEIfConnected(stream, {
+            event: event.type,
+            data: JSON.stringify(event),
+          })
+          if (failure) {
+            await writeSSEIfConnected(stream, failure.sse)
+          }
+        } finally {
+          if (!stream.closed) await stream.close()
+        }
+      })
+    }
+    throw error
+  }
+  const recordUsage = createCopilotTokenUsageRecorder({
+    endpoint: "responses",
+    fallbackSessionId: options.sessionId,
+    model: options.payload.model,
+  })
   const upstreamHeaders = getAttachedResponseHeaders(chatResponse)
   applyForwardableResponseHeaders(c, upstreamHeaders)
 

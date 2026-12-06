@@ -11,14 +11,16 @@ import type {
   TokenUsageModelSummary,
   TokenUsagePageInput,
   TokenUsagePeriod,
+  TokenUsageQuery,
   TokenUsageSessionSummary,
   TokenUsageSessionsPage,
   TokenUsageSource,
   TokenUsageSummary,
   TokenUsageTotals,
+  TokenUsageUpstreamCredential,
 } from "~/lib/types/token-usage"
 
-import { apiKeyUsageTable, getUsageDb } from "./db"
+import { getUsageDb, tokenUsageProviderColumn, tokenUsageTable } from "./db"
 import {
   addTotals,
   createCost,
@@ -175,6 +177,9 @@ function usageEventFromRow(row: SqliteRow): TokenUsageEventRecord {
     total_tokens: numberFromRow(row, "total_tokens"),
     trace_id: stringFromRow(row, "trace_id"),
     user_id: stringFromRow(row, "user_id"),
+    ...(Object.hasOwn(row, "upstream_credential") ?
+      { upstream_credential: nullableStringFromRow(row, "upstream_credential") }
+    : {}),
     api_key_id: stringFromRow(row, "api_key_id") || null,
     api_key_name: stringFromRow(row, "api_key_name") || null,
     user_agent: stringFromRow(row, "user_agent"),
@@ -200,7 +205,7 @@ function getTotalsRow(
       SUM(nano_cost_cache_write) AS nano_cost_cache_write,
       SUM(nano_cost_output) AS nano_cost_output,
       COALESCE(SUM(total_tokens), 0) AS total_tokens
-    FROM ${apiKeyUsageTable(range.apiKeyId)}
+    FROM ${tokenUsageTable(range)}
     WHERE created_at_ms >= ? AND created_at_ms < ?
   `,
     )
@@ -227,7 +232,7 @@ function getModelRows(
       SUM(nano_cost_cache_write) AS nano_cost_cache_write,
       SUM(nano_cost_output) AS nano_cost_output,
       COALESCE(SUM(total_tokens), 0) AS total_tokens
-    FROM ${apiKeyUsageTable(range.apiKeyId)}
+    FROM ${tokenUsageTable(range)}
     WHERE created_at_ms >= ? AND created_at_ms < ?
     GROUP BY model
     ORDER BY
@@ -248,7 +253,7 @@ function getCostRows(
     SELECT
       cost_currency,
       COALESCE(SUM(total_cost_nanos), 0) AS total_cost_nanos
-    FROM ${apiKeyUsageTable(range.apiKeyId)}
+    FROM ${tokenUsageTable(range)}
     WHERE
       created_at_ms >= ?
       AND created_at_ms < ?
@@ -277,7 +282,7 @@ function getModelCostMap(
       model,
       cost_currency,
       COALESCE(SUM(total_cost_nanos), 0) AS total_cost_nanos
-    FROM ${apiKeyUsageTable(range.apiKeyId)}
+    FROM ${tokenUsageTable(range)}
     WHERE
       created_at_ms >= ?
       AND created_at_ms < ?
@@ -324,7 +329,7 @@ function getSessionSummaries(
       SUM(nano_cost_cache_write) AS nano_cost_cache_write,
       SUM(nano_cost_output) AS nano_cost_output,
       COALESCE(SUM(total_tokens), 0) AS total_tokens
-    FROM ${apiKeyUsageTable(range.apiKeyId)}
+    FROM ${tokenUsageTable(range)}
     WHERE created_at_ms >= ? AND created_at_ms < ?
     GROUP BY session_id
     ORDER BY total_tokens DESC, session_id ASC
@@ -340,7 +345,7 @@ function getSessionSummaries(
       session_id,
       cost_currency,
       COALESCE(SUM(total_cost_nanos), 0) AS total_cost_nanos
-    FROM ${apiKeyUsageTable(range.apiKeyId)}
+    FROM ${tokenUsageTable(range)}
     WHERE
       created_at_ms >= ?
       AND created_at_ms < ?
@@ -382,7 +387,7 @@ function getModelTimingRows(
     .prepare(
       `
     WITH selected_requests AS (
-      SELECT DISTINCT request_id FROM ${apiKeyUsageTable(intervals[0]?.apiKeyId)}
+      SELECT DISTINCT request_id FROM ${tokenUsageTable(intervals[0])}
       WHERE created_at_ms >= ? AND created_at_ms < ? AND request_id IS NOT NULL
     -- The bucket join would otherwise re-run request grouping for every day.
     ), requests AS MATERIALIZED (
@@ -392,7 +397,7 @@ function getModelTimingRows(
         SUM(e.output_tokens) AS output_tokens,
         MAX(e.first_token_ms) AS first_token_ms,
         MAX(e.duration_ms) AS duration_ms
-      FROM selected_requests r JOIN ${apiKeyUsageTable(intervals[0]?.apiKeyId)} e USING (request_id)
+      FROM selected_requests r JOIN ${tokenUsageTable(intervals[0])} e USING (request_id)
       GROUP BY e.request_id
       HAVING COUNT(DISTINCT e.model) = 1
         AND COUNT(e.first_token_ms) = COUNT(*)
@@ -483,7 +488,7 @@ function getDailyModelSummaries(
       SUM(nano_cost_output) AS nano_cost_output,
       COALESCE(SUM(total_tokens), 0) AS total_tokens
     FROM usage_days
-    JOIN ${apiKeyUsageTable(intervals[0]?.apiKeyId)}
+    JOIN ${tokenUsageTable(intervals[0])}
       ON created_at_ms >= usage_days.day_start_ms
       AND created_at_ms < usage_days.day_end_ms
     GROUP BY usage_days.usage_date, model
@@ -501,7 +506,7 @@ function getDailyModelSummaries(
       cost_currency,
       COALESCE(SUM(total_cost_nanos), 0) AS total_cost_nanos
     FROM usage_days
-    JOIN ${apiKeyUsageTable(intervals[0]?.apiKeyId)}
+    JOIN ${tokenUsageTable(intervals[0])}
       ON created_at_ms >= usage_days.day_start_ms
       AND created_at_ms < usage_days.day_end_ms
     WHERE cost_currency IS NOT NULL
@@ -575,16 +580,12 @@ function createDailyBucket(
 export async function queryTokenUsageSummary(
   period: TokenUsagePeriod,
   nowMs: number,
-  apiKeyId?: string | null,
+  query: TokenUsageQuery = {},
   db?: SqliteDatabase,
 ): Promise<TokenUsageSummary> {
   const resolvedDb = db ?? (await getUsageDb())
-  const range = getPeriodRangeFromDb(
-    resolvedDb,
-    period,
-    new Date(nowMs),
-    apiKeyId,
-  )
+  const now = new Date(nowMs)
+  const range = getPeriodRangeFromDb(resolvedDb, period, now, query)
   const totalsRow = getTotalsRow(resolvedDb, range)
 
   return {
@@ -592,22 +593,47 @@ export async function queryTokenUsageSummary(
     period,
     range: rangePayload(range),
     totals: totalsFromRow(totalsRow, getCostRows(resolvedDb, range)),
+    ...(query.includeUpstreamCredentials ?
+      {
+        upstreamCredentials: listUpstreamCredentials(
+          resolvedDb,
+          query.upstreamCredential ?
+            getPeriodRangeFromDb(resolvedDb, period, now, {
+              apiKeyId: query.apiKeyId,
+            })
+          : range,
+        ),
+      }
+    : {}),
   }
+}
+
+function listUpstreamCredentials(
+  db: SqliteDatabase,
+  range: UsageTimeRange,
+): Array<TokenUsageUpstreamCredential> {
+  return db
+    .prepare<TokenUsageUpstreamCredential>(
+      `
+    SELECT DISTINCT ${tokenUsageProviderColumn} AS provider, upstream_credential AS credential
+    FROM ${tokenUsageTable(range)}
+    WHERE created_at_ms >= ? AND created_at_ms < ?
+      AND TRIM(upstream_credential) <> ''
+      AND (${tokenUsageProviderColumn}) IS NOT NULL
+    ORDER BY provider, credential
+  `,
+    )
+    .all(range.startMs, range.endMs)
 }
 
 export async function queryTokenUsageDailySummary(
   period: TokenUsagePeriod,
   nowMs: number,
-  apiKeyId?: string | null,
+  query?: TokenUsageQuery,
   db?: SqliteDatabase,
 ): Promise<TokenUsageDailySummary> {
   const resolvedDb = db ?? (await getUsageDb())
-  const range = getPeriodRangeFromDb(
-    resolvedDb,
-    period,
-    new Date(nowMs),
-    apiKeyId,
-  )
+  const range = getPeriodRangeFromDb(resolvedDb, period, new Date(nowMs), query)
   const intervals = createDailyIntervals(range)
   const dailySummaries = getDailyModelSummaries(resolvedDb, intervals)
 
@@ -638,14 +664,14 @@ export async function queryTokenUsageEventsPage(
     resolvedDb,
     input.period,
     new Date(nowMs),
-    input.apiKeyId,
+    input,
   )
 
   const totalRow = resolvedDb
     .prepare(
       `
     SELECT COUNT(*) AS total
-    FROM ${apiKeyUsageTable(range.apiKeyId)} AS token_usage_events
+    FROM ${tokenUsageTable(range)} AS token_usage_events
     WHERE created_at_ms >= ? AND created_at_ms < ?
   `,
     )
@@ -661,6 +687,7 @@ export async function queryTokenUsageEventsPage(
       trace_id,
       session_id,
       user_id,
+      ${input.includeUpstreamCredentials === false ? "" : "upstream_credential,"}
       api_key_id,
       api_key_name,
       source,
@@ -685,9 +712,9 @@ export async function queryTokenUsageEventsPage(
       duration_ms,
       request_outcome,
       user_agent,
-      (SELECT COUNT(*) FROM ${apiKeyUsageTable(range.apiKeyId)} sibling
+      (SELECT COUNT(*) FROM ${tokenUsageTable(range)} sibling
         WHERE sibling.request_id = token_usage_events.request_id) AS usage_event_count
-    FROM ${apiKeyUsageTable(range.apiKeyId)} AS token_usage_events
+    FROM ${tokenUsageTable(range)} AS token_usage_events
     WHERE created_at_ms >= ? AND created_at_ms < ?
     ORDER BY created_at_ms DESC, id DESC
     LIMIT ? OFFSET ?
@@ -720,13 +747,13 @@ export async function queryTokenUsageSessionsPage(
     resolvedDb,
     input.period,
     new Date(nowMs),
-    input.apiKeyId,
+    input,
   )
   const totalRow = resolvedDb
     .prepare(
       `
     SELECT COUNT(DISTINCT session_id) AS total
-    FROM ${apiKeyUsageTable(range.apiKeyId)}
+    FROM ${tokenUsageTable(range)}
     WHERE created_at_ms >= ? AND created_at_ms < ?
   `,
     )

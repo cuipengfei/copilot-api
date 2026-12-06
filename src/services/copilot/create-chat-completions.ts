@@ -1,7 +1,7 @@
 import consola from "consola"
 import { randomUUID } from "node:crypto"
 
-import type { CompactType } from "~/lib/http/compact"
+import { COMPACT_REQUEST, type CompactType } from "~/lib/http/compact"
 import type { SubagentMarker } from "~/lib/http/subagent"
 import type {
   ChatCompletionErrorResponse,
@@ -76,6 +76,7 @@ interface CreateChatCompletionsOptions {
   requestId?: string
   sessionId?: string
   compactType?: CompactType
+  applyResponsesBodyLimit?: boolean
 }
 
 interface ChatTelemetryMeta {
@@ -235,6 +236,10 @@ const finalizeNonStreamingChatCompletion = async (
   )
 }
 
+const MIB = 1024 * 1024
+
+export class CopilotChatCompletionsContextLengthError extends Error {}
+
 export const createChatCompletions = async (
   payload: ChatCompletionsPayload,
   options?: CreateChatCompletionsOptions,
@@ -242,6 +247,17 @@ export const createChatCompletions = async (
   if (!state.copilotToken) throw new Error("Copilot token not found")
   const clientSignal = options?.clientSignal
   clientSignal?.throwIfAborted()
+
+  const upstreamPayload = prepareChatUpstreamPayload(payload)
+  if (options?.applyResponsesBodyLimit) {
+    // Leave room for the client's compaction request without changing its history.
+    const limitMiB = options.compactType === COMPACT_REQUEST ? 5 : 4
+    if (Buffer.byteLength(JSON.stringify(upstreamPayload)) > limitMiB * MIB) {
+      throw new CopilotChatCompletionsContextLengthError(
+        `The GitHub Copilot Chat Completions request exceeds ${limitMiB} MiB. Compact the conversation or start a new one with fewer images.`,
+      )
+    }
+  }
 
   const modelCallId = randomUUID()
   const headers = await buildChatCompletionHeaders(payload, options)
@@ -259,7 +275,6 @@ export const createChatCompletions = async (
   const url = `${copilotBaseUrl(state)}/chat/completions`
   setPluginRequestActualModel(payload.model)
 
-  const upstreamPayload = prepareChatUpstreamPayload(payload)
   const telemetry: ChatTelemetryMeta = {
     model: payload.model,
     start,

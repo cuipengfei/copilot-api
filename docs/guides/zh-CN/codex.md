@@ -60,6 +60,7 @@ daemon_auto_start = false
 prevent_idle_sleep = true
 defer_mailbox_preemption = true
 instant_interrupt = false
+unified_image_budget = false
 
 [desktop]
 enabled-reasoning-efforts = ["low", "medium", "high", "xhigh", "ultra", "max"]
@@ -74,6 +75,8 @@ enabled = false
 > `name` 一定要配置为 `"OpenAI"`。
 >
 > **GitHub Copilot 用户需在 `[features]` 中设置 `instant_interrupt = false`**，或在 ChatGPT Desktop 的 **Settings → General → Follow-up behavior** 中选择 **Queue**。这样插话会走常规 steer 路径，等待当前模型响应完成，保留 WebSocket 复用和增量续接的机会。
+>
+> `unified_image_budget = false` 会让 Codex 使用旧版图片缩放规则，有助于避免带图请求超过 GitHub Copilot 的请求体限制。此开关对当前 Codex 配置全局生效，不是模型目录中的模型级设置。
 >
 > **多 Agent 混用：** 在网关配置或桌面端高级配置中开启 [`codexMultiAgentV1`](configuration.md#codex-多-agent-兼容性)，使用 V1 明文任务消息混用 GPT 与第三方模型，避开 V2 的 GPT 原生加密消息兼容限制。默认 V2，切换后需新建会话。
 >
@@ -163,6 +166,6 @@ Codex 模型选择界面会展示网关已配置 provider 提供的模型：
 
 内置 `codex` provider 展示的是按照 [ChatGPT Enterprise Token 美元费率表](https://help.openai.com/en/articles/20001415-chatgpt-rate-card-enterprise-token-based-pricing)计算的 **USD 费用估算**，不代表订阅套餐实际扣费、Credit 扣减或额度消耗。**使用 ChatGPT 账号登录的 Codex**，即使输入超过 272K tokens，也按相同的输入、缓存输入和输出标准费率计算，**不会因长上下文加价**；Codex 也不单独收取缓存写入费用。[Enterprise Credit 费率表](https://help.openai.com/en/articles/11481834-chatgpt-rate-card-business-enterpriseedu-credit-based-pricing) 同样明确了该长上下文例外。使用 API Key 的 Codex 则适用 [OpenAI API 定价](https://developers.openai.com/api/docs/pricing)，可能产生长上下文附加费用。
 
-上述 USD 估算按请求中的 `service_tier` 计算。`fast` / `priority` 使用 2×。GPT-6.2 Sol 和 GPT-6.2 Astra 的 `ultrafast` 截至太平洋时间 2027 年 2 月 28 日使用 3×，3 月 1 日起使用 6×。其他模型的 `ultrafast` 使用 6×。其余 tier 使用标准价格。订阅内含额度和 Credit 消耗可能采用不同的倍率。上游响应返回 `default` 不会覆盖请求中的 tier。
+上述 USD 估算按请求中的 `service_tier` 计算。订阅面板显示 Codex 会员类型为 `ent26` 时，`fast` / `priority` 使用 1×。其他或未知会员类型使用 2×。GPT-6.2 Sol 和 GPT-6.2 Astra 的 `ultrafast` 截至太平洋时间 2027 年 2 月 28 日使用 3×，3 月 1 日起使用 6×。其他模型的 `ultrafast` 使用 6×。其余 tier 使用标准价格。订阅内含额度和 Credit 消耗可能采用不同的倍率。上游响应返回 `default` 不会覆盖请求中的 tier。
 
 ---

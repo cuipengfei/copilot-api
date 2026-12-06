@@ -51,6 +51,12 @@ const zh: Locale = {
     unattributed: '未归属历史',
     keyFilter: 'API Key',
     required: '请填写密钥和非负的美元金额。',
+    rateLimit: '速率限制',
+    rpm: 'RPM（每分钟请求数）',
+    tpm: 'TPM（每分钟 Token 数）',
+    maxConcurrency: '最大并发数',
+    concurrencyShort: '并发',
+    invalidRateLimit: '速率限制（RPM、TPM、最大并发数）必须为正整数。',
   },
   clients: {
     title: '客户端接入',
@@ -59,6 +65,8 @@ const zh: Locale = {
     gateway: '网关地址',
     apiKey: '网关 API Key',
     noAuth: '未启用鉴权 · dummy',
+    noModelsForKey:
+      '这把 API Key 没有可用模型。请选择其他 Key，或调整它的模型权限。',
     keyNumber: '网关密钥 {{n}}',
     refresh: '刷新',
     loading: '检查中…',
@@ -152,6 +160,33 @@ const zh: Locale = {
       modelsFailed: '读取模型失败，请检查网关状态后刷新。',
       operationFailed: '操作失败，请检查文件权限后重试。',
     },
+    web: {
+      description:
+        '可视化生成 Coding Agent 配置文件与接入命令，直接复制或下载到本机使用，不修改服务器文件。',
+      gatewayHint:
+        '如果客户端通过其他局域网 IP、VPN 或域名访问网关，可直接修改此地址。',
+      customKeyOption: '自定义密钥…',
+      customKeyPlaceholder: '输入网关 API Key 或 dummy',
+      platformLabel: '终端环境',
+      platformUnix: 'macOS / Linux',
+      platformPowerShell: 'Windows PowerShell',
+      download: '下载',
+      downloaded: '✓ 已下载',
+      targetPath: '保存路径',
+      generatedConfig: '生成的配置',
+      manualModelPlaceholder: '手动输入模型 ID',
+      agyDescription: '通过 GenAI 协议环境变量将 AGY CLI 接入当前网关。',
+      agyStatusline: '包含 AGY CLI Statusline 插件安装命令',
+      agyStatuslineHint:
+        '安装完成后，在 AGY 中执行 /install-statusline 并重启即可生效。',
+      commands: {
+        envVars: '环境变量',
+        installPlugin: '安装插件',
+        claudePlugins: 'Claude Code 插件',
+        verifyGateway: '验证网关连通性',
+        installSkills: '安装 Agent Skills（可选）',
+      },
+    },
   },
   studio: {
     title: '创作',
@@ -235,6 +270,10 @@ const zh: Locale = {
     progress: '更新下载进度',
     actionFailed: '更新操作失败，请重试。',
   },
+  routingStrategy: {
+    failover: '顺序故障转移',
+    sessionBalanced: '按会话负载均衡',
+  },
   providers: {
     title: 'Provider 管理',
     close: '关闭',
@@ -252,6 +291,8 @@ const zh: Locale = {
     empty: '暂无已配置的 Provider，可先在授权页添加。',
     enabled: '已启用',
     disabled: '已停用',
+    apiKeyStrategy: '上游 API Key 策略',
+    apiKeyStrategyHelp: '此 Provider 配置多个 API Key 时生效。',
     selection: 'Coding Agent 展示模型',
     auto: '自动',
     selected: '指定模型',
@@ -403,6 +444,8 @@ const zh: Locale = {
     refreshing: '刷新中…',
     refresh: '刷新',
     tokenUsage: 'Token 使用',
+    upstreamCredential: '上游凭证',
+    allUpstreamCredentials: '全部上游凭证',
     tokenUsageAllModels: '全部模型',
     tokenUsageCacheRead: '缓存读',
     tokenUsageCacheWrite: '缓存写',
@@ -728,7 +771,8 @@ const zh: Locale = {
   },
   advancedConfig: {
     modelMappingsDesc:
-      '将请求模型名映射为另一个模型 ID 或 provider/model。所有接口共用。',
+      '将请求模型名映射为模型 ID 或 provider/model。多个目标用逗号分隔，可为聊天请求选择目标分配方式。',
+    targetStrategy: '目标选择策略',
     addMapping: '新增映射',
     mapCodex: 'Codex 一键映射',
     mapCopilot: 'GitHub Copilot 一键映射',
@@ -740,6 +784,36 @@ const zh: Locale = {
     remove: '删除',
     validationIncomplete: '每一行映射都必须同时填写请求模型和目标模型。',
     validationDuplicate: '请求模型重复：{{model}}',
+  },
+  errorBoundary: {
+    title: '页面渲染出错了',
+    description: '当前界面发生了意外错误。你可以尝试重试，或重新加载窗口。',
+    retry: '重试',
+    reload: '重新加载窗口',
+  },
+  webConsole: {
+    title: 'Copilot API Web 管理台',
+    subtitle: '输入网关的 Admin API Key 登录以管理当前服务。',
+    insecureOrigin:
+      '当前 HTTP 连接会明文传输 Admin API Key。远程访问建议使用 HTTPS。',
+    adminKeyLabel: 'Admin API Key',
+    adminKeyPlaceholder: '请输入 config.json 中的 auth.adminApiKey',
+    showKey: '显示',
+    hideKey: '隐藏',
+    rememberKey: '在此设备上记住登录',
+    signIn: '登录',
+    signingIn: '验证中...',
+    keyRequired: '请输入 Admin API Key。',
+    invalidKey: 'Admin API Key 无效，或服务端尚未配置 auth.adminApiKey。',
+    sessionExpired: '登录已失效，请重新输入 Admin API Key。',
+    setupHint:
+      '可在网关 config.json 的 auth.adminApiKey 中查看或配置（Docker 部署在挂载的 /data 目录内）。',
+    reloadConfig: '重载配置',
+    reloadingConfig: '重载中...',
+    reloadedConfig: '已重载',
+    reloadFailed: '重载失败',
+    signOut: '退出登录',
+    badge: 'Web 管理台',
   },
 }
 

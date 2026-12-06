@@ -2,7 +2,52 @@
 
 [项目首页](../../../README.zh-CN.md) · [文档目录](README.md) · [English](../en/agy-cli.md)
 
-AGY 对模型访问的管控较严，copilot-api 目前无法代理 AGY 模型。推荐在项目目录直接运行 Antigravity CLI（`agy`）。复杂编码或全仓审查可以优先试 `Gemini 4 Neon (XHigh)`，模型可用时在 `/model` 中选择。见 [AGY CLI 安装指南](https://antigravity.google/docs/getting-started?tab=cli)和[模型说明](https://antigravity.google/docs/models)。
+在项目目录运行 Antigravity CLI（`agy`）。使用 Google 账号直连时，复杂编码或全仓审查可以在 `/model` 中选择可用的 `Gemini 4 Neon (XHigh)`。[AGY CLI 安装指南](https://antigravity.google/docs/getting-started?tab=cli) · [模型说明](https://antigravity.google/docs/models)
+
+## 接入 copilot-api
+
+启动支持 Gemini REST 接口的 copilot-api，并启用至少一个上游模型服务。在 Desktop 的 **API Keys** 页或通过 CLI 配置一个网关 API Key，替换下方的 `dummy`。[安装与启动](getting-started.md) · [管理网关 API Key](cli.md#管理网关-api-key)
+
+在当前终端设置环境变量，再从同一终端运行 `agy`。`AGY_LLM_GATEWAY_URL` 填网关根地址，`agy` 会自动拼接模型列表和推理路径。`genai` 使用 Gemini 协议。[Google 网关协议说明](https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools/deploy-enterprise-gateway#supported-wire-protocols)
+
+### Windows PowerShell
+
+```powershell
+$env:AGY_LLM_GATEWAY_URL = "http://127.0.0.1:4141"
+$env:AGY_LLM_GATEWAY_API_KEY = "dummy"
+$env:AGY_LLM_GATEWAY_WIRE_PROTOCOL = "genai"
+
+$headers = @{ Authorization = "Bearer $env:AGY_LLM_GATEWAY_API_KEY" }
+(Invoke-RestMethod "$env:AGY_LLM_GATEWAY_URL/v1beta/models" -Headers $headers).models |
+  Select-Object name, displayName
+```
+
+### macOS / Linux
+
+```sh
+export AGY_LLM_GATEWAY_URL="http://127.0.0.1:4141"
+export AGY_LLM_GATEWAY_API_KEY="dummy"
+export AGY_LLM_GATEWAY_WIRE_PROTOCOL="genai"
+
+curl -fsS "$AGY_LLM_GATEWAY_URL/v1beta/models" \
+  -H "Authorization: Bearer $AGY_LLM_GATEWAY_API_KEY"
+```
+
+### 验证模型请求
+
+使用模型列表中 `name` 去掉 `models/` 前缀后的 ID。多档位模型在列表里使用 `gemini-4-neon-high` 这样的 ID，AGY 也接受基础 ID `gemini-4-neon`。
+
+```sh
+agy --print "只回复 OK" --model gemini-4-neon
+```
+
+正常交互时，在项目目录执行 `agy`，再用 `/model` 选择网关提供的模型。
+
+模型列表遵循各 provider 的 `agentsModels` 设置。名单里填写 `gpt-6.2-astra` 这样的原始模型 ID。设为空数组会隐藏该 provider 的模型。
+
+AGY 可以给目录里带 `my-gemini-` 前缀的模型发送图片和 PDF。例如，在 `agy --model` 或 AGY 设置里填 `codex/my-gemini-gpt-6.2-astra`，网关会将这个别名路由到原来的 provider 和模型。
+
+模型提供多个思考档位时，可以用 `/effort` 切换。如果网关列出了 Gemini 4 Neon 的 High 档，也可在启动时指定 `agy --model gemini-4-neon --effort high`。
 
 ## 关闭遥测
 
@@ -16,6 +61,7 @@ AGY 对模型访问的管控较严，copilot-api 目前无法代理 AGY 模型�
 
 ```json
 {
+  "agentMode": "accept-edits",
   "allowNonWorkspaceAccess": true,
   "altScreenMode": "always",
   "artifactReviewPolicy": "agent-decides",
@@ -35,6 +81,8 @@ AGY 对模型访问的管控较严，copilot-api 目前无法代理 AGY 模型�
 `code --wait` 使用 `PATH` 中的 VS Code `code` 命令。AGY 提示是否信任当前目录时，在各台机器上确认实际项目目录，AGY 会把路径写入 `trustedWorkspaces`。
 
 示例允许访问工作区外的文件，并为 `git push` 添加放行规则。把这条规则合并到已有的权限配置中。系统不支持终端沙箱时，`proceed-in-sandbox` 会回退到 `request-review`。见 [AGY 权限说明](https://antigravity.google/docs/permissions/)。
+
+使用 LLM Gateway 时，`accept-edits` 会自动批准工作区内的文件编辑。如果希望跳过工具审批，可以在同一文件里设置 `"toolPermission": "always-proceed"`。请求在终端沙箱外执行的命令也可能免确认。显式的 `ask` 和 `deny` 规则仍然有效。[AGY CLI 配置说明](https://antigravity.google/docs/settings?tab=cli)
 
 ## AGY CLI Statusline
 

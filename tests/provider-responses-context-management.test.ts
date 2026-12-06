@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 import { Hono } from "hono"
+import type { ReadableStreamDefaultReader as WebStreamReader } from "node:stream/web"
 
 import type { ResolvedProviderConfig } from "~/lib/config"
 import { installModelsDevCatalog } from "~/lib/catalog/models-dev-cache"
@@ -15,7 +16,8 @@ import { createResponsesResult } from "./fixtures/responses"
 
 let providerConfig: ResolvedProviderConfig | null = null
 
-const { closeUsageStore } = await import("~/lib/token-usage")
+const { closeUsageStore, getTokenUsageEventsPage } =
+  await import("~/lib/token-usage")
 const { responsesRoutes } = await import("~/routes/responses/route")
 const { providerResponsesRoutes } =
   await import("~/routes/provider/responses/route")
@@ -97,7 +99,7 @@ beforeEach(async () => {
     resolveProviderConfig
   providerResponsesHandlerDependencies.resolveProviderConfig =
     resolveProviderConfig
-  responsesHandlerDependencies.resolveMappedModel = (model) => model
+  responsesHandlerDependencies.resolveMappedModelTargets = (model) => [model]
   responsesUtilsDependencies.getModelResponsesApiCompactThreshold = () =>
     undefined
   responsesUtilsDependencies.isContextManagementEnabledForMessages = () => true
@@ -316,6 +318,77 @@ describe("provider Responses reasoning summary defaults", () => {
       },
     )
   }
+})
+
+describe("provider Responses reasoning context normalization", () => {
+  test.each<{
+    label: string
+    path: string
+    model: string
+    reasoning: ResponsesPayload["reasoning"]
+    expectedReasoning: ResponsesPayload["reasoning"]
+  }>([
+    {
+      label: "downgrades all_turns to auto for gpt-5.3-codex via /v1/responses",
+      path: "/v1/responses",
+      model: "openai/gpt-5.3-codex",
+      reasoning: { effort: "high", context: "all_turns" },
+      expectedReasoning: { effort: "high", context: "auto", summary: "auto" },
+    },
+    {
+      label:
+        "downgrades all_turns to auto for gpt-5.3-codex via /:provider/v1/responses",
+      path: "/openai/v1/responses",
+      model: "gpt-5.3-codex",
+      reasoning: { effort: "high", context: "all_turns" },
+      expectedReasoning: { effort: "high", context: "auto", summary: "auto" },
+    },
+    {
+      label: "preserves all_turns for gpt-5.6 via /v1/responses",
+      path: "/v1/responses",
+      model: "openai/gpt-5.6",
+      reasoning: { effort: "high", context: "all_turns" },
+      expectedReasoning: {
+        effort: "high",
+        context: "all_turns",
+        summary: "auto",
+      },
+    },
+    {
+      label: "preserves current_turn for gpt-5.3-codex",
+      path: "/openai/v1/responses",
+      model: "gpt-5.3-codex",
+      reasoning: { effort: "high", context: "current_turn" },
+      expectedReasoning: {
+        effort: "high",
+        context: "current_turn",
+        summary: "auto",
+      },
+    },
+  ])("$label", async ({ expectedReasoning, model, path, reasoning }) => {
+    fetchMock.mockImplementation((_url, init) => {
+      const body = parseJsonRequestBody(init?.body) as ResponsesPayload
+      return Promise.resolve(Response.json(createResponsesResult(body.model)))
+    })
+
+    const response = await createApp().request(path, {
+      body: JSON.stringify({
+        input: "hello",
+        model,
+        reasoning,
+      }),
+      headers: { "content-type": "application/json" },
+      method: "POST",
+    })
+    await response.text()
+
+    expect(response.status).toBe(200)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const body = parseJsonRequestBody(
+      fetchMock.mock.calls[0][1]?.body,
+    ) as ResponsesPayload
+    expect(body.reasoning).toEqual(expectedReasoning)
+  })
 })
 
 describe("Codex task title model routing on provider Responses", () => {
@@ -1401,6 +1474,332 @@ describe("provider Responses reasoning transport isolation", () => {
       .filter((item) => item.type === "reasoning")
       .map((item) => item.id)
     expect(reasoningIds).toEqual(["rs_native"])
+  })
+})
+
+describe("provider Responses forwarded headers", () => {
+  test("forwards attached Codex HTTP response headers on non-streaming responses", async () => {
+    const originalAccessToken = state.codexAccessToken
+    const originalAccountId = state.codexAccountId
+    const originalWebSocketEnabled =
+      codexResponsesDependencies.isResponsesApiWebSocketEnabled
+    providerConfig = {
+      apiKey: "provider-key",
+      authType: "oauth2",
+      baseUrl: "https://codex.example",
+      name: "codex",
+      type: "openai-responses",
+    }
+    state.codexAccessToken = "synthetic-codex-token"
+    state.codexAccountId = "synthetic-account"
+    codexResponsesDependencies.isResponsesApiWebSocketEnabled = () => false
+    fetchMock.mockImplementation(() =>
+      Promise.resolve(
+        new Response(JSON.stringify(createResponsesResult("gpt-5.4")), {
+          headers: {
+            "content-type": "application/json",
+            "x-ratelimit-remaining-requests": "64",
+            "x-codex-quota-window": "primary",
+          },
+        }),
+      ),
+    )
+
+    try {
+      const response = await createApp().request("/codex/v1/responses", {
+        body: JSON.stringify({
+          model: "gpt-5.4",
+          input: "hello",
+        }),
+        headers: { "content-type": "application/json" },
+        method: "POST",
+      })
+      expect(response.status).toBe(200)
+      expect(response.headers.get("x-ratelimit-remaining-requests")).toBe("64")
+      expect(response.headers.get("x-codex-quota-window")).toBe("primary")
+    } finally {
+      state.codexAccessToken = originalAccessToken
+      state.codexAccountId = originalAccountId
+      codexResponsesDependencies.isResponsesApiWebSocketEnabled =
+        originalWebSocketEnabled
+    }
+  })
+
+  test("merges sourceHeaders and firstEvent.headers when Codex HTTP stream starts with an error event", async () => {
+    const originalAccessToken = state.codexAccessToken
+    const originalAccountId = state.codexAccountId
+    const originalWebSocketEnabled =
+      codexResponsesDependencies.isResponsesApiWebSocketEnabled
+    providerConfig = {
+      apiKey: "provider-key",
+      authType: "oauth2",
+      baseUrl: "https://codex.example",
+      name: "codex",
+      type: "openai-responses",
+    }
+    state.codexAccessToken = "synthetic-codex-token"
+    state.codexAccountId = "synthetic-account"
+    codexResponsesDependencies.isResponsesApiWebSocketEnabled = () => false
+    fetchMock.mockImplementation(() =>
+      Promise.resolve(
+        new Response(
+          `event: error\ndata: ${JSON.stringify({
+            type: "error",
+            status_code: 429,
+            message: "quota limit hit",
+            headers: {
+              "retry-after": "20",
+              "x-ratelimit-remaining-requests": "0",
+            },
+          })}\n\n`,
+          {
+            headers: {
+              "content-type": "text/event-stream",
+              "x-ratelimit-limit-requests": "100",
+              "x-ratelimit-remaining-requests": "10",
+            },
+          },
+        ),
+      ),
+    )
+
+    try {
+      const response = await createApp().request("/codex/v1/responses", {
+        body: JSON.stringify({
+          model: "gpt-5.4",
+          input: "hello",
+          stream: true,
+        }),
+        headers: { "content-type": "application/json" },
+        method: "POST",
+      })
+      expect(response.status).toBe(429)
+      expect(response.headers.get("content-type")).toContain("application/json")
+      expect(response.headers.get("x-ratelimit-limit-requests")).toBe("100")
+      expect(response.headers.get("x-ratelimit-remaining-requests")).toBe("0")
+      expect(response.headers.get("retry-after")).toBe("20")
+      expect(await response.json()).toEqual({
+        error: {
+          message: "quota limit hit",
+        },
+      })
+    } finally {
+      state.codexAccessToken = originalAccessToken
+      state.codexAccountId = originalAccountId
+      codexResponsesDependencies.isResponsesApiWebSocketEnabled =
+        originalWebSocketEnabled
+    }
+  })
+})
+
+describe("provider Responses stream lifecycle cleanup", () => {
+  const readStreamToEnd = async (response: Response): Promise<string> => {
+    const reader = response.body!.getReader() as WebStreamReader<Uint8Array>
+    const decoder = new TextDecoder()
+    let text = ""
+    while (true) {
+      const result = await reader.read()
+      if (result.done) {
+        break
+      }
+      text += decoder.decode(result.value, { stream: true })
+    }
+    text += decoder.decode()
+    return text
+  }
+
+  test("closes SSE stream and persists usage on normal completion", async () => {
+    const result = {
+      ...createResponsesResult("gpt-test"),
+      usage: { input_tokens: 40, output_tokens: 15, total_tokens: 55 },
+    }
+    fetchMock.mockImplementation(() =>
+      Promise.resolve(
+        new Response(
+          [
+            `event: response.created\ndata: ${JSON.stringify({
+              type: "response.created",
+              sequence_number: 0,
+              response: { ...result, status: "in_progress" },
+            })}\n\n`,
+            `event: response.completed\ndata: ${JSON.stringify({
+              type: "response.completed",
+              sequence_number: 1,
+              response: result,
+            })}\n\n`,
+          ].join(""),
+          { headers: { "content-type": "text/event-stream" } },
+        ),
+      ),
+    )
+
+    const response = await createApp().request("/openai/v1/responses", {
+      body: JSON.stringify({ model: "gpt-test", input: "hello", stream: true }),
+      headers: { "content-type": "application/json" },
+      method: "POST",
+    })
+    expect(response.status).toBe(200)
+    const text = await readStreamToEnd(response)
+    expect(text).toContain("response.completed")
+
+    const page = await getTokenUsageEventsPage({
+      period: "today",
+      page: 1,
+      pageSize: 20,
+    })
+    expect(page.items[0]).toMatchObject({
+      endpoint: "responses",
+      model: "gpt-test",
+      provider_name: "openai",
+      input_tokens: 40,
+      output_tokens: 15,
+    })
+  })
+
+  test("emits response.failed and closes stream when upstream stream ends without a terminal event", async () => {
+    const inProgress = {
+      ...createResponsesResult("gpt-test"),
+      id: "resp-premature",
+      status: "in_progress" as const,
+    }
+    fetchMock.mockImplementation(() =>
+      Promise.resolve(
+        new Response(
+          `event: response.created\ndata: ${JSON.stringify({
+            type: "response.created",
+            sequence_number: 0,
+            response: inProgress,
+          })}\n\n`,
+          { headers: { "content-type": "text/event-stream" } },
+        ),
+      ),
+    )
+
+    const response = await createApp().request("/openai/v1/responses", {
+      body: JSON.stringify({ model: "gpt-test", input: "hello", stream: true }),
+      headers: { "content-type": "application/json" },
+      method: "POST",
+    })
+    expect(response.status).toBe(200)
+    const text = await readStreamToEnd(response)
+    expect(text).toContain("event: response.failed")
+    expect(text).toContain("resp-premature")
+  })
+
+  test("still emits response.failed, records usage, and closes stream when iterator.return throws", async () => {
+    const inProgress = {
+      ...createResponsesResult("gpt-test"),
+      id: "resp-return-throw",
+      status: "in_progress" as const,
+    }
+    const encoder = new TextEncoder()
+    fetchMock.mockImplementation(() => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              `event: response.created\ndata: ${JSON.stringify({
+                type: "response.created",
+                sequence_number: 0,
+                response: inProgress,
+              })}\n\n`,
+            ),
+          )
+          controller.close()
+        },
+      })
+      const originalGetReader = body.getReader.bind(body)
+      body.getReader = ((...args: Array<unknown>) => {
+        const reader = (
+          originalGetReader as (
+            ...params: Array<unknown>
+          ) => ReadableStreamDefaultReader<Uint8Array>
+        )(...args)
+        const originalReleaseLock = reader.releaseLock.bind(reader)
+        reader.releaseLock = () => {
+          originalReleaseLock()
+          throw new Error("releaseLock failure during iterator return")
+        }
+        return reader
+      }) as typeof body.getReader
+
+      return Promise.resolve(
+        new Response(body, {
+          headers: { "content-type": "text/event-stream" },
+        }),
+      )
+    })
+
+    const response = await createApp().request("/openai/v1/responses", {
+      body: JSON.stringify({ model: "gpt-test", input: "hello", stream: true }),
+      headers: { "content-type": "application/json" },
+      method: "POST",
+    })
+    expect(response.status).toBe(200)
+    const text = await readStreamToEnd(response)
+    expect(text).toContain("event: response.failed")
+    expect(text).toContain("resp-return-throw")
+  })
+
+  test("propagates client cancellation to upstream and closes consumer stream", async () => {
+    const encoder = new TextEncoder()
+    const upstreamAborted = createDeferred()
+    let upstreamSignal: AbortSignal | undefined
+    fetchMock.mockImplementation((_url, init) => {
+      upstreamSignal = init?.signal as AbortSignal | undefined
+      upstreamSignal?.addEventListener(
+        "abort",
+        () => upstreamAborted.resolve(),
+        { once: true },
+      )
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              `event: response.created\ndata: ${JSON.stringify({
+                type: "response.created",
+                sequence_number: 0,
+                response: {
+                  ...createResponsesResult("gpt-test"),
+                  id: "resp-cancel",
+                  status: "in_progress",
+                },
+              })}\n\n`,
+            ),
+          )
+          upstreamSignal?.addEventListener(
+            "abort",
+            () => controller.error(upstreamSignal?.reason),
+            { once: true },
+          )
+        },
+      })
+      return Promise.resolve(
+        new Response(body, {
+          headers: { "content-type": "text/event-stream" },
+        }),
+      )
+    })
+
+    const clientAbort = new AbortController()
+    const response = await createApp().request("/openai/v1/responses", {
+      body: JSON.stringify({ model: "gpt-test", input: "hello", stream: true }),
+      headers: { "content-type": "application/json" },
+      method: "POST",
+      signal: clientAbort.signal,
+    })
+    expect(response.status).toBe(200)
+    const reader = response.body!.getReader() as WebStreamReader<Uint8Array>
+    const first = await reader.read()
+    expect(first.done).toBe(false)
+    expect(new TextDecoder().decode(first.value)).toContain("response.created")
+
+    clientAbort.abort(new Error("client cancelled responses"))
+    await upstreamAborted.promise
+    expect(upstreamSignal?.aborted).toBe(true)
+    while (!(await reader.read()).done) {
+      // drain until closed
+    }
   })
 })
 

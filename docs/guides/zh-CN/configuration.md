@@ -41,7 +41,7 @@
       "headersTimeoutMs": 300000,
       "streamInactivityTimeoutMs": 300000,
       "websocketOpenTimeoutMs": 30000,
-      "websocketPoolIdleTimeoutMs": 60000,
+      "websocketPoolIdleTimeoutMs": 270000,
       "websocketMaxBufferedBytes": 8388608,
       "websocketMaxBufferedMessages": 1024
     },
@@ -71,8 +71,10 @@
   - `agentsModels`：决定 Codex、Claude Code、DeepSeek 和 OpenCode 的模型列表里显示哪些模型。填写模型服务原本的模型 ID；不填写时自动发现，填写 `[]` 时隐藏该服务的所有模型。无需添加 `my-claude-`、`[1m]` 或网关 provider 前缀。显式名单覆盖 Codex 默认排除规则，但 Codex、Claude 和 DeepSeek 始终排除仅输出图片的模型，显式选择也不会展示。OpenCode 仍可发现仅输出图片的模型；使用显式名单时需加入原始模型 ID，例如在 `codex` 下加入 `gpt-image-2`。该配置不限制模型调用，也不影响桌面端 Dashboard 和网页端使用的普通聚合目录。
     旧 `codexModels` 名单会在启动或保存配置时迁移为 `agentsModels`。若同时存在两个字段，以 `agentsModels` 为准（包括空数组），旧字段会从磁盘配置中移除。
   - `baseUrl`：模型服务的基础地址，不要带具体接口路径。Anthropic provider 不要带 `/v1/messages`；OpenAI 兼容 provider 不要带 `/v1/chat/completions`；OpenAI Responses provider 不要带 `/v1/responses`。Google provider 可使用 `https://generativelanguage.googleapis.com`，或以 `/v1beta`、`/v1`、`/v1alpha` 结尾的基础地址；未指定版本时默认追加 `/v1beta`。
-  - `modelsDevProviderId`：可选，通过自定义授权选择 models.dev provider 时写入。此时 `baseUrl` 为 models.dev 提供的 API URL（也可编辑），网关直接追加 `/messages`、`/chat/completions` 或 `/responses`。缓存目录中的模型级协议和 USD 价格元数据在可用时生效；仅当 `baseUrl` 与目录中的 provider API URL 一致时，才应用模型级 API URL 覆盖。显式配置的 `models.<id>.pricing` 优先。手动填写的非 Google provider 仍使用 `baseUrl` 加 `/v1/<endpoint>`。Google provider 使用原生 `/models/{model}:generateContent` 或 `:streamGenerateContent` 端点。
-  - `apiKey`：模型服务的 API Key。普通 provider 需要填写；使用 `azure-entra`，或通过 OAuth 登录的内置 `codex`、`xai` provider 不需要填写。
+  - `modelsDevProviderId`：可选，通过自定义授权选择 models.dev provider 时写入。此时 `baseUrl` 为 models.dev 提供的 API URL（也可编辑），网关直接追加 `/messages`、`/chat/completions` 或 `/responses`。缓存目录中的模型级协议和 USD 价格元数据在可用时生效；仅当 `baseUrl` 与目录中的 provider API URL 一致时，才应用模型级 API URL 覆盖。显式配置的 `models.<id>.pricing` 优先。对于手动填写的非 Google provider，网关会复用地址末尾已有的 `/v1`，或在接口名之前补上 `/v1`。Google provider 使用原生 `/models/{model}:generateContent` 或 `:streamGenerateContent` 端点。
+  - `apiKey`：模型服务的 API Key。普通 provider 需要填写（除非 `apiKeys` 已提供至少一个有效 Key）；使用 `azure-entra`，或通过 OAuth 登录的内置 `codex`、`xai` provider 不需要填写。支持明文 Key 或 `env:VAR_NAME` 引用进程环境变量（格式无效或环境变量未设置/为空时会记录警告并跳过）。
+  - 普通 API Key provider 可用 `apiKeys` 按顺序列出多个上游 Key，同样支持 `env:VAR_NAME` 引用。同时配置 `apiKey` 和 `apiKeys` 时，按 `apiKey` 在前、`apiKeys` 依次在后的顺序合并，自动跳过空值并对解析后的重复 Key 去重。Azure Entra 和 OAuth provider 使用各自的访问令牌。遇到可重试上游错误（`429`/`402`、`401`/`403`、`5xx`、响应头超时或网络故障）时，网关会将失效 Key 放入冷却、切换到下一把健康 Key（单次请求最多尝试 3 次），并将活跃会话固定到最近成功的 Key（有效期 5 分钟）。
+  - 可选的 `apiKeyStrategy` 默认为 `"failover"`，按配置顺序选择 Key。设为 `"session-balanced"` 会按会话 ID 的哈希把不同会话分配给健康 Key。同一个根会话优先复用同一把 Key，无会话 ID 时按配置顺序选 Key。冷却和重试规则相同。
   - `authType`：可选，控制上游认证方式。普通 provider 支持 `x-api-key`、`x-goog-api-key`、`authorization` 和 `azure-entra`。Google provider 默认 `x-goog-api-key`；Anthropic provider 默认 `x-api-key`；OpenAI 兼容和 OpenAI Responses provider 默认 `authorization`。`authorization` 会发送 `Authorization: Bearer <apiKey>`。`azure-entra` 使用 Azure Identity 的 `DefaultAzureCredential` 和 `https://cognitiveservices.azure.com/.default` scope 获取并发送 Bearer token，不需要配置 `apiKey`。Azure OpenAI v1 endpoint 可配置为 `{ "type": "openai-compatible", "baseUrl": "https://<resource-name>.openai.azure.com/openai", "authType": "azure-entra" }`。本地可先执行 `az login`，在 Azure 中可使用托管身份，也可设置标准的 `AZURE_TENANT_ID`、`AZURE_CLIENT_ID` 和 `AZURE_CLIENT_SECRET` 环境变量。`oauth2` 仅用于内置 `codex` 和 `xai` provider，分别由 `auth login --provider codex` 和 `auth login --provider xai` 自动配置。
   - `accountId`：用于内置 `codex` 和 `xai` provider，记录当前选中的账号。CLI 或桌面端切换账号时自动更新。
   - `pricingCurrency`：可选，显式配置 token 单价的币种，例如 `USD` 或 `CNY`。快捷 provider 默认 DashScope、DeepSeek 为 `CNY`，Codex、xAI、Kimi、OpenCode Go、OpenRouter 为 `USD`。models.dev 目录价格始终按 USD 使用。费用按币种分别汇总，不做汇率换算。
@@ -95,7 +97,26 @@
 
 ### 模型映射与辅助请求
 
-- **modelMappings：** 把客户端发送的模型名替换为另一个模型名。适用于顶层 `POST /v1/messages`、`POST /v1/messages/count_tokens`、`POST /v1/responses`、`POST /v1/chat/completions`、`POST /v1/images/generations` 和 `POST /v1/images/edits` 请求，这些接口共用同一份 `sourceModel -> targetModel` 规则，模型名必须完全匹配。默认映射为 `codex-auto-review -> codex/codex-auto-review` 和 `gpt-reserve -> codex/gpt-reserve`；省略该字段、保留为 `{}` 或配置其他模型时，都会补齐缺少的默认映射。同名项以用户配置为准，启动和保存映射时会将合并结果写回 `config.json`。如需取消某条默认重写，可将其映射到自身，例如 `"gpt-reserve": "gpt-reserve"`。`source` 和 `target` 都必须是非空字符串。`target` 可以是普通模型 ID，也可以是 `provider/model` 形式的别名，例如 `dashscope/qwen3.6-plus`；重写发生在 provider alias 解析之前。这些映射不再按接口区分。`GET/POST /admin/config/model-mappings` 管理接口读写的也只有这个字段。
+- **modelMappings：** 把客户端发送的模型名替换为另一个模型名或有序回退列表。适用于顶层 `POST /v1/messages`、`POST /v1/messages/count_tokens`、`POST /v1/responses`、`POST /v1/chat/completions`、`POST /v1beta/models/{model}:generateContent`、`POST /v1beta/models/{model}:streamGenerateContent`、`POST /v1/images/generations`、`POST /v1/images/edits`、`POST /v1/videos/generations` 和 `POST /v1/alpha/search` 请求，这些接口共用同一份 `sourceModel -> target` 规则，模型名必须完全匹配。默认映射为 `codex-auto-review -> codex/codex-auto-review` 和 `gpt-reserve -> codex/gpt-reserve`；省略该字段、保留为 `{}` 或配置其他模型时，都会补齐缺少的默认映射。同名项以用户配置为准，启动和保存映射时会将合并结果写回 `config.json`。如需取消某条默认重写，可将其映射到自身，例如 `"gpt-reserve": "gpt-reserve"`。`source` 必须是非空字符串，`target` 可以是单个非空字符串，也可以是非空有序字符串数组（自动去重，仅剩 1 项时会折叠为字符串）。目标可以是普通模型 ID，也可以是 `provider/model` 形式的别名，例如 `dashscope/qwen3.6-plus`；重写发生在 provider alias 解析之前。这些映射不再按接口区分。`GET/POST /admin/config/model-mappings` 管理接口读写的也只有这个字段。
+
+  当目标配置为数组时，顶层生成接口（`POST /v1/messages`、`POST /v1/responses`、`POST /v1/chat/completions` 以及 `POST /v1beta/models/{model}:generateContent` / `:streamGenerateContent`）会读取该别名可选的 `modelMappingStrategies` 配置。默认策略 `"failover"` 按数组顺序选择候选。`"session-balanced"` 按会话 ID 的哈希把不同会话分配给健康目标，优先使用根会话 ID。无会话 ID 时按数组顺序选择。
+
+  可在桌面端或 Web Console 的高级配置 JSON 中设置，也可直接编辑 `config.json`。两个字段使用同一个模型别名。
+
+  ```json
+  {
+    "modelMappings": {
+      "gpt-5.4": ["codex/gpt-5.4", "dashscope/qwen3.6-plus"]
+    },
+    "modelMappingStrategies": {
+      "gpt-5.4": "session-balanced"
+    }
+  }
+  ```
+
+  两种策略均先按客户端 API Key 的 `allowedModels` 和额度过滤，将健康候选排在冷却候选之前，单次请求最多尝试 3 次。若候选在响应开始流式输出前遇到可重试错误（`429`/`402`、`401`/`403`、`5xx`、响应头超时、网络故障或早期 WebSocket 错误），网关会将其放入冷却并切换到下一个健康目标，同时将活跃会话固定到最近成功的目标（有效期 5 分钟）。单目标接口（`POST /v1/messages/count_tokens`、`POST /v1/images/*`、`POST /v1/videos/generations`、`POST /v1/alpha/search`）仅使用数组中的第一个目标，不做跨模型回退。
+
+  **响应头（`X-Upstream-Provider`、`X-Upstream-Model`）：** 顶层 `POST /v1/messages`、`POST /v1/responses`、`POST /v1/chat/completions` 以及 `POST /v1beta/models/{model}:generateContent` / `:streamGenerateContent` 响应会附带 `X-Upstream-Provider` 和 `X-Upstream-Model`，用于标明实际处理本次请求的上游 provider 与模型（已通过 CORS 暴露；非 ASCII 值会做 URL 编码）。provider 前缀路径（如 `/:provider/v1/*`）以及 `/v1/messages/count_tokens`、`/v1/images/*`、`/v1/videos/*`、`/v1/alpha/search` 不会附加这两个响应头。
 
   图片请求可映射客户端实际发送的模型，例如：
 
@@ -147,7 +168,7 @@
 
 - **useMessagesApi：** 当为 `true` 时，声明了 Copilot 原生 `/v1/messages` 端点的模型会使用 Messages API。如果所选模型未声明 Messages 端点或关闭了该配置，网关会在模型声明了 Responses 端点时使用 Responses，否则在模型支持时回退到 Chat Completions。设为 `false` 可跳过原生 Messages 路由。默认值为 `true`。
 
-- **useResponsesApiWebSocket：** 当为 `true` 时，Copilot Responses 请求会对声明了 `ws:/responses` 的模型使用 WebSocket；仅声明 `/responses` 的模型使用 HTTP。内置 `codex` provider 的流式 Responses 请求只要启用了该配置就会使用 WebSocket，非流式 Codex 请求始终使用 HTTP。设为 `false` 后，Copilot 会在所选模型声明了 `/responses` 时使用 HTTP，Codex 的流式 Responses 请求也会改走 HTTP。WebSocket 失败后不会自动通过 HTTP 重试。默认值为 `true`。如果代理、VPN 或网络会阻断或干扰 WebSocket 流量，请关闭该配置或切换网络。
+- **useResponsesApiWebSocket：** 当为 `true` 时，Copilot Responses 请求会对声明了 `ws:/responses` 的模型使用 WebSocket；仅声明 `/responses` 的模型使用 HTTP。内置 `codex` provider 的流式 Responses 请求只要启用了该配置就会使用 WebSocket，非流式 Codex 请求始终使用 HTTP。设为 `false` 后，Copilot 会在所选模型声明了 `/responses` 时使用 HTTP，Codex 的流式 Responses 请求也会改走 HTTP。Copilot 请求以 `compaction_trigger` 结尾、待发送的 WebSocket 消息超过 16 MiB、模型支持 HTTP 且全量请求体不超过 32 MiB 时，可在发送 WebSocket 消息前改走 HTTP。默认值为 `true`。如果代理、VPN 或网络会阻断或干扰 WebSocket 流量，请关闭该配置或切换网络。
 
 - **upstreamTransport：** 网关等待上游响应的时间限制，以及 WebSocket 缓冲区上限。Chat Completions、Responses 和 Messages 共用这些设置。数值必须为正整数，无效值、零或负数使用上面的默认值。
 
@@ -161,6 +182,8 @@
   | `websocketMaxBufferedMessages` | 待处理 WebSocket 消息数上限。 |
 
   缓冲区超过任一上限时，会结束当前请求并关闭该连接，不会丢弃部分消息后继续使用。
+
+  升级后，`config.json` 中已保存的 `websocketPoolIdleTimeoutMs` 优先生效。旧配置中的 `60000` 可改为 `270000` 毫秒，将空闲超时设为 4 分 30 秒。
 
 ### 联网搜索
 
@@ -261,7 +284,8 @@ Anthropic 预算换算是网关策略：不超过 2,048 token 的预算映射到
         "name": "Claude Code",
         "enabled": true,
         "allowedModels": ["codex/*"],
-        "quota": { "period": "month", "amount": 10 }
+        "quota": { "period": "month", "amount": 10 },
+        "rateLimit": { "rpm": 60, "tpm": 100000, "maxConcurrency": 5 }
       }
     ]
   }
@@ -271,6 +295,7 @@ Anthropic 预算换算是网关策略：不超过 2,048 token 的预算映射到
 - 旧 `auth.apiKeys` 仅在新字段不存在时迁移一次，原字段留在 JSON 中；新字段存在后旧值完全不参与鉴权、CLI 或 Desktop 管理。清空新字段不会再次导入旧 Key。
 - `id` 用于关联历史用量与额度，改名和轮换 `key` 时保持不变。CLI 和 Desktop 自动创建 ID。过期时间使用 ISO 日期字符串。
 - 额度周期支持 `day`、`month` 和 `lifetime`；日/月周期按网关本地时区计算，界面显示下次重置时间。金额统一为美元，包含文本、原生 Alpha Search、图片和视频完成结果。人民币费用沿用 OpenCode 模型目录的固定汇率 6.7 CNY/USD。优先采用上游实际费用，其次采用配置或目录估价；Copilot AIU 和 xAI USD ticks 复用现有用量管线换算。金额受限的 Key 不能调用既无价格、也无已支持费用回报方式的模型。视频结果需使用创建任务的 Key 查询，重复查询不重复扣款。
+- 可选 `rateLimit` 为单个 API Key 提供纯内存速率限制（作用于推理类 `POST` 接口，排除 `count_tokens` 与只读 `GET` 接口，不依赖 SQLite）：支持 `rpm`（60 秒滑动窗口请求数）、`tpm`（60 秒滑动窗口总 Token 数，按实际用量结算）和 `maxConcurrency`（最大并发在途请求数，SSE 流式请求在流结束或断连后释放）。超限时返回 `429`，并附带 `Retry-After`、`X-RateLimit-Source: gateway` 及 `X-RateLimit-*` 响应头。
 - 请求结束后按实际用量立即累计，后续请求读取内存中的最新额度；额度耗尽返回 `429`。已放行的并发或长请求仍会结算，因此属于软额度。
 - 用量明细沿用 SQLite，额度累计每 5 秒保存，正常退出时再保存一次。重启补算已落库但尚未汇总的明细；清理历史明细不恢复额度。
 - 普通 Key 的 `/token-usage` 默认返回全部用量，包含未归属历史。开启 `auth.isolateApiKeyUsage: true` 后仅返回自己的记录，且不能查询订阅额度。Admin Key 可通过 `/admin/token-usage` 查询全部，或用 `api_key_id` 筛选；`__unattributed__` 对应旧历史和未认证请求。旧历史不会被强行分摊给某个 Key。

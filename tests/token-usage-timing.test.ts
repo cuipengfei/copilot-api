@@ -3,6 +3,7 @@ import {
   beforeEach,
   describe,
   expect,
+  mock,
   setSystemTime,
   spyOn,
   test,
@@ -21,6 +22,7 @@ import {
 import { requestContext, type RequestTiming } from "~/lib/http/request-context"
 import { requestEventsMiddleware } from "~/lib/http/request-events"
 import { writeSSEIfConnected } from "~/lib/http/sse"
+import { state } from "~/lib/state"
 import { openSqliteDatabase } from "~/lib/storage/sqlite"
 import {
   closeUsageStore,
@@ -204,7 +206,7 @@ describe("persisted request timing", () => {
     const { responsesHandlerDependencies } =
       await import("~/routes/responses/handler")
     const original = { ...responsesHandlerDependencies }
-    responsesHandlerDependencies.resolveMappedModel = (model) => model
+    responsesHandlerDependencies.resolveMappedModelTargets = (model) => [model]
     responsesHandlerDependencies.findEndpointModel = (id) => ({
       id,
       name: id,
@@ -689,6 +691,139 @@ describe("persisted request timing", () => {
   })
 })
 
+describe("Codex Fast usage recording", () => {
+  test.each(["json", "stream", "interrupted", "first-error"] as const)(
+    "records usage and session for a %s Fast response",
+    async (mode) => {
+      const {
+        handleProviderResponsesForProvider,
+        providerResponsesHandlerDependencies,
+      } = await import("~/routes/provider/responses/handler")
+      const { codexResponsesDependencies } =
+        await import("~/services/codex/create-responses")
+      const originalState = { ...state }
+      const plan = Promise.withResolvers<Response>()
+      const stream = mode !== "json"
+      const tier = stream ? "priority" : "fast"
+      const accountId = `codex-fast-${mode}`
+      state.codexAccountId = accountId
+      state.codexAccessToken = "fast-test-token"
+      const resolver = spyOn(
+        providerResponsesHandlerDependencies,
+        "resolveProviderConfig",
+      ).mockResolvedValue({
+        name: "codex",
+        type: "openai-responses",
+        authType: "oauth2",
+        apiKey: "fast-test-token",
+        baseUrl: "https://codex.example/backend-api",
+        models: { "gpt-6.2-sol": { pricing: { input: 1, output: 2 } } },
+      })
+      const transport = spyOn(
+        codexResponsesDependencies,
+        "isResponsesApiWebSocketEnabled",
+      ).mockReturnValue(false)
+      const result = {
+        id: "resp-fast",
+        service_tier: "default",
+        status: "completed",
+        usage: { input_tokens: 100, output_tokens: 20 },
+      }
+      const event =
+        mode === "first-error" ?
+          { type: "error", status_code: 429, message: "Codex quota exceeded" }
+        : mode === "interrupted" ?
+          { type: "response.created", response: { id: result.id } }
+        : { type: "response.completed", response: result }
+      const fetcher = spyOn(globalThis, "fetch")
+        .mockReturnValueOnce(plan.promise)
+        .mockResolvedValueOnce(
+          stream ?
+            new Response(`data: ${JSON.stringify(event)}\n\n`, {
+              headers: { "content-type": "text/event-stream" },
+            })
+          : Response.json(result),
+        )
+
+      try {
+        const rootSessionId = "codex-fast-root-session"
+        const sessions: Array<string | null> = []
+        const ends: Array<GatewayPluginEvents["request.end"]> = []
+        const plugin = new GatewayPlugins(5000)
+        plugins.push(plugin)
+        await plugin.register("codex-fast", ({ on }) => {
+          on("request.session", (event) => {
+            sessions.push(event.sessionId)
+          })
+          on("request.end", (event) => {
+            ends.push(event)
+          })
+        })
+        const server = app(plugin)
+        server.post("/codex/v1/responses", (c) =>
+          handleProviderResponsesForProvider(c, {
+            provider: "codex",
+            payload: { model: "gpt-6.2-sol", service_tier: tier, stream },
+          }),
+        )
+        if (!stream) plan.resolve(Response.json({ plan_type: "ent26" }))
+        const response = await server.request("/codex/v1/responses", {
+          method: "POST",
+          headers: { "session-id": rootSessionId },
+        })
+        if (mode === "stream") {
+          await plugin.flush()
+          expect(sessions).toEqual([rootSessionId])
+          state.codexAccountId = "switched-account"
+          plan.resolve(Response.json({ plan_type: "ent26" }))
+        }
+        expect(response.status).toBe(mode === "first-error" ? 429 : 200)
+        const responseText = response.text()
+        const body =
+          mode === "interrupted" ?
+            await Promise.race([responseText, Bun.sleep(500).then(() => "")])
+          : await responseText
+        if (mode === "interrupted") expect(body).toContain("response.failed")
+        else if (mode === "first-error")
+          expect(body).toContain("Codex quota exceeded")
+        else expect(body).toContain("resp-fast")
+
+        await plugin.flush()
+        expect(sessions).toEqual([rootSessionId])
+        const failed = mode === "first-error" || mode === "interrupted"
+        expect(ends[0]).toMatchObject({
+          sessionId: rootSessionId,
+          outcome: failed ? "error" : "completed",
+        })
+        expect(fetcher).toHaveBeenCalledTimes(2)
+        const [url, init] = fetcher.mock.calls[1]
+        expect(url).toBe("https://codex.example/backend-api/codex/responses")
+        expect(new Headers(init?.headers).get("chatgpt-account-id")).toBe(
+          accountId,
+        )
+        expect(init?.body).toContain(`"service_tier":"${tier}"`)
+        const { items } = await events()
+        if (failed) expect(items).toHaveLength(0)
+        else
+          expect(items[0]).toMatchObject({
+            provider_name: "codex",
+            request_outcome: "completed",
+            cost: { total_cost_nanos: 140_000 },
+          })
+      } finally {
+        plan.resolve(Response.json({ plan_type: "ent26" }))
+        resolver.mockRestore()
+        transport.mockRestore()
+        fetcher.mockRestore()
+        Object.assign(state, {
+          codexAccessToken: originalState.codexAccessToken,
+          codexAccountId: originalState.codexAccountId,
+        })
+      }
+    },
+  )
+})
+
 describe("model timing aggregation", () => {
   test("period and daily buckets exclude partial cross-boundary usage without changing token totals", async () => {
     setSystemTime(new Date(2026, 9, 24, 23, 59, 59))
@@ -771,4 +906,223 @@ describe("model timing aggregation", () => {
       expect((await events()).items[0].output_tokens_per_second).toBe(speed)
     },
   )
+
+  test("Codex delayed planType resolution outside requestContext preserves trace, apiKey, root session, upstreamCredential and real cost", async () => {
+    const { codexResponsesDependencies } =
+      await import("~/services/codex/create-responses")
+    const {
+      handleProviderResponsesForProvider,
+      providerResponsesHandlerDependencies,
+    } = await import("~/routes/provider/responses/handler")
+    const { tokenUsageRoute } = await import("~/routes/token-usage/route")
+
+    const originalFetch = globalThis.fetch
+    const originalResolveProvider =
+      providerResponsesHandlerDependencies.resolveProviderConfig
+    const originalWsEnabled =
+      codexResponsesDependencies.isResponsesApiWebSocketEnabled
+    const originalCodexToken = state.codexAccessToken
+    const originalCodexAccountId = state.codexAccountId
+
+    let resolvePlanFetch!: (response: Response) => void
+    const delayedPlanResponse = new Promise<Response>((resolve) => {
+      resolvePlanFetch = resolve
+    })
+    let planFetchStarted!: () => void
+    const planFetchStartedPromise = new Promise<void>((resolve) => {
+      planFetchStarted = resolve
+    })
+    let enqueueCompleted!: () => void
+    const completedGate = new Promise<void>((resolve) => {
+      enqueueCompleted = resolve
+    })
+
+    const uniqueAccountId = `codex-acct-delayed-${Date.now()}`
+    state.codexAccessToken = `codex-token-delayed-${Date.now()}`
+    state.codexAccountId = uniqueAccountId
+    codexResponsesDependencies.isResponsesApiWebSocketEnabled = () => false
+    providerResponsesHandlerDependencies.resolveProviderConfig = () =>
+      Promise.resolve({
+        apiKey: "",
+        authType: "oauth2",
+        baseUrl: "https://codex.example",
+        models: {
+          "gpt-5.4": {
+            pricing: { input: 2, output: 10 },
+          },
+        },
+        name: "codex",
+        type: "openai-responses",
+      })
+
+    const encoder = new TextEncoder()
+    const fetchMock = mock((input: string | URL | Request) => {
+      const url =
+        typeof input === "string" ? input
+        : input instanceof URL ? input.toString()
+        : input.url
+      if (url.includes("/wham/usage")) {
+        planFetchStarted()
+        return delayedPlanResponse
+      }
+      const sseBody = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              `event: response.created\ndata: ${JSON.stringify({
+                type: "response.created",
+                sequence_number: 0,
+                response: {
+                  id: "resp-codex-delayed",
+                  object: "response",
+                  created_at: 0,
+                  model: "gpt-5.4",
+                  output: [],
+                  output_text: "",
+                  status: "in_progress",
+                  error: null,
+                  incomplete_details: null,
+                  instructions: null,
+                  metadata: null,
+                  parallel_tool_calls: false,
+                  temperature: null,
+                  tool_choice: "auto",
+                  tools: [],
+                  top_p: null,
+                  usage: null,
+                },
+              })}\n\n`,
+            ),
+          )
+          await completedGate
+          controller.enqueue(
+            encoder.encode(
+              `event: response.completed\ndata: ${JSON.stringify({
+                type: "response.completed",
+                sequence_number: 1,
+                response: {
+                  id: "resp-codex-delayed",
+                  object: "response",
+                  created_at: 0,
+                  model: "gpt-5.4",
+                  output: [],
+                  output_text: "",
+                  status: "completed",
+                  error: null,
+                  incomplete_details: null,
+                  instructions: null,
+                  metadata: null,
+                  parallel_tool_calls: false,
+                  temperature: null,
+                  tool_choice: "auto",
+                  tools: [],
+                  top_p: null,
+                  usage: {
+                    input_tokens: 1000,
+                    output_tokens: 500,
+                    total_tokens: 1500,
+                  },
+                },
+              })}\n\n`,
+            ),
+          )
+          controller.close()
+        },
+      })
+      return Promise.resolve(
+        new Response(sseBody, {
+          headers: { "content-type": "text/event-stream" },
+        }),
+      )
+    })
+    ;(globalThis as unknown as { fetch: typeof fetch }).fetch =
+      fetchMock as unknown as typeof fetch
+
+    try {
+      const routeApp = new Hono()
+      routeApp.post("/codex/v1/responses", (c) =>
+        requestContext.run(
+          {
+            traceId: "trace-codex-delayed",
+            startTime: Date.now(),
+            userAgent: "codex-cli/1.0",
+            rootSessionId: "root-session-codex",
+            sessionAffinity: undefined,
+            parentSessionId: undefined,
+            apiKey: {
+              id: "key-codex",
+              name: "Codex Key",
+              key: "sk-codex",
+            },
+          },
+          () =>
+            handleProviderResponsesForProvider(c, {
+              payload: {
+                model: "gpt-5.4",
+                input: "hello",
+                service_tier: "fast",
+                stream: true,
+              },
+              provider: "codex",
+            }),
+        ),
+      )
+
+      const response = await routeApp.request("/codex/v1/responses", {
+        method: "POST",
+      })
+      expect(response.status).toBe(200)
+      expect(requestContext.getStore()).toBeUndefined()
+
+      await planFetchStartedPromise
+      const bodyPromise = response.text()
+      enqueueCompleted()
+      await Promise.resolve()
+      resolvePlanFetch(
+        new Response(JSON.stringify({ plan_type: "ent26" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      const bodyText = await bodyPromise
+      expect(bodyText).toContain("response.completed")
+
+      const adminApp = new Hono()
+      adminApp.route("/admin/token-usage", tokenUsageRoute)
+      const adminRes = await adminApp.request(
+        "/admin/token-usage/events?period=today&page=1&page_size=20",
+      )
+      expect(adminRes.status).toBe(200)
+      const adminPage = (await adminRes.json()) as {
+        items: Array<Record<string, unknown>>
+      }
+      const recorded = adminPage.items.find(
+        (item) => item.trace_id === "trace-codex-delayed",
+      )
+      expect(recorded).toMatchObject({
+        trace_id: "trace-codex-delayed",
+        api_key_id: "key-codex",
+        api_key_name: "Codex Key",
+        session_id: "root-session-codex",
+        upstream_credential: uniqueAccountId,
+        provider_name: "codex",
+        model: "gpt-5.4",
+        input_tokens: 1000,
+        output_tokens: 500,
+        cost: {
+          currency: "USD",
+          source: "config",
+          total_cost_nanos: 7_000_000,
+        },
+      })
+    } finally {
+      ;(globalThis as unknown as { fetch: typeof fetch }).fetch = originalFetch
+      providerResponsesHandlerDependencies.resolveProviderConfig =
+        originalResolveProvider
+      codexResponsesDependencies.isResponsesApiWebSocketEnabled =
+        originalWsEnabled
+      state.codexAccessToken = originalCodexToken
+      state.codexAccountId = originalCodexAccountId
+    }
+  })
 })

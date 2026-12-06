@@ -1,4 +1,5 @@
 import { requestContext, generateTraceId } from "~/lib/http/request-context"
+import { GITHUB_COPILOT_PROVIDER } from "~/lib/providers/github-copilot-provider"
 import { state } from "~/lib/state"
 import type {
   CopilotUsage,
@@ -62,6 +63,8 @@ export type {
 export interface TokenUsageEventInput extends UsageTokens {
   apiKey?: Pick<GatewayApiKeyConfig, "id" | "name">
   copilotUsage?: CopilotUsageTokens | null
+  codexPlanType?: string
+  upstreamCredential?: string | null
   upstreamRequestId?: string | null
   serviceTier?: string | null
   endpoint: TokenUsageEndpoint
@@ -190,6 +193,23 @@ function resolveTokenDetails(
   return result
 }
 
+function resolveUpstreamCredential(
+  input: Pick<
+    TokenUsageEventInput,
+    "source" | "providerName" | "upstreamCredential"
+  >,
+): string | undefined {
+  if (input.upstreamCredential !== undefined)
+    return input.upstreamCredential ?? undefined
+  const provider =
+    input.source === "copilot" ?
+      GITHUB_COPILOT_PROVIDER
+    : input.providerName?.trim()
+  return provider ?
+      requestContext.getStore()?.upstreamCredentials?.get(provider)
+    : undefined
+}
+
 function toPersistedEvent(
   rawInput: TokenUsageEventInput,
 ): PersistedTokenUsageEvent | null {
@@ -266,12 +286,16 @@ export function recordTokenUsageEvent(input: TokenUsageEventInput): void {
     if (context.apiKeyUsageIds.has(usageId)) return
     context.apiKeyUsageIds.add(usageId)
   }
-  const observer = requestContext.getStore()?.pluginRequest
-  const timing = requestContext.getStore()?.requestTiming
+  context?.rateLimitLease?.settleTokens(event.total_tokens)
+  const observer = context?.pluginRequest
+  const timing = context?.requestTiming
   if (timing) timing.hasUsage = true
   observer?.setSessionId(event.session_id)
   observer?.recordUsage(event)
-  tokenUsageEventBus.publish("token_usage.recorded", event)
+  tokenUsageEventBus.publish("token_usage.recorded", {
+    ...event,
+    upstream_credential: resolveUpstreamCredential(input) ?? null,
+  })
 }
 
 export function createTokenUsageRecorder(
@@ -284,6 +308,7 @@ export function createTokenUsageRecorder(
     options.sessionId,
     options.fallbackSessionId,
   )
+  const upstreamCredential = resolveUpstreamCredential(options)
 
   store?.pluginRequest?.setSessionId(sessionId)
   return (usage, copilotUsage) => {
@@ -294,6 +319,7 @@ export function createTokenUsageRecorder(
       apiKey,
       sessionId,
       traceId,
+      upstreamCredential,
     })
   }
 }

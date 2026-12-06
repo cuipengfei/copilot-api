@@ -36,6 +36,8 @@ import type {
   OAuthAccountSummary,
 } from '../../../src/lib/types/oauth'
 export type { XaiAuthInfo }
+import type { TokenUsageUpstreamCredential } from '../../../src/lib/types/token-usage'
+export type { TokenUsageUpstreamCredential }
 import type {
   ProviderManagementConfig,
   ProviderManagementUpdate,
@@ -144,9 +146,11 @@ export interface ServerKeysConfigUpdate {
   adminApiKey?: string | null
 }
 
+export type ModelMappingValue = string | string[]
+
 export interface ModelMappingsConfig {
   configPath: string
-  modelMappings: Record<string, string>
+  modelMappings: Record<string, ModelMappingValue>
 }
 
 export interface AppConfigDocument {
@@ -215,6 +219,7 @@ export interface TokenUsageSummary {
   }
   totals: TokenUsageTotals
   byModel: TokenUsageModelSummary[]
+  upstreamCredentials?: TokenUsageUpstreamCredential[]
 }
 
 export interface TokenUsageDailyBucket {
@@ -251,6 +256,7 @@ export interface TokenUsageEventRecord {
   user_agent: string
   session_id: string
   user_id: string
+  upstream_credential?: string | null
   source: 'copilot' | 'provider'
   endpoint: string
   provider_name: string | null
@@ -394,6 +400,7 @@ declare global {
         callback: (status: AppUpdateStatus) => void,
       ) => () => void
       saveSettings: (settings: DesktopSettings) => Promise<void>
+      previewTheme?: (theme: ThemePreference) => Promise<boolean | undefined>
       getModelMappingsConfig: () => Promise<ModelMappingsConfig>
       getAppConfig: () => Promise<ConfigEditorReply<AppConfigDocument>>
       saveAppConfig: (
@@ -407,7 +414,7 @@ declare global {
         input: ProviderManagementUpdate,
       ) => Promise<ProviderManagementConfig>
       saveModelMappings: (
-        modelMappings: Record<string, string>,
+        modelMappings: Record<string, ModelMappingValue>,
       ) => Promise<void>
       openUrl: (url: string) => Promise<void>
       fetchUsage: () => Promise<unknown>
@@ -420,6 +427,7 @@ declare global {
       ) => Promise<ClientIntegrationReply<ClientIntegrationsState>>
       getClientModels: (
         client: 'claude' | 'codex',
+        apiKeyId?: string,
       ) => Promise<ClientIntegrationReply<ClientModelOption[]>>
       setupClient: (
         input: ClientSetupInput,
@@ -446,22 +454,26 @@ declare global {
       fetchTokenUsage: (
         period: TokenUsagePeriod,
         apiKeyId?: string,
+        upstreamCredential?: TokenUsageUpstreamCredential,
       ) => Promise<unknown>
       fetchTokenUsageDaily: (
         period: TokenUsagePeriod,
         apiKeyId?: string,
+        upstreamCredential?: TokenUsageUpstreamCredential,
       ) => Promise<unknown>
       fetchTokenUsageEvents: (
         period: TokenUsagePeriod,
         page: number,
         pageSize: number,
         apiKeyId?: string,
+        upstreamCredential?: TokenUsageUpstreamCredential,
       ) => Promise<unknown>
       fetchTokenUsageSessions: (
         period: TokenUsagePeriod,
         page: number,
         pageSize: number,
         apiKeyId?: string,
+        upstreamCredential?: TokenUsageUpstreamCredential,
       ) => Promise<unknown>
       getServerAuthInfo: () => Promise<ServerAuthInfo>
       getManagedApiKeys: () => Promise<GatewayApiKeyConfig[]>

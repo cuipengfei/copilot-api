@@ -1,6 +1,19 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  CheckboxSwitch,
+  formFieldClass,
+  primaryButtonClass,
+  secondaryButtonClass,
+} from '../components/ui/FormControls'
 import { useLanguage } from '../contexts/LanguageContext'
-import { primaryButtonClass } from '../lib/button-styles'
+import { copyTextToClipboard } from '../lib/browser-compat'
+import {
+  CLIENT_AGENT_LABELS,
+  createDefaultWebClientInput,
+  generateWebClientConfig,
+  WEB_CLIENT_AGENTS,
+  type ShellPlatform,
+} from '../lib/web-client-config'
 import type { LocaleKey } from '../locales'
 import type { ClientIntegrationReply } from '../types/ipc'
 import {
@@ -19,25 +32,19 @@ import {
   type ClientPlugin,
 } from '../../shared/client-integrations'
 
-const fieldClass =
-  'mt-1.5 block w-full rounded-lg border border-line bg-canvas px-3 py-2 text-[13px] text-ink outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-400/15 disabled:opacity-50'
+const fieldClass = `mt-1.5 block ${formFieldClass}`
 const gatewayClass =
   'mt-1.5 flex min-w-0 w-full items-center break-all border-y border-transparent py-2 font-mono text-[13px] text-ink'
-const buttonClass =
-  'rounded-lg border border-line bg-surface px-3 py-2 text-xs text-ink-soft transition hover:bg-sunken disabled:cursor-not-allowed disabled:opacity-40'
+const buttonClass = `${secondaryButtonClass} px-3 py-2 text-xs`
+const copyButtonClass = `${secondaryButtonClass} px-3 py-1.5 text-xs`
 const primaryClass = `px-3 py-2 ${primaryButtonClass}`
 const groupClass = 'space-y-4 rounded-lg border border-line-soft p-4'
 const legendClass = 'px-1 text-xs font-medium text-ink-soft'
-const agents: ClientAgent[] = ['codex', 'opencode', 'claude', 'harness']
-const agentNames: Record<ClientAgent, string> = {
-  codex: 'Codex',
-  opencode: 'OpenCode',
-  claude: 'Claude Code',
-  harness: 'DeepSeek Harness',
-}
+const agents: readonly ClientAgent[] = WEB_CLIENT_AGENTS
+const agentNames: Record<ClientAgent, string> = CLIENT_AGENT_LABELS
 const agentPreferenceKey = 'copilot-api-client-agent'
 const initialClientStatuses: ClientIntegrationStatus[] = (
-  ['codex', 'opencode', 'claude', 'harness'] as const
+  ['codex', 'claude', 'opencode', 'harness'] as const
 ).map((client) => ({
   client,
   configPath: '',
@@ -56,6 +63,19 @@ const initialClientStatuses: ClientIntegrationStatus[] = (
 }))
 type ClientCheckState = 'checking' | 'error' | undefined
 type Translate = ReturnType<typeof useLanguage>['t']
+
+function detectInitialPlatform(): ShellPlatform {
+  if (typeof window !== 'undefined' && window.electronAPI?.platform) {
+    return window.electronAPI.platform === 'win32' ? 'powershell' : 'unix'
+  }
+  if (
+    typeof navigator !== 'undefined'
+    && /windows/iu.test(navigator.userAgent)
+  ) {
+    return 'powershell'
+  }
+  return 'unix'
+}
 
 function errorText(t: Translate, code: string) {
   const known =
@@ -83,11 +103,17 @@ export default function ClientIntegrationsPage({
   )
   const [state, setState] = useState<ClientIntegrationsState>()
   const [apiKey, setApiKey] = useState('dummy')
-  const [models, setModels] = useState<ClientModelOption[]>([])
+  const [modelResult, setModelResult] = useState<{
+    scope: string
+    reply: ClientIntegrationReply<ClientModelOption[]>
+  }>()
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
-  const [modelError, setModelError] = useState(false)
   const [refresh, setRefresh] = useState(0)
+  const [agyIncludeStatusline, setAgyIncludeStatusline] = useState(true)
+  const [shellPlatform, setShellPlatform] = useState<ShellPlatform>(
+    detectInitialPlatform,
+  )
   const displayState = state ?? {
     baseUrl: initialBaseUrl,
     apiKeys: [],
@@ -98,13 +124,27 @@ export default function ClientIntegrationsPage({
     loading ? 'checking'
     : state ? undefined
     : 'error'
+  const modelClient = agent === 'claude' || agent === 'codex'
+  const restrictedKeyId =
+    modelClient ?
+      state?.restrictedKeys?.find((entry) => entry.key === apiKey)?.id
+    : undefined
+  const canLoadModels = modelClient && serverRunning
+  const modelScope = `${agent}:${restrictedKeyId ?? ''}:${refresh}`
+  const catalog =
+    canLoadModels && modelResult?.scope === modelScope ?
+      modelResult.reply
+    : undefined
+  const models = catalog && 'data' in catalog ? catalog.data : []
+  const modelError = catalog && 'error' in catalog
+  const noModelsForKey =
+    restrictedKeyId && catalog && !modelError && models.length === 0
 
   useEffect(() => {
     let active = true
     setLoading(true)
     setError('')
-    setModelError(false)
-    setModels([])
+    setModelResult(undefined)
     void window.electronAPI
       .getClientIntegrations(agent)
       .then((reply) => {
@@ -122,35 +162,53 @@ export default function ClientIntegrationsPage({
       .finally(() => {
         if (active) setLoading(false)
       })
-    if (serverRunning && (agent === 'claude' || agent === 'codex')) {
-      void window.electronAPI
-        .getClientModels(agent)
-        .then((reply) => {
-          const value = unwrap(reply)
-          if (active) setModels(value)
-        })
-        .catch(() => {
-          if (active) setModelError(true)
-        })
-    }
     return () => {
       active = false
     }
   }, [agent, serverRunning, refresh])
+
+  useEffect(() => {
+    if (!canLoadModels || (agent !== 'claude' && agent !== 'codex')) return
+    let active = true
+    const request =
+      restrictedKeyId ?
+        window.electronAPI.getClientModels(agent, restrictedKeyId)
+      : window.electronAPI.getClientModels(agent)
+    void request
+      .then((reply) => {
+        if (active) setModelResult({ scope: modelScope, reply })
+      })
+      .catch(() => {
+        if (active)
+          setModelResult({
+            scope: modelScope,
+            reply: { error: 'modelsFailed' },
+          })
+      })
+    return () => {
+      active = false
+    }
+  }, [agent, canLoadModels, modelScope, restrictedKeyId])
 
   const selectAgent = (next: ClientAgent) => {
     if (next === agent) return
     setAgent(next)
     window.localStorage.setItem(agentPreferenceKey, next)
     setState(undefined)
-    setModels([])
+    setModelResult(undefined)
     setError('')
-    setModelError(false)
     setLoading(true)
   }
   const selectedStatus = displayState.clients.find(
     (item) => item.client === agent,
   )
+  const apiKeyLabel = (key: string, index: number) => {
+    const numberedLabel = t('clients.keyNumber', { n: index + 1 })
+    const name = displayState.apiKeyNames
+      ?.find((entry) => entry.key === key)
+      ?.name.trim()
+    return name ? `${numberedLabel} · ${name}` : numberedLabel
+  }
 
   const updateStatus = (status: ClientIntegrationStatus) =>
     setState(
@@ -188,53 +246,64 @@ export default function ClientIntegrationsPage({
         </p>
       )}
       <>
-        <div className="grid gap-4 rounded-xl border border-line bg-surface p-4 sm:grid-cols-3">
-          <label className="text-xs text-ink-soft">
-            {t('clients.agent')}
-            <select
-              aria-label={t('clients.agent')}
-              className={fieldClass}
-              value={agent}
-              onChange={(event) =>
-                selectAgent(event.target.value as ClientAgent)
-              }
-            >
-              {agents.map((value) => (
-                <option key={value} value={value}>
-                  {agentNames[value]}
-                </option>
-              ))}
-            </select>
-          </label>
-          <div className="min-w-0 text-xs text-ink-soft">
-            <p>{t('clients.gateway')}</p>
-            <p className={gatewayClass}>{displayState.baseUrl || '—'}</p>
+        <div className="space-y-4 rounded-xl border border-line bg-surface p-4">
+          <div>
+            <p className="text-xs font-medium text-ink-soft">
+              {t('clients.agent')}
+            </p>
+            <div className="mt-2 flex flex-wrap gap-2">
+              {agents.map((value) => {
+                const active = agent === value
+                return (
+                  <button
+                    key={value}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => selectAgent(value)}
+                    className={`rounded-lg border px-3 py-1.5 text-[13px] font-medium transition-colors ${
+                      active ?
+                        'border-brand bg-brand/10 text-ink ring-1 ring-brand/30'
+                      : 'border-line bg-canvas text-ink-soft hover:bg-sunken hover:text-ink'
+                    }`}
+                  >
+                    {agentNames[value]}
+                  </button>
+                )
+              })}
+            </div>
           </div>
-          <label className="text-xs text-ink-soft">
-            {t('clients.apiKey')}
-            <select
-              className={fieldClass}
-              value={apiKey}
-              disabled={!!checkState}
-              onChange={(event) => setApiKey(event.target.value)}
-            >
-              {!state ?
-                <option value={apiKey}>
-                  {t(
-                    checkState === 'error' ? 'clients.error' : (
-                      'clients.loading'
-                    ),
-                  )}
-                </option>
-              : displayState.apiKeys.length ?
-                displayState.apiKeys.map((key, index) => (
-                  <option key={key} value={key}>
-                    {t('clients.keyNumber', { n: index + 1 })}
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div className="min-w-0 text-xs text-ink-soft">
+              <p>{t('clients.gateway')}</p>
+              <p className={gatewayClass}>{displayState.baseUrl || '—'}</p>
+            </div>
+            <label className="text-xs text-ink-soft">
+              {t('clients.apiKey')}
+              <select
+                aria-label={t('clients.apiKey')}
+                className={fieldClass}
+                value={apiKey}
+                disabled={!!checkState}
+                onChange={(event) => setApiKey(event.target.value)}
+              >
+                {!state ?
+                  <option value={apiKey}>
+                    {t(
+                      checkState === 'error' ? 'clients.error' : (
+                        'clients.loading'
+                      ),
+                    )}
                   </option>
-                ))
-              : <option value="dummy">{t('clients.noAuth')}</option>}
-            </select>
-          </label>
+                : displayState.apiKeys.length ?
+                  displayState.apiKeys.map((key, index) => (
+                    <option key={key} value={key}>
+                      {apiKeyLabel(key, index)}
+                    </option>
+                  ))
+                : <option value="dummy">{t('clients.noAuth')}</option>}
+              </select>
+            </label>
+          </div>
         </div>
         {!serverRunning && (agent === 'claude' || agent === 'codex') && (
           <p className="text-xs leading-5 text-ink-faint">
@@ -249,19 +318,199 @@ export default function ClientIntegrationsPage({
             {t('clients.errors.modelsFailed')}
           </p>
         )}
-        {selectedStatus && (
-          <ClientCard
-            key={agent}
-            status={selectedStatus}
-            checkState={checkState}
+        {noModelsForKey && (
+          <p
+            role="alert"
+            className="text-xs text-amber-600 dark:text-amber-400"
+          >
+            {t('clients.noModelsForKey')}
+          </p>
+        )}
+        {agent === 'agy' ?
+          <AgyClientCard
+            baseUrl={displayState.baseUrl}
             apiKey={apiKey}
-            models={models}
-            profiles={displayState.harnessProfiles}
-            onUpdate={updateStatus}
+            ready={!checkState && !error}
+            includeStatusline={agyIncludeStatusline}
+            onIncludeStatuslineChange={setAgyIncludeStatusline}
+            platform={shellPlatform}
+            onPlatformChange={setShellPlatform}
             t={t}
           />
-        )}
+        : selectedStatus && (
+            <ClientCard
+              key={agent}
+              status={selectedStatus}
+              checkState={checkState}
+              apiKey={apiKey}
+              models={models}
+              restrictModels={restrictedKeyId !== undefined}
+              profiles={displayState.harnessProfiles}
+              onUpdate={updateStatus}
+              t={t}
+            />
+          )
+        }
       </>
+    </div>
+  )
+}
+
+function AgyClientCard({
+  baseUrl,
+  apiKey,
+  ready,
+  includeStatusline,
+  onIncludeStatuslineChange,
+  platform,
+  onPlatformChange,
+  t,
+}: {
+  baseUrl: string
+  apiKey: string
+  ready: boolean
+  includeStatusline: boolean
+  onIncludeStatuslineChange: (checked: boolean) => void
+  platform: ShellPlatform
+  onPlatformChange: (platform: ShellPlatform) => void
+  t: Translate
+}) {
+  const [copiedCommand, setCopiedCommand] = useState<{
+    id: string
+    text: string
+  }>()
+  const feedbackTimer = useRef<ReturnType<typeof setTimeout>>()
+
+  useEffect(
+    () => () => {
+      if (feedbackTimer.current) clearTimeout(feedbackTimer.current)
+    },
+    [],
+  )
+
+  const generated = useMemo(
+    () =>
+      ready ?
+        generateWebClientConfig({
+          ...createDefaultWebClientInput(baseUrl, apiKey),
+          agent: 'agy',
+          agyIncludeStatusline: includeStatusline,
+        })
+      : null,
+    [apiKey, baseUrl, includeStatusline, ready],
+  )
+
+  const handleCopy = (id: string, text: string) => {
+    void copyTextToClipboard(text)
+      .then(() => {
+        if (feedbackTimer.current) clearTimeout(feedbackTimer.current)
+        setCopiedCommand({ id, text })
+        feedbackTimer.current = setTimeout(() => {
+          feedbackTimer.current = undefined
+          setCopiedCommand(undefined)
+        }, 1500)
+      })
+      .catch(() => {})
+  }
+
+  return (
+    <div
+      data-client="agy"
+      className="grid gap-5 lg:grid-cols-[minmax(0,380px)_minmax(0,1fr)]"
+    >
+      <div className="space-y-4 rounded-xl border border-line bg-surface p-4">
+        <div className="space-y-1">
+          <h3 className="text-sm font-semibold text-ink">{agentNames.agy}</h3>
+          <p className="text-xs leading-5 text-ink-faint">
+            {t('clients.web.agyDescription')}
+          </p>
+        </div>
+
+        <fieldset className={groupClass}>
+          <legend className={legendClass}>
+            {t('clients.pluginsSettings')}
+          </legend>
+          <label className="flex cursor-pointer items-center justify-between gap-3 text-xs text-ink">
+            <span>{t('clients.web.agyStatusline')}</span>
+            <CheckboxSwitch
+              ariaLabel={t('clients.web.agyStatusline')}
+              checked={includeStatusline}
+              onChange={onIncludeStatuslineChange}
+            />
+          </label>
+          <p className="text-[11px] leading-5 text-ink-faint">
+            {t('clients.web.agyStatuslineHint')}
+          </p>
+        </fieldset>
+      </div>
+
+      <div className="min-w-0 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface px-4 py-3">
+          <h3 className="text-sm font-semibold text-ink">
+            {t('clients.web.generatedConfig')}
+          </h3>
+          <div className="flex items-center gap-2">
+            <span className="text-xs text-ink-soft">
+              {t('clients.web.platformLabel')}
+            </span>
+            <div className="inline-flex rounded-lg border border-line bg-sunken p-0.5">
+              <button
+                type="button"
+                aria-pressed={platform === 'unix'}
+                onClick={() => onPlatformChange('unix')}
+                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                  platform === 'unix' ?
+                    'bg-surface text-ink shadow-sm'
+                  : 'text-ink-soft hover:text-ink'
+                }`}
+              >
+                {t('clients.web.platformUnix')}
+              </button>
+              <button
+                type="button"
+                aria-pressed={platform === 'powershell'}
+                onClick={() => onPlatformChange('powershell')}
+                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                  platform === 'powershell' ?
+                    'bg-surface text-ink shadow-sm'
+                  : 'text-ink-soft hover:text-ink'
+                }`}
+              >
+                {t('clients.web.platformPowerShell')}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {generated?.commands.map((block) => {
+          const script =
+            platform === 'powershell' ? block.powershell : block.unix
+          const isCopied =
+            copiedCommand?.id === block.id && copiedCommand.text === script
+          return (
+            <section
+              key={block.id}
+              className="overflow-hidden rounded-xl border border-line bg-surface"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line-soft bg-sunken/70 px-4 py-2.5">
+                <span className="text-xs font-semibold text-ink">
+                  {t(`clients.web.commands.${block.kind}`)}
+                </span>
+                <button
+                  type="button"
+                  className={copyButtonClass}
+                  onClick={() => handleCopy(block.id, script)}
+                >
+                  {isCopied ? t('auth.copied') : t('dashboard.copy')}
+                </button>
+              </div>
+              <pre className="overflow-x-auto p-4 font-mono text-[12px] leading-5 text-ink">
+                <code>{script}</code>
+              </pre>
+            </section>
+          )
+        })}
+      </div>
     </div>
   )
 }
@@ -271,6 +520,7 @@ function ClientCard({
   checkState,
   apiKey,
   models,
+  restrictModels,
   profiles,
   onUpdate,
   t,
@@ -279,6 +529,7 @@ function ClientCard({
   checkState: ClientCheckState
   apiKey: string
   models: ClientModelOption[]
+  restrictModels: boolean
   profiles: string[]
   onUpdate: (status: ClientIntegrationStatus) => void
   t: Translate
@@ -312,8 +563,12 @@ function ClientCard({
   const [preventIdleSleep, setPreventIdleSleep] = useState(
     status.codex?.preventIdleSleep ?? CODEX_CLIENT_DEFAULTS.preventIdleSleep,
   )
+  const permittedModel = (value: string) =>
+    !restrictModels || models.some((item) => item.id === value) ? value : ''
+  const selectedModel =
+    permittedModel(model) || (restrictModels ? (models[0]?.id ?? '') : '')
   const advertisedEfforts =
-    models.find((item) => item.id === model)?.reasoningEfforts ?? []
+    models.find((item) => item.id === selectedModel)?.reasoningEfforts ?? []
   const effortChoices: readonly string[] =
     advertisedEfforts.length ? advertisedEfforts : CODEX_REASONING_EFFORTS
   const maximumEffort =
@@ -417,12 +672,12 @@ function ClientCard({
             revision: status.revision,
             apiKey,
             profile: status.client === 'harness' ? profile : undefined,
-            model,
-            fableModel,
-            opusModel,
-            sonnetModel,
-            smallModel,
-            reviewModel,
+            model: selectedModel,
+            fableModel: permittedModel(fableModel),
+            opusModel: permittedModel(opusModel),
+            sonnetModel: permittedModel(sonnetModel),
+            smallModel: permittedModel(smallModel),
+            reviewModel: permittedModel(reviewModel),
             nativeToolSearch,
             agentContext,
             plugins,
@@ -528,10 +783,15 @@ function ClientCard({
                 status.client === 'codex' ? 'grid gap-4 sm:grid-cols-2' : ''
               }
             >
-              {chooseOption(t('clients.model'), model, (value) => {
-                setModel(value)
-                if (status.client === 'codex') setReasoningEffort('')
-              })}
+              {chooseOption(
+                t('clients.model'),
+                selectedModel,
+                (value) => {
+                  setModel(value)
+                  if (status.client === 'codex') setReasoningEffort('')
+                },
+                restrictModels ? null : t('clients.chooseModel'),
+              )}
               {status.client === 'codex'
                 && chooseOption(
                   t('clients.reasoningEffort'),
@@ -546,38 +806,42 @@ function ClientCard({
                 <div className="grid gap-4 sm:grid-cols-2">
                   {chooseOption(
                     t('clients.fableModel'),
-                    fableModel,
+                    permittedModel(fableModel),
                     setFableModel,
                     t('clients.sameModel'),
                   )}
                   {chooseOption(
                     t('clients.opusModel'),
-                    opusModel,
+                    permittedModel(opusModel),
                     setOpusModel,
                     t('clients.sameModel'),
                   )}
                   {chooseOption(
                     t('clients.sonnetModel'),
-                    sonnetModel,
+                    permittedModel(sonnetModel),
                     setSonnetModel,
                     t('clients.sameModel'),
                   )}
                   {chooseOption(
                     t('clients.smallModel'),
-                    smallModel,
+                    permittedModel(smallModel),
                     setSmallModel,
                     t('clients.sameModel'),
                   )}
                 </div>
                 {chooseOption(
                   t('clients.reviewModel'),
-                  reviewModel,
+                  permittedModel(reviewModel),
                   setReviewModel,
                   t('clients.clientDefault'),
-                  [
-                    { id: 'codex-auto-review', name: 'codex-auto-review' },
-                    ...models.filter((item) => item.id !== 'codex-auto-review'),
-                  ],
+                  restrictModels ? models : (
+                    [
+                      { id: 'codex-auto-review', name: 'codex-auto-review' },
+                      ...models.filter(
+                        (item) => item.id !== 'codex-auto-review',
+                      ),
+                    ]
+                  ),
                 )}
               </>
             )}
@@ -759,7 +1023,7 @@ function ClientCard({
             busy
             || !!checkState
             || ((status.client === 'claude' || status.client === 'codex')
-              && !model)
+              && !selectedModel)
             || (status.client === 'harness' && !/^[\w-]{1,80}$/.test(profile))
             || status.state === 'error'
           }

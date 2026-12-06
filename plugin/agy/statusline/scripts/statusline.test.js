@@ -5,6 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { configure, makeCommand, isOurs } = require('./install.js');
+const { render } = require('./statusline.js');
 
 const statuslineFile = path.join(__dirname, 'statusline.js');
 
@@ -24,11 +25,7 @@ function fixtureEnv(dir) {
 }
 
 function runStatusline(dir, payload) {
-  const result = spawnSync(process.execPath, [statuslineFile], {
-    input: JSON.stringify(payload), encoding: 'utf8', env: fixtureEnv(dir)
-  });
-  assert.equal(result.status, 0, result.stderr);
-  return result.stdout.replace(/\x1b\[[\d;]*m/g, '');
+  return render(payload, fixtureEnv(dir)).replace(/\x1b\[[\d;]*m/g, '');
 }
 
 function writeTranscript(brain, id, records, child) {
@@ -86,6 +83,16 @@ test('runs the generated command in a path with spaces and shell characters', ()
   fs.copyFileSync(statuslineFile, script);
   const result = spawnSync(makeCommand(script), {
     shell: true, input: '{}', encoding: 'utf8', env: fixtureEnv(dir), timeout: 5000
+  });
+  assert.equal(result.status, 0, result.stderr || result.error?.message);
+  assert.match(result.stdout, /Last request N\/A \| Session N\/A/);
+}));
+
+test('renders when Node runs the Windows import loader', () => withTemp(dir => {
+  const [, loader] = makeCommand(statuslineFile, 'win32').split(' ');
+  const argument = Buffer.from(statuslineFile).toString('base64url');
+  const result = spawnSync('node', [loader, '-e', '0', '--', argument], {
+    input: '{}', encoding: 'utf8', env: fixtureEnv(dir), timeout: 5000
   });
   assert.equal(result.status, 0, result.stderr || result.error?.message);
   assert.match(result.stdout, /Last request N\/A \| Session N\/A/);
@@ -155,8 +162,8 @@ test('recursive nested subagents, token stats and deduplication', () => withTemp
   const output = runStatusline(dir, payload);
   assert.match(output, /SUB 1 RUN \| 2 FOUND/);
   assert.match(output, /^CACHE HIT  Last request 50\.0% \| Session 88\.4%$/m);
-  assert.match(output, /IN 1\.2K \| OUT 6/);
-  assert.equal(output.trim().split('\n').length, 4);
+  assert.match(output, /^CTX [█░]{14} 15\.0% \(150\/1\.0K\) \| IN 1\.2K \| OUT 6$/m);
+  assert.equal(output.trim().split('\n').length, 3);
 }));
 
 test('aggregates Workflow agents from task logs and reports without double-counting', () => withTemp(dir => {
@@ -236,7 +243,7 @@ test('session totals stay unavailable until a transcript contains usage', () => 
   const brain = path.join(dir, '.gemini', 'antigravity', 'brain');
   const id = '11111111-1111-4111-8111-111111111111';
   const payload = { conversation_id: id };
-  const missingUsage = /IN N\/A \| OUT N\/A\r?\nCACHE HIT  Last request N\/A \| Session N\/A/;
+  const missingUsage = /^CTX N\/A \| IN N\/A \| OUT N\/A\r?\nCACHE HIT  Last request N\/A \| Session N\/A$/m;
   assert.match(runStatusline(dir, payload), missingUsage);
   writeTranscript(brain, id, [{ type: 'PLANNER_RESPONSE', step_index: 0 }]);
   assert.match(runStatusline(dir, payload), missingUsage);

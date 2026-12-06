@@ -10,6 +10,7 @@ This is a Bun/TypeScript API gateway project. API protocol contract types (OpenA
 - 不要猜测；不确定时先验证，无法验证就明确说明。
 - 默认中文回复。
 - 收到明确任务或 skill 指令时直接执行；只有确实缺少关键上下文时才提问。
+- 最小改动原则：新增或修改功能时，仅作满足当前需求的最小必要改动。
 - 运行时代码优先查看 `src/`；测试优先查看 `tests/`；多实例调遣之器（Sticky Router）藏于 `router/`；提案流程查看 `openspec/`。
 - `.vendor/`、`.sisyphus/`、`.debates/`、`history/`、`experiments/` 默认不是主运行时逻辑，除非任务明确涉及。
 
@@ -17,46 +18,52 @@ This is a Bun/TypeScript API gateway project. API protocol contract types (OpenA
 
 ```bash
 bun run dev            # 开发服务器（watch，启用 system CA）
-bun run build          # 构建（tsdown）
+bun run build          # 构建（tsdown + web 控制台）
 bun run build:desktop  # 构建 desktop server bundle
-bun run test           # 全量：临时应用目录、内存 SQLite、bun test --isolate
-bun run test:isolated-env <script.ts>  # 隔离环境运行验证脚本（内存 SQLite + 临时 HOME/缓存/应用目录/日志）
-bun run check:all      # 一键跑完下方全部必检项（含 desktop build 与 typecheck:all）
+bun run build:web      # 构建 web 控制台静态产物
+bun run start:web      # 构建 web 控制台并启动生产服务
+bun run test           # 隔离环境测试（临时应用目录、内存 SQLite、--isolate）
 bun run test tests/foo.test.ts  # 隔离环境中的单文件测试
+bun run test:changed   # 隔离环境中运行受未提交改动影响的测试（gateway/desktop/plugin）
+bun run test:full      # 隔离环境中运行全量测试（tests、desktop/tests、plugin）
+bun run test:isolated-env <script.ts>  # 隔离环境运行验证脚本（内存 SQLite + 临时 HOME/缓存/应用目录/日志）
+bun run test:isolated-env test --isolate --coverage <test-files>  # 隔离环境中测量变更代码覆盖率
+bun run check:all      # 一键跑完下方全部必检项（含 desktop build、test:full 与 typecheck:all）
 bun run lint:all --fix # Lint 并修复
 bun run typecheck      # 类型检查
-bun run typecheck:all # 网关与桌面端类型检查
-bun run --cwd desktop test  # 桌面端测试
+bun run typecheck:all  # 网关与桌面端类型检查
+bun run --cwd desktop test  # 桌面端隔离测试
 bun run --cwd desktop build # 桌面端 Electron 构建
 ```
 
 ## 代码检查：WIP 与正式提交（MUST）
 
-开发、调试和中间 WIP 提交期间，运行直接受影响功能及其调用方的相关测试，并根据改动运行相应的类型检查或 lint。此阶段无需运行全量测试套件。
+开发、调试和中间 WIP 提交期间，运行直接受影响功能及其调用方的相关测试（可用 `bun run test tests/<file>.test.ts` 或 `bun run test:changed`；涉及运行时读改动文件或子进程的测试须显式传入文件路径），并根据改动运行相应的类型检查或 lint。此阶段无需运行全量测试套件。
 
-准备正式提交或合并包含代码的改动时，在最后一次代码修改后按以下顺序运行并通过完整检查。
+准备正式提交或合并包含代码的改动时，在最后一次代码修改后直接运行 `bun run check:all`，或按以下顺序运行并通过完整检查。
 
 pre-commit hook 只跑 `lint-staged`（仅暂存文件的 lint），不保证项目级完整性。
 
 1. `bun run lint:all --fix` — 先修复格式或 lint；若改动文件，继续后续所有检查
-2. `bun run build`
-3. `bun run test`（全量隔离测试；不要只跑目标文件）
-4. `bun run typecheck`
+2. `bun run build`（涉及桌面端或共享代码时一并运行 `bun run build:desktop`）
+3. `bun run test:full`（全量隔离测试，覆盖 `tests`、`desktop/tests`、`plugin`；不要只跑目标文件）
+4. `bun run typecheck:all`
 5. `bun run lint:all` — 确认修复后零 lint 错误
 
-任何一步失败，必须修复后从受影响检查重新运行；**不要用 `--no-verify` 跳过**。目标测试可用于定位，但不能替代全量 `bun run test`。
+任何一步失败，必须修复后从受影响检查重新运行；**不要用 `--no-verify` 跳过**。目标测试可用于定位，但不能替代全量 `bun run test:full`。
 
 补充要求：
 
 - 测试文件以 `*.test.ts` 命名，放在 `tests/` 或 `desktop/tests/`，与受影响的包对应。
-- 汇报测试时只给结果摘要、相关失败与变更代码覆盖率，不要把完整测试输出整段贴进对话。
+- 所有测试入口均须通过 `bun run test:isolated-env`（`bun run test` / `bun run test:changed` / `bun run test:full`）；`tests/setup.ts` 会拒绝缺少隔离环境的裸测试调用。
+- 运行测试时可将 stdout/stderr 重定向到临时日志文件；汇报测试时只给结果摘要、相关失败与变更代码覆盖率，不要把完整测试输出整段贴进对话。
 - 纯文档改动：核对引用的路径/命令并检查 diff 即可，无需运行应用测试。
 
 ## Commit 规范
 
 - Conventional Commit 前缀：`feat:`、`fix:`、`chore:`、`refactor:` 等。
 - subject 简短祈使句，如 `feat: support custom provider auth flow`。
-- PR 须含清晰摘要、关联 issue、测试证据（`bun test`、targeted tests、lint/typecheck）；desktop 或 UI 变更附截图。
+- PR 须含清晰摘要、关联 issue、测试证据（`bun run test:full`、targeted `bun run test`、lint/typecheck）；desktop 或 UI 变更附截图。
 
 ## 安全
 
@@ -65,7 +72,7 @@ pre-commit hook 只跑 `lint-staged`（仅暂存文件的 lint），不保证项
 
 ## 测试覆盖要求
 
-变更代码应达到至少 85% 单元测试覆盖率；覆盖请求翻译、provider 行为、auth、config、流式边界等受影响模块。
+变更代码应达到至少 85% 单元测试覆盖率；通过 `bun run test:isolated-env test --isolate --coverage <test-files>` 检查变更代码覆盖率，覆盖请求翻译、provider 行为、auth、config、流式边界等受影响模块。
 
 常用启动标志：
 
@@ -136,6 +143,9 @@ pre-commit hook 只跑 `lint-staged`（仅暂存文件的 lint），不保证项
 - `router/AGENTS.md` - 多实例调遣之器之内里：session-sticky、least-loaded、dashboard、start.sh
 - `plugin/claude/AGENTS.md` - Claude Code plugin / marketplace 与 `__SUBAGENT_MARKER__`
 - `openspec/AGENTS.md` - proposal、delta spec、validate / archive 工作流
+- `docs/agents/issue-tracker.md` - 发布规格、发布工单与查询阻塞关系（`.scratch/<feature-slug>/` 本地 Markdown 文件）
+- `docs/agents/triage-labels.md` - 设置工单状态（默认状态名称）
+- `docs/agents/domain.md` - 领域名称与设计决定（根目录单一领域文档结构）
 
 ## 任务入口建议
 

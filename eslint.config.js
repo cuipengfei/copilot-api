@@ -84,4 +84,8 @@ export default defineConfig(
       ],
     },
   },
+  {
+    files: [".agents/skills/**/*.mjs"],
+    ...tseslint.configs.disableTypeChecked,
+  },
 )

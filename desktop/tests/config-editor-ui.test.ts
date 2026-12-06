@@ -366,6 +366,76 @@ describe('Desktop config editor', () => {
     ).toBeUndefined()
   })
 
+  test('saves the strategy for distinct model targets through the shared configuration draft', async () => {
+    documentFixture.content = JSON.stringify({
+      modelMappings: { 'alias.model': 'custom/one' },
+    })
+    await render(true)
+    const panel = container.querySelector('#config-panel-form section')!
+    const target = panel.querySelectorAll('input')[1]
+    const select = () => panel.querySelector<HTMLSelectElement>('select')
+    expect(select()).toBeNull()
+    await change(target, 'custom/one, custom/one')
+    expect(select()).toBeNull()
+    await change(target, 'custom/one, custom/two')
+    expect(select()?.value).toBe('failover')
+    await act(async () => {
+      select()!.value = 'session-balanced'
+      select()!.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    await click('JSON')
+    await reveal()
+    const expected = {
+      modelMappings: { 'alias.model': ['custom/one', 'custom/two'] },
+      modelMappingStrategies: { 'alias.model': 'session-balanced' },
+    }
+    expect(JSON.parse(jsonEditor().value)).toEqual(expected)
+    await click('Visual')
+    await click('Save and apply')
+    expect(JSON.parse(save.mock.calls[0][0].content)).toEqual(expected)
+    expect(select()?.value).toBe('session-balanced')
+
+    await act(async () => {
+      select()!.value = 'failover'
+      select()!.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    await click('Save and apply')
+    expect(JSON.parse(save.mock.calls[1][0].content)).toEqual({
+      modelMappings: expected.modelMappings,
+    })
+  })
+
+  test('moves and removes mapped strategies with their rows and resets the mapping group', async () => {
+    documentFixture.content = JSON.stringify({
+      modelMappings: { 'alias.v1': ['custom/one', 'custom/two'] },
+      modelMappingStrategies: {
+        'alias.v1': 'session-balanced',
+        future: 'failover',
+      },
+    })
+    await render()
+    const panel = container.querySelector('#config-panel-form section')!
+    expect(panel.querySelector('select')?.value).toBe('session-balanced')
+    await change(panel.querySelector('input')!, 'alias.v2')
+    await click('Save configuration')
+    expect(JSON.parse(save.mock.calls[0][0].content)).toEqual({
+      modelMappings: { 'alias.v2': ['custom/one', 'custom/two'] },
+      modelMappingStrategies: {
+        'alias.v2': 'session-balanced',
+        future: 'failover',
+      },
+    })
+    await click('Remove')
+    await click('Save configuration')
+    expect(JSON.parse(save.mock.calls[1][0].content)).toEqual({
+      modelMappings: {},
+      modelMappingStrategies: { future: 'failover' },
+    })
+    await click('Reset group to defaults')
+    await click('Save configuration')
+    expect(JSON.parse(save.mock.calls[2][0].content)).toEqual({})
+  })
+
   test('maps all Codex models into the shared draft and preserves unrelated mappings', async () => {
     documentFixture.content = JSON.stringify({
       future: { keep: true },
@@ -1202,5 +1272,123 @@ describe('Desktop config editor', () => {
       'Could not save the configuration',
     )
     expect(container.textContent).not.toContain('test-internal-detail')
+  })
+
+  test('keeps corrupt JSON files in JSON repair mode when re-entering unchanged', async () => {
+    documentFixture.content = '{"anthropicApiKey":"test-broken-key",'
+    await render()
+    expect(button('JSON').getAttribute('aria-selected')).toBe('true')
+    expect(button('Visual').disabled).toBe(true)
+    expect(
+      container.querySelector('#config-panel-json')?.hasAttribute('hidden'),
+    ).toBe(false)
+    expect(
+      container.querySelector('#config-panel-form')?.hasAttribute('hidden'),
+    ).toBe(true)
+
+    await render(false, false)
+    await render(false, true)
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(button('JSON').getAttribute('aria-selected')).toBe('true')
+    expect(button('Visual').disabled).toBe(true)
+    expect(
+      container.querySelector('#config-panel-json')?.hasAttribute('hidden'),
+    ).toBe(false)
+    expect(
+      container.querySelector('#config-panel-form')?.hasAttribute('hidden'),
+    ).toBe(true)
+  })
+
+  test('does not let an in-flight silent refresh overwrite edits made after re-entering', async () => {
+    await render()
+    await click('Request settings')
+    expect(field('useMessagesApi').checked).toBe(true)
+
+    await render(false, false)
+    const pending = Promise.withResolvers<AppConfigDocument>()
+    read.mockImplementationOnce(() => pending.promise)
+    await render(false, true)
+
+    await click('Request settings')
+    await act(async () => field('useMessagesApi').click())
+    expect(field('useMessagesApi').checked).toBe(false)
+
+    await act(async () =>
+      pending.resolve({
+        ...documentFixture,
+        revision: 'external-revision',
+        content: JSON.stringify({
+          useMessagesApi: true,
+          future: { external: true },
+        }),
+      }),
+    )
+
+    expect(field('useMessagesApi').checked).toBe(false)
+    expect(button('Save configuration').disabled).toBe(false)
+  })
+
+  test('skips unnecessary state updates on unchanged silent re-entry and supersedes stale refreshes on reload', async () => {
+    await render()
+    await render(false, false)
+    await render(false, true)
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(button('Visual').getAttribute('aria-selected')).toBe('true')
+
+    await render(false, false)
+    const staleSilent = Promise.withResolvers<AppConfigDocument>()
+    read.mockImplementationOnce(() => staleSilent.promise)
+    await render(false, true)
+
+    read.mockResolvedValueOnce({
+      ...documentFixture,
+      revision: 'manual-reload-revision',
+      content: JSON.stringify({ useMessagesApi: false }),
+    })
+    await click('Reload')
+    await click('Request settings')
+    expect(field('useMessagesApi').checked).toBe(false)
+
+    await act(async () =>
+      staleSilent.resolve({
+        ...documentFixture,
+        revision: 'stale-revision',
+        content: JSON.stringify({ useMessagesApi: true }),
+      }),
+    )
+    expect(field('useMessagesApi').checked).toBe(false)
+  })
+
+  test('clears busy state when an automatic re-entry refresh supersedes an in-flight manual reload', async () => {
+    await render()
+    const manualReload = Promise.withResolvers<AppConfigDocument>()
+    read.mockImplementationOnce(() => manualReload.promise)
+    await click('Reload')
+    expect(button('Reload').disabled).toBe(true)
+
+    await render(false, false)
+    const silentRefresh = Promise.withResolvers<AppConfigDocument>()
+    read.mockImplementationOnce(() => silentRefresh.promise)
+    await render(false, true)
+
+    await act(async () =>
+      silentRefresh.resolve({
+        ...documentFixture,
+        revision: 'fresh-silent-revision',
+        content: JSON.stringify({ useMessagesApi: false }),
+      }),
+    )
+    await act(async () =>
+      manualReload.resolve({
+        ...documentFixture,
+        revision: 'stale-manual-revision',
+        content: JSON.stringify({ useMessagesApi: true }),
+      }),
+    )
+
+    expect(button('Reload').disabled).toBe(false)
+    await click('Request settings')
+    expect(field('useMessagesApi').disabled).toBe(false)
+    expect(field('useMessagesApi').checked).toBe(false)
   })
 })

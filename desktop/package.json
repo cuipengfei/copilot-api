@@ -1,6 +1,6 @@
 {
   "name": "copilot-api-desktop",
-  "version": "2.9.19",
+  "version": "2.10.6",
   "description": "Copilot API Desktop App",
   "author": "jeffreycao",
   "desktopName": "copilot-api.desktop",
@@ -11,6 +11,7 @@
   "scripts": {
     "dev": "node scripts/ensure-electron.mjs && electron-vite dev",
     "build": "electron-vite build",
+    "build:web": "vite build --config vite.web.config.ts",
     "build:server": "bun run --cwd .. build:desktop",
     "test": "bun run --cwd .. test desktop/tests",
     "typecheck": "tsc --noEmit -p tsconfig.node.local.json && tsc --noEmit -p tsconfig.web.json",
@@ -130,6 +131,7 @@
     "eslint-config-flat-gitignore": "^2.1.0",
     "eslint-config-prettier": "^10.1.8",
     "eslint-plugin-prettier": "^5.5.4",
+    "eslint-plugin-react-hooks": "^7.1.1",
     "eslint-plugin-unused-imports": "^4.2.0",
     "globals": "^16.3.0",
     "prettier": "^3.6.2",

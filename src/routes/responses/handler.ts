@@ -6,7 +6,7 @@ import type { SubagentMarker } from "~/lib/http/subagent"
 
 import {
   isResponsesApiWebSearchEnabled as isConfiguredResponsesApiWebSearchEnabled,
-  resolveMappedModel,
+  resolveMappedModelTargets,
 } from "~/lib/config"
 import {
   createHandlerLogger,
@@ -43,12 +43,21 @@ import {
   isResponsesStream,
 } from "~/lib/utils"
 import type {
+  CreateResponsesReturn,
   ResponsesPayload,
   ResponsesResult,
+  ResponsesStream,
   ResponsesTransport,
   ResponseStreamEvent,
 } from "~/lib/types/responses"
 import { createResponses as createCopilotResponses } from "~/services/copilot/create-responses"
+import { createResponsesErrorServerSentEventChunk } from "~/services/responses-websocket-helpers"
+import {
+  executeWithModelTargetFailover,
+  peekResponsesStreamForFailover,
+  withUpstreamResponseHeaders,
+} from "~/services/upstream-failover"
+import { buildForwardedProviderResponseHeaders } from "~/routes/provider/utils"
 
 import { handleResponsesViaMessages } from "./messages-handler"
 import { handleResponsesViaChatCompletions } from "./chat-handler"
@@ -71,15 +80,19 @@ import {
   applyDefaultReasoningSummary,
   applyResponsesApiContextManagement,
   compactInputByLatestCompaction,
+  countInputImages,
   filterReasoningForTransport,
   getResponsesTransportForModel,
   getResponsesRequestOptions,
+  hasTerminalCompactionTrigger,
   normalizeGuardianAgentMessages,
   normalizeInputImageDetails,
+  normalizeResponsesReasoningContext,
   normalizeResponsesReasoningEffort,
   replayMessagesCompactionForResponses,
   sanitizeOversizedInputImages,
   sanitizeUnsupportedInputFields,
+  RESPONSES_ENDPOINT,
 } from "./utils"
 import consola from "consola"
 
@@ -89,14 +102,39 @@ export const responsesHandlerDependencies = {
   createResponses: createCopilotResponses,
   findEndpointModel,
   isResponsesApiWebSearchEnabled: isConfiguredResponsesApiWebSearchEnabled,
-  resolveMappedModel,
+  resolveMappedModelTargets,
 }
 
 export const handleResponses = async (c: Context) => {
-  const payload = await c.req.json<ResponsesPayload>()
-  setPluginRequestModel(payload.model)
-  const requestedModel = payload.model
-  payload.model = responsesHandlerDependencies.resolveMappedModel(payload.model)
+  const originalPayload = await c.req.json<ResponsesPayload>()
+  setPluginRequestModel(originalPayload.model)
+  const requestedModel = originalPayload.model
+  const targets =
+    responsesHandlerDependencies.resolveMappedModelTargets(requestedModel)
+  const hasFallbackTargets = targets.length > 1
+  const { response } = await executeWithModelTargetFailover({
+    requestedModel,
+    targets,
+    clientSignal: c.req.raw.signal,
+    execute: (targetModel) =>
+      handleResponsesForTarget(
+        c,
+        hasFallbackTargets ?
+          { ...structuredClone(originalPayload), model: targetModel }
+        : { ...originalPayload, model: targetModel },
+        requestedModel,
+        hasFallbackTargets,
+      ),
+  })
+  return response
+}
+
+const handleResponsesForTarget = async (
+  c: Context,
+  payload: ResponsesPayload,
+  requestedModel: string,
+  hasFallbackTargets = false,
+): Promise<Response> => {
   if (payload.model !== requestedModel) {
     consola.debug(
       `Resolved model mapping: ${requestedModel} -> ${payload.model}`,
@@ -109,11 +147,16 @@ export const handleResponses = async (c: Context) => {
   )
   if (providerModelAlias) {
     payload.model = providerModelAlias.model
-    return await handleProviderResponsesForProvider(c, {
+    const response = await handleProviderResponsesForProvider(c, {
       payload,
       provider: providerModelAlias.provider,
       publicModel: requestedModel,
     })
+    return withUpstreamResponseHeaders(
+      response,
+      providerModelAlias.provider,
+      payload.model,
+    )
   }
 
   const taskTitleModel = getCodexTaskTitleModel(
@@ -172,13 +215,18 @@ export const handleResponses = async (c: Context) => {
       responsesTransport,
     })
   ) {
-    return await handleResponsesViaChatCompletions(c, {
+    const chatResponse = await handleResponsesViaChatCompletions(c, {
       clientSignal: c.req.raw.signal,
       payload,
       subagentMarker,
       requestId,
       sessionId: fallbackSessionId,
     })
+    return withUpstreamResponseHeaders(
+      chatResponse,
+      "github-copilot",
+      payload.model,
+    )
   }
 
   const useMessagesFallback = shouldFallbackToMessages(
@@ -189,7 +237,7 @@ export const handleResponses = async (c: Context) => {
   )
   if (useMessagesFallback) {
     filterReasoningForTransport(payload, true)
-    return await handleResponsesViaMessages(c, {
+    const messagesResponse = await handleResponsesViaMessages(c, {
       payload,
       publicModel,
       targetModel: payload.model,
@@ -197,6 +245,11 @@ export const handleResponses = async (c: Context) => {
       requestId,
       sessionId: fallbackSessionId,
     })
+    return withUpstreamResponseHeaders(
+      messagesResponse,
+      "github-copilot",
+      payload.model,
+    )
   }
 
   if (!responsesTransport) {
@@ -213,12 +266,12 @@ export const handleResponses = async (c: Context) => {
   }
 
   filterReasoningForTransport(payload, false)
-
-  const recordUsage = createCopilotTokenUsageRecorder({
-    endpoint: "responses",
-    fallbackSessionId,
-    model: payload.model,
-  })
+  const normalizedReasoningContext = normalizeResponsesReasoningContext(payload)
+  if (normalizedReasoningContext) {
+    logger.debug(
+      `Normalized reasoning context from ${normalizedReasoningContext.from} to ${normalizedReasoningContext.to} for model ${payload.model}`,
+    )
+  }
 
   const normalizedAgentMessageCount = normalizeGuardianAgentMessages(payload)
   if (normalizedAgentMessageCount > 0) {
@@ -283,45 +336,105 @@ export const handleResponses = async (c: Context) => {
   // any explicit client-provided reasoning.summary.
   applyDefaultReasoningSummary(payload)
 
-  const { vision, initiator: inferredInitiator } =
-    getResponsesRequestOptions(payload)
-  const initiator = subagentMarker ? "agent" : inferredInitiator
+  const imageLimitMessage = getInputImageLimitMessage(payload)
+  let response: CreateResponsesReturn
+  if (imageLimitMessage) {
+    logger.warn(
+      `Rejected Copilot Responses request locally (context_length_exceeded): ${imageLimitMessage}`,
+    )
+    if (!isStreamingRequested(payload)) {
+      return c.json(
+        {
+          error: {
+            code: "context_length_exceeded",
+            message: imageLimitMessage,
+            param: "input",
+            type: "invalid_request_error",
+          },
+        },
+        400,
+      )
+    }
+    response = streamContextLengthExceeded(imageLimitMessage)
+  } else {
+    const { vision, initiator: inferredInitiator } =
+      getResponsesRequestOptions(payload)
+    const initiator = subagentMarker ? "agent" : inferredInitiator
 
-  const reasoningReplayIdentity = getReasoningReplayIdentity(
-    c.req.raw.headers,
-    payload.prompt_cache_key,
-  )
+    const reasoningReplayIdentity = getReasoningReplayIdentity(
+      c.req.raw.headers,
+      payload.prompt_cache_key,
+    )
 
-  const responseOptions = {
-    vision,
-    initiator,
-    subagentMarker,
-    requestId,
-    sessionId: fallbackSessionId,
-    clientSignal: c.req.raw.signal,
-    transport: responsesTransport,
-    reasoningReplayIdentity,
+    const responseOptions = {
+      vision,
+      initiator,
+      subagentMarker,
+      requestId,
+      sessionId: fallbackSessionId,
+      clientSignal: c.req.raw.signal,
+      transport: responsesTransport,
+      reasoningReplayIdentity,
+      allowCompactionHttpFallback:
+        selectedModel?.supported_endpoints?.includes(RESPONSES_ENDPOINT)
+        && hasTerminalCompactionTrigger(payload),
+    }
+
+    response = await responsesHandlerDependencies
+      .createResponses(payload, responseOptions)
+      .catch((error: unknown) =>
+        retryResponsesWithoutImages({
+          error,
+          payload,
+          retry: () =>
+            responsesHandlerDependencies.createResponses(payload, {
+              ...responseOptions,
+              vision: getResponsesRequestOptions(payload).vision,
+            }),
+        }),
+      )
   }
 
-  const response = await responsesHandlerDependencies
-    .createResponses(payload, responseOptions)
-    .catch((error: unknown) =>
-      retryResponsesWithoutImages({
-        error,
-        payload,
-        retry: () =>
-          responsesHandlerDependencies.createResponses(payload, {
-            ...responseOptions,
-            vision: getResponsesRequestOptions(payload).vision,
-          }),
-      }),
+  const recordUsage =
+    imageLimitMessage ? undefined : (
+      createCopilotTokenUsageRecorder({
+        endpoint: "responses",
+        fallbackSessionId,
+        model: payload.model,
+      })
     )
 
   if (isStreamingRequested(payload) && isResponsesStream(response)) {
     logger.debug("Forwarding native Responses stream")
     const sourceHeaders = getAttachedResponseHeaders(response)
+    const shouldPeekEarlyWebSocketError =
+      !imageLimitMessage
+      && hasFallbackTargets
+      && responsesTransport === "websocket"
+    const prepared =
+      shouldPeekEarlyWebSocketError ?
+        await peekResponsesStreamForFailover(response)
+      : { stream: response }
+    if ("error" in prepared) {
+      const { error } = prepared
+      const headers = buildForwardedProviderResponseHeaders(error.headers)
+      headers.set("content-type", "application/json; charset=UTF-8")
+      return new Response(
+        JSON.stringify({
+          error: {
+            message: error.message,
+            ...error.error,
+          },
+        }),
+        {
+          status: error.statusCode,
+          headers,
+        },
+      )
+    }
+
     applyForwardableResponseHeaders(c, sourceHeaders)
-    return streamSSE(c, async (stream) => {
+    const streamResponse = streamSSE(c, async (stream) => {
       const idTracker = createStreamIdTracker()
       let chunkCount = 0
       let terminalEventType: ResponseStreamEvent["type"] | undefined
@@ -331,7 +444,7 @@ export const handleResponses = async (c: Context) => {
       const terminalTracker = createResponsesStreamTerminalTracker(publicModel)
       let usage: UsageTokens = {}
       let copilotUsage: CopilotUsageTokens = {}
-      const iterator = response[Symbol.asyncIterator]()
+      const iterator = prepared.stream[Symbol.asyncIterator]()
 
       try {
         while (true) {
@@ -415,15 +528,17 @@ export const handleResponses = async (c: Context) => {
           terminalTracker.observeLocalFailure(err)
         } finally {
           try {
-            recordUsage(usage, copilotUsage)
+            recordUsage?.(usage, copilotUsage)
             const failure =
               terminalForwarded ? null : (
                 terminalTracker.finalize(idTracker.responseId)
               )
             if (failure && (await writeSSEIfConnected(stream, failure.sse))) {
-              logger.warn(
-                `Responses stream ended without a terminal event; sent response.failed (${failure.code}: ${failure.message})`,
-              )
+              if (!imageLimitMessage) {
+                logger.warn(
+                  `Responses stream ended without a terminal event; sent response.failed (${failure.code}: ${failure.message})`,
+                )
+              }
               writeStreamLog(
                 { model: payload.model, chunks: chunkCount, done: false },
                 true,
@@ -453,6 +568,11 @@ export const handleResponses = async (c: Context) => {
         }
       }
     })
+    return withUpstreamResponseHeaders(
+      streamResponse,
+      "github-copilot",
+      payload.model,
+    )
   }
 
   debugJsonTail(logger, "Forwarding native Responses result:", {
@@ -460,7 +580,7 @@ export const handleResponses = async (c: Context) => {
     tailLength: 400,
   })
   const result = response as ResponsesResult
-  recordUsage(
+  recordUsage?.(
     {
       ...normalizeResponsesUsage(result.usage),
       total_nano_aiu: normalizeOptionalToken(
@@ -476,11 +596,44 @@ export const handleResponses = async (c: Context) => {
       chunks: 0,
     })
   }
-  return jsonWithForwardedHeaders(result, getAttachedResponseHeaders(response))
+  return withUpstreamResponseHeaders(
+    jsonWithForwardedHeaders(result, getAttachedResponseHeaders(response)),
+    "github-copilot",
+    payload.model,
+  )
 }
 
 const isStreamingRequested = (payload: ResponsesPayload): boolean =>
   Boolean(payload.stream)
+
+// Some Copilot models reject requests above 50 images, counting earlier turns.
+// Reporting a full context earlier makes clients such as Codex compact, and
+// compaction requests pass so the images they carry still fit.
+const INPUT_IMAGE_SOFT_LIMIT = 45
+
+const getInputImageLimitMessage = (
+  payload: ResponsesPayload,
+): string | undefined => {
+  const imageCount = countInputImages(payload)
+  if (
+    imageCount < INPUT_IMAGE_SOFT_LIMIT
+    || hasTerminalCompactionTrigger(payload)
+  ) {
+    return undefined
+  }
+
+  return `The Responses request has ${imageCount} images, close to the 50-image limit of some GitHub Copilot models. Compact the conversation or start a new one.`
+}
+
+const streamContextLengthExceeded = async function* (
+  message: string,
+): ResponsesStream {
+  await Promise.resolve()
+  yield createResponsesErrorServerSentEventChunk(
+    message,
+    "context_length_exceeded",
+  )
+}
 
 const shouldFallbackToMessages = (
   c: Context,

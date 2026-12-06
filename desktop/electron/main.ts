@@ -104,10 +104,25 @@ applyElectronProxyCommandLine(getEffectiveProxySettings(initialSettings))
 app.commandLine.appendSwitch('disable-quic')
 bindElectronFetch()
 
-function resolveNativeBackgroundColor(theme: ThemePreference): string {
-  if (theme === 'dark') return '#0a0a0c'
-  if (theme === 'light') return '#fafafa'
+let savedTheme: ThemePreference = initialSettings.theme
+
+function resolveNativeThemeSource(
+  theme: ThemePreference,
+): 'system' | 'light' | 'dark' {
+  return theme === 'auto' ? 'system' : theme
+}
+
+function resolveNativeBackgroundColor(): string {
   return nativeTheme.shouldUseDarkColors ? '#0a0a0c' : '#fafafa'
+}
+
+function applyNativeTheme(theme: ThemePreference): boolean {
+  const nextSource = resolveNativeThemeSource(theme)
+  if (nativeTheme.themeSource !== nextSource) {
+    nativeTheme.themeSource = nextSource
+  }
+  getLiveMainWindow()?.setBackgroundColor(resolveNativeBackgroundColor())
+  return nativeTheme.shouldUseDarkColors
 }
 
 function resolveTitleBarOptions(): Electron.BaseWindowConstructorOptions {
@@ -303,7 +318,7 @@ function createWindow(startHidden = false): BrowserWindow {
     },
     ...resolveTitleBarOptions(),
     icon: process.platform === 'darwin' ? undefined : getWindowIconPath(),
-    backgroundColor: resolveNativeBackgroundColor(initialSettings.theme),
+    backgroundColor: resolveNativeBackgroundColor(),
     show: false,
   })
 
@@ -345,6 +360,12 @@ function createWindow(startHidden = false): BrowserWindow {
     }
   })
 
+  win.webContents.on('did-start-navigation', (details) => {
+    if (details.isMainFrame && !details.isSameDocument) {
+      applyNativeTheme(savedTheme)
+    }
+  })
+
   win.on('close', async (e) => {
     // Allow the close event to proceed when quitting from the menu or system.
     if (quitLifecycle.isQuitting()) return
@@ -382,6 +403,11 @@ async function initializeApplication(): Promise<void> {
   const { registerIpcHandlers, readSettings, onStatusChange, onLog } =
     await getRuntimeDependencies()
   const settings = await readSettings()
+  savedTheme = settings.theme
+  nativeTheme.themeSource = resolveNativeThemeSource(savedTheme)
+  nativeTheme.on('updated', () => {
+    getLiveMainWindow()?.setBackgroundColor(resolveNativeBackgroundColor())
+  })
   await applyElectronProxy(getEffectiveProxySettings(settings))
 
   const macUpdater =
@@ -486,13 +512,11 @@ async function initializeApplication(): Promise<void> {
       }
       await applyElectronProxy(getEffectiveProxySettings(settings))
     },
+    onPreviewTheme: applyNativeTheme,
     onSettingsChange: async (settings, prevSettings) => {
       const liveWindow = getLiveMainWindow()
-      if (settings.theme !== prevSettings.theme && liveWindow) {
-        liveWindow.setBackgroundColor(
-          resolveNativeBackgroundColor(settings.theme),
-        )
-      }
+      savedTheme = settings.theme
+      applyNativeTheme(savedTheme)
 
       if (settings.minimizeToTray) {
         await createTray()

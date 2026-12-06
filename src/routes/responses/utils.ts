@@ -19,6 +19,7 @@ import {
   isContextManagementEnabledForResponses as isConfiguredContextManagementEnabledForResponses,
   isGpt56OrAbove,
   isResponsesApiWebSocketEnabled as isConfiguredResponsesApiWebSocketEnabled,
+  supportsAllTurnsReasoningContext,
 } from "~/lib/config"
 import {
   resolveSupportedReasoningEffort,
@@ -63,6 +64,21 @@ export const applyDefaultReasoningSummary = (
   if (payload.reasoning?.effort && payload.reasoning.summary === undefined) {
     payload.reasoning.summary = "auto"
   }
+}
+
+export const normalizeResponsesReasoningContext = (
+  payload: ResponsesPayload,
+): { from: "all_turns"; to: "auto" } | undefined => {
+  if (payload.reasoning?.context !== "all_turns") {
+    return undefined
+  }
+
+  if (supportsAllTurnsReasoningContext(payload.model)) {
+    return undefined
+  }
+
+  payload.reasoning.context = "auto"
+  return { from: "all_turns", to: "auto" }
 }
 
 export const responsesUtilsDependencies = {
@@ -269,6 +285,9 @@ export const normalizeInputImageDetails = (
 
   return normalizedCount
 }
+
+export const countInputImages = (payload: ResponsesPayload): number =>
+  Array.isArray(payload.input) ? collectInputImages(payload.input).length : 0
 
 interface InputImageDataUrl {
   decodedBytes: number
@@ -524,7 +543,9 @@ const isContextManagementEnabledForSource = (
   return responsesUtilsDependencies.isContextManagementEnabledForResponses()
 }
 
-const hasTerminalCompactionTrigger = (payload: ResponsesPayload): boolean => {
+export const hasTerminalCompactionTrigger = (
+  payload: ResponsesPayload,
+): boolean => {
   const { input } = payload
   if (!Array.isArray(input) || input.length === 0) {
     return false

@@ -14,7 +14,7 @@ import {
   serializeChatCompletionFailureLog,
 } from "~/lib/http/chat-completions-stream"
 import { requestContext } from "~/lib/http/request-context"
-import { resolveMappedModel } from "~/lib/config"
+import { resolveMappedModelTargets } from "~/lib/config"
 import { recordChatCompletionFirstToken } from "~/lib/http/first-token"
 import {
   colorizeModel,
@@ -47,17 +47,23 @@ import {
   isAsyncIterable,
   isNullish,
 } from "~/lib/utils"
+import { normalizeToolSchema } from "~/routes/messages/completions-translation"
 import { handleProviderChatCompletionsForProvider } from "~/routes/provider/chat-completions/handler"
 import type {
   ChatCompletionChunk,
   ChatCompletionErrorResponse,
   ChatCompletionResponse,
   ChatCompletionsPayload,
+  Tool,
 } from "~/lib/types/chat-completions"
 import {
   createChatCompletions,
   resolveChatCompletionsReasoningEffort,
 } from "~/services/copilot/create-chat-completions"
+import {
+  executeWithModelTargetFailover,
+  withUpstreamResponseHeaders,
+} from "~/services/upstream-failover"
 
 const logger = createHandlerLogger("chat-completions-handler")
 
@@ -129,8 +135,12 @@ const normalizeGptMaxTokens = (payload: ChatCompletionsPayload): void => {
 const prepareChatCompletionsPayload = (
   inputPayload: ChatCompletionsPayload,
 ): ChatCompletionsPayload => {
-  const selectedModel = findEndpointModel(inputPayload.model)
   let payload = inputPayload
+  if (Array.isArray(payload.tools)) {
+    payload.tools = payload.tools.map(normalizeToolParameters)
+  }
+
+  const selectedModel = findEndpointModel(payload.model)
   payload.model = selectedModel?.id ?? payload.model
 
   if (
@@ -368,10 +378,32 @@ const streamChatCompletions = (
 }
 
 export async function handleCompletion(c: Context) {
-  let payload = await c.req.json<ChatCompletionsPayload>()
-  setPluginRequestModel(payload.model)
-  const requestedModel = payload.model
-  payload.model = resolveMappedModel(payload.model)
+  const originalPayload = await c.req.json<ChatCompletionsPayload>()
+  setPluginRequestModel(originalPayload.model)
+  const requestedModel = originalPayload.model
+  const targets = resolveMappedModelTargets(requestedModel)
+  const { response } = await executeWithModelTargetFailover({
+    requestedModel,
+    targets,
+    clientSignal: c.req.raw.signal,
+    execute: (targetModel) =>
+      handleCompletionForTarget(
+        c,
+        targets.length > 1 ?
+          { ...structuredClone(originalPayload), model: targetModel }
+        : { ...originalPayload, model: targetModel },
+        requestedModel,
+      ),
+  })
+  return response
+}
+
+async function handleCompletionForTarget(
+  c: Context,
+  initialPayload: ChatCompletionsPayload,
+  requestedModel: string,
+): Promise<Response> {
+  let payload = initialPayload
   if (payload.model !== requestedModel) {
     consola.debug(
       `Resolved model mapping: ${requestedModel} -> ${payload.model}`,
@@ -383,10 +415,15 @@ export async function handleCompletion(c: Context) {
   )
   if (providerModelAlias) {
     payload.model = providerModelAlias.model
-    return await handleProviderChatCompletionsForProvider(c, {
+    const response = await handleProviderChatCompletionsForProvider(c, {
       payload,
       provider: providerModelAlias.provider,
     })
+    return withUpstreamResponseHeaders(
+      response,
+      providerModelAlias.provider,
+      payload.model,
+    )
   }
 
   payload = prepareChatCompletionsPayload(payload)
@@ -397,12 +434,6 @@ export async function handleCompletion(c: Context) {
 
   const sessionId = getUUID(requestId)
   logger.debug("Extracted session ID:", sessionId)
-  const recordUsage = createCopilotTokenUsageRecorder({
-    endpoint: "chat_completions",
-    fallbackSessionId: sessionId,
-    model: payload.model,
-  })
-
   logIncomingChatRequest(payload)
 
   const drainAbort = new AbortController()
@@ -414,6 +445,11 @@ export async function handleCompletion(c: Context) {
       requestId,
       sessionId,
     })
+  const recordUsage = createCopilotTokenUsageRecorder({
+    endpoint: "chat_completions",
+    fallbackSessionId: sessionId,
+    model: payload.model,
+  })
   const sourceHeaders = getAttachedResponseHeaders(response)
   const logContext = buildChatCompletionLogContext({
     model: payload.model,
@@ -422,22 +458,56 @@ export async function handleCompletion(c: Context) {
   })
 
   if (!isAsyncIterable(response)) {
-    return handleNonStreamingCompletion(
-      {
-        logContext,
-        sourceHeaders,
-        clientAborted: c.req.raw.signal.aborted,
-        recordUsage,
-      },
-      response,
+    return withUpstreamResponseHeaders(
+      handleNonStreamingCompletion(
+        {
+          logContext,
+          sourceHeaders,
+          clientAborted: c.req.raw.signal.aborted,
+          recordUsage,
+        },
+        response,
+      ),
+      "github-copilot",
+      payload.model,
     )
   }
 
-  return streamChatCompletions(c, {
+  const streamResponse = streamChatCompletions(c, {
     response,
     sourceHeaders,
     logContext,
     drainAbort,
     recordUsage,
   })
+  return withUpstreamResponseHeaders(
+    streamResponse,
+    "github-copilot",
+    payload.model,
+  )
+}
+// Copilot's Gemini models reject `type: "object"` tool schemas without
+// `properties`, which OpenAI clients may send for argument-less tools.
+// Request bodies are not validated, so tools without an object `parameters`
+// schema (including malformed entries) are forwarded unchanged.
+const normalizeToolParameters = (tool: Tool): Tool => {
+  const value: unknown = tool
+  if (
+    !isRecord(value)
+    || !isRecord(value.function)
+    || !isRecord(value.function.parameters)
+  ) {
+    return tool
+  }
+  return {
+    ...tool,
+    function: {
+      ...tool.function,
+      parameters: normalizeToolSchema(value.function.parameters),
+    },
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
 }

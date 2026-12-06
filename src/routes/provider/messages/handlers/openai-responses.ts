@@ -15,9 +15,14 @@ import { logCodexRateLimitsEvent } from "~/lib/providers/codex-rate-limit"
 
 import { HTTPError } from "~/lib/http/error"
 import { recordResponsesFirstToken } from "~/lib/http/first-token"
+import {
+  readResponsesStreamEvent,
+  type ResponsesStreamChunk,
+} from "~/lib/http/responses-stream-event"
 import { debugJson, debugLazy } from "~/lib/logger"
 import {
   applyForwardableResponseHeaders,
+  cloneForwardableResponseHeaders,
   getAttachedResponseHeaders,
   jsonWithForwardedHeaders,
 } from "~/lib/response-headers"
@@ -51,11 +56,18 @@ import {
   compactInputByLatestCompaction,
 } from "~/routes/responses/utils"
 import { getModels as getCodexModels } from "~/services/codex/get-models"
-import { forwardCodexResponses } from "~/services/codex/create-responses"
+import {
+  forwardCodexResponses,
+  resolveCodexResponsesTransport,
+} from "~/services/codex/create-responses"
 import { forwardProviderResponses } from "~/services/providers/provider-proxy"
 import { createResponsesHttpEventStream } from "~/services/responses-http"
 import { createResponsesSafeStream } from "~/services/responses-websocket-helpers"
-import { normalizeProviderResponsesReasoningEffort } from "~/routes/provider/utils"
+import { peekResponsesStreamForFailover } from "~/services/upstream-failover"
+import {
+  buildForwardedProviderResponseHeaders,
+  normalizeProviderResponsesReasoningEffort,
+} from "~/routes/provider/utils"
 
 import { logger } from "./log"
 import { createProviderMessagesUsageRecorder } from "./usage"
@@ -181,6 +193,8 @@ export const handleOpenAIResponsesProviderWebSearchMessages = async (
 export const handleOpenAIResponsesProviderMessages = async (
   c: Context,
   options: {
+    forwardStructuredOutput?: boolean
+    hasFallbackTargets?: boolean
     modelConfig: ModelConfig | undefined
     payload: AnthropicMessagesPayload
     provider: string
@@ -188,14 +202,26 @@ export const handleOpenAIResponsesProviderMessages = async (
     usageEndpoint?: TokenUsageEndpoint
   },
 ): Promise<Response> => {
-  const { modelConfig, payload, provider, providerConfig, usageEndpoint } =
-    options
+  const {
+    forwardStructuredOutput,
+    hasFallbackTargets,
+    modelConfig,
+    payload,
+    provider,
+    providerConfig,
+    usageEndpoint,
+  } = options
   const selectedModel =
     providerConfig.name === "codex" ?
       getCodexModels().data.find((model) => model.id === payload.model)
     : undefined
   const wantsStream = payload.stream === true
-  const responsesPayload = translateAnthropicMessagesToResponsesPayload(payload)
+  const responsesPayload = translateAnthropicMessagesToResponsesPayload(
+    payload,
+    {
+      forwardStructuredOutput,
+    },
+  )
   const normalizedMessagesReasoningEffort =
     normalizeProviderResponsesReasoningEffort(responsesPayload, providerConfig)
   if (normalizedMessagesReasoningEffort) {
@@ -225,6 +251,7 @@ export const handleOpenAIResponsesProviderMessages = async (
   })
 
   if (providerConfig.name === "codex") {
+    const codexTransport = resolveCodexResponsesTransport()
     const upstreamResponse = await forwardCodexResponses(
       responsesPayload,
       c.req.raw.headers,
@@ -235,10 +262,13 @@ export const handleOpenAIResponsesProviderMessages = async (
 
     if (isResponsesStream(upstreamResponse)) {
       if (wantsStream) {
-        return streamResponsesProviderMessages({
+        return await streamResponsesProviderMessages({
           c,
           modelConfig,
           payload,
+          peekEarlyWebSocketError: Boolean(
+            hasFallbackTargets && codexTransport === "websocket",
+          ),
           pricingCurrency: providerConfig.pricingCurrency,
           provider,
           providerConfig,
@@ -293,7 +323,7 @@ export const handleOpenAIResponsesProviderMessages = async (
   }
 
   if (responsesPayload.stream) {
-    return streamResponsesProviderMessages({
+    return await streamResponsesProviderMessages({
       c,
       modelConfig,
       payload,
@@ -321,10 +351,11 @@ export const handleOpenAIResponsesProviderMessages = async (
   })
 }
 
-export const streamResponsesProviderMessages = ({
+export const streamResponsesProviderMessages = async ({
   c,
   modelConfig,
   payload,
+  peekEarlyWebSocketError = false,
   pricingCurrency,
   provider,
   providerConfig,
@@ -335,16 +366,55 @@ export const streamResponsesProviderMessages = ({
   c: Context
   modelConfig: ModelConfig | undefined
   payload: AnthropicMessagesPayload
+  peekEarlyWebSocketError?: boolean
   pricingCurrency: string | undefined
   provider: string
   providerConfig: ResolvedProviderConfig
   sourceHeaders?: Headers | null
   upstreamResponse: ResponsesStream
   usageEndpoint?: TokenUsageEndpoint
-}): Response => {
+}): Promise<Response> => {
   logger.debug("provider.messages.responses.streaming", {
     provider,
   })
+  const prepared =
+    peekEarlyWebSocketError ?
+      await peekResponsesStreamForFailover(upstreamResponse, {
+        parseEvent: (chunk) =>
+          parseResponsesProviderStreamChunk(chunk, providerConfig),
+        forwardNonResponseEvents: false,
+      })
+    : { stream: upstreamResponse }
+  if ("error" in prepared) {
+    const { error } = prepared
+    const headers = cloneForwardableResponseHeaders(sourceHeaders)
+    for (const [name, value] of buildForwardedProviderResponseHeaders(
+      error.headers,
+    )) {
+      headers.set(name, value)
+    }
+    headers.set("content-type", "application/json; charset=UTF-8")
+    const errorType =
+      error.statusCode === 429 ? "rate_limit_error"
+      : error.statusCode === 401 ? "authentication_error"
+      : error.statusCode === 403 ? "permission_error"
+      : error.statusCode >= 500 ? "api_error"
+      : "invalid_request_error"
+    return new Response(
+      JSON.stringify({
+        type: "error",
+        error: {
+          type: errorType,
+          message: error.message,
+        },
+      }),
+      {
+        status: error.statusCode,
+        headers,
+      },
+    )
+  }
+
   applyForwardableResponseHeaders(c, sourceHeaders)
   const recordUsage = createProviderMessagesUsageRecorder(
     payload,
@@ -361,76 +431,96 @@ export const streamResponsesProviderMessages = ({
         tools: payload.tools,
       }),
     })
+    let streamErrorMessage: string | undefined
 
-    for await (const chunk of upstreamResponse) {
-      logger.debug("provider.messages.responses.raw_stream_event:", chunk.data)
-      const eventName = chunk.event
-      if (eventName === "ping") {
-        await writeSSEIfConnected(stream, {
-          event: "ping",
-          data: '{"type":"ping"}',
-        })
-        continue
-      }
-
-      if (!chunk.data || chunk.data === "[DONE]") {
-        if (chunk.data === "[DONE]") {
-          break
+    try {
+      for await (const chunk of prepared.stream) {
+        logger.debug(
+          "provider.messages.responses.raw_stream_event:",
+          chunk.data,
+        )
+        const eventName = chunk.event
+        if (eventName === "ping") {
+          await writeSSEIfConnected(stream, {
+            event: "ping",
+            data: '{"type":"ping"}',
+          })
+          continue
         }
-        continue
-      }
 
-      const parsed = parseResponsesProviderStreamChunk(
-        chunk.data,
-        providerConfig,
-      )
-      recordResponsesFirstToken(parsed)
-      if (!parsed) {
-        continue
-      }
+        if (!chunk.data || chunk.data === "[DONE]") {
+          if (chunk.data === "[DONE]") {
+            break
+          }
+          continue
+        }
 
-      if (
-        parsed.type === "response.completed"
-        || parsed.type === "response.failed"
-        || parsed.type === "response.incomplete"
-      ) {
-        usage = normalizeResponsesUsage(parsed.response.usage)
-      }
+        const parsed = parseResponsesProviderStreamChunk(chunk, providerConfig)
+        recordResponsesFirstToken(parsed)
+        if (!parsed) {
+          continue
+        }
 
-      const events = translateResponsesStreamEvent(parsed, streamState)
-      for (const event of events) {
-        const eventData = JSON.stringify(event)
-        debugLazy(logger, () => [
-          "provider.messages.responses.translated_event:",
-          eventData,
-        ])
-        await writeSSEIfConnected(stream, {
-          event: event.type,
-          data: eventData,
-        })
+        if (
+          parsed.type === "response.completed"
+          || parsed.type === "response.failed"
+          || parsed.type === "response.incomplete"
+        ) {
+          usage = normalizeResponsesUsage(parsed.response.usage)
+        }
+
+        const events = translateResponsesStreamEvent(parsed, streamState)
+        for (const event of events) {
+          const eventData = JSON.stringify(event)
+          debugLazy(logger, () => [
+            "provider.messages.responses.translated_event:",
+            eventData,
+          ])
+          await writeSSEIfConnected(stream, {
+            event: event.type,
+            data: eventData,
+          })
+        }
+      }
+    } catch (error) {
+      if (!c.req.raw.signal.aborted) {
+        streamErrorMessage =
+          error instanceof Error && error.message ?
+            error.message
+          : String(error)
+      }
+    } finally {
+      try {
+        try {
+          if (!streamState.messageCompleted && !c.req.raw.signal.aborted) {
+            const errorEvent = buildErrorEvent(
+              streamErrorMessage
+                ?? `${provider} stream ended without a completion event, retry your request.`,
+            )
+            await writeSSEIfConnected(stream, {
+              event: errorEvent.type,
+              data: JSON.stringify(errorEvent),
+            }).catch(() => undefined)
+          }
+        } finally {
+          recordUsage(usage)
+        }
+      } finally {
+        if (!stream.closed) {
+          await stream.close()
+        }
       }
     }
-
-    if (!streamState.messageCompleted) {
-      const errorEvent = buildErrorEvent(
-        `${provider} stream ended without a completion event, retry your request.`,
-      )
-      await writeSSEIfConnected(stream, {
-        event: errorEvent.type,
-        data: JSON.stringify(errorEvent),
-      })
-    }
-
-    recordUsage(usage)
   })
 }
 
 export const parseResponsesProviderStreamChunk = (
-  data: string,
+  input: string | ResponsesStreamChunk,
   providerConfig: ResolvedProviderConfig,
 ): ResponseStreamEvent | null => {
+  const chunk = typeof input === "string" ? { data: input } : input
   try {
-    const parsed = JSON.parse(data) as ResponseStreamEvent
+    const parsed = readResponsesStreamEvent(chunk)
     if (providerConfig.name === "codex") {
       logCodexRateLimitsEvent(parsed)
     }
@@ -439,7 +529,7 @@ export const parseResponsesProviderStreamChunk = (
   } catch (error) {
     logger.error("provider.messages.responses.parse_chunk_error", {
       provider: providerConfig.name,
-      data,
+      data: chunk.data,
       error,
     })
     return null

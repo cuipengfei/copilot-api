@@ -1,15 +1,19 @@
 {
   "$schema": "https://json.schemastore.org/package.json",
   "name": "@jeffreycao/copilot-api",
-  "version": "2.9.19",
-  "description": "GitHub Copilot, OpenAI Codex, OpenCode Go, and third-party AI provider gateway with OpenAI and Anthropic API compatibility.",
+  "version": "2.10.6",
+  "description": "Universal local AI gateway & desktop app for Claude Code, Codex, OpenCode, and Antigravity (AGY) — unify GitHub Copilot, Codex, xAI, Gemini & third-party providers via OpenAI, Anthropic, and Gemini APIs.",
   "keywords": [
-    "github-copilot",
-    "codex",
     "ai-gateway",
+    "desktop-app",
+    "github-copilot",
+    "claude-code",
+    "codex",
     "opencode",
+    "antigravity",
+    "openai-responses",
     "anthropic-compatible",
-    "openai-responses"
+    "gemini-api"
   ],
   "homepage": "https://github.com/caozhiyuan/copilot-api",
   "bugs": "https://github.com/caozhiyuan/copilot-api/issues",
@@ -28,9 +32,10 @@
     "pages"
   ],
   "scripts": {
-    "build": "tsdown",
+    "build": "tsdown && bun run build:web",
     "build:desktop": "tsdown --config tsdown.desktop.config.ts",
-    "check:all": "bun run lint:all --fix && bun run build && bun run build:desktop && bun run test && bun run typecheck:all && bun run lint:all",
+    "build:web": "bun run --cwd desktop build:web",
+    "check:all": "bun run lint:all --fix && bun run build && bun run build:desktop && bun run test:full && bun run typecheck:all && bun run lint:all",
     "dev": "NODE_USE_SYSTEM_CA=1 bun run --watch ./src/main.ts",
     "knip": "knip-bun",
     "lint": "eslint --cache --config eslint.config.js",
@@ -40,7 +45,10 @@
     "prepare": "simple-git-hooks",
     "release": "bumpp && bun publish --access public",
     "start": "NODE_USE_SYSTEM_CA=1 NODE_ENV=production bun run ./src/main.ts",
+    "start:web": "bun run build:web && bun run start start",
     "test": "NO_COLOR=1 bun run test:isolated-env test --isolate",
+    "test:changed": "NO_COLOR=1 bun run test:isolated-env test --isolate --parallel=2 --changed tests desktop/tests plugin",
+    "test:full": "NO_COLOR=1 bun run test:isolated-env test --isolate --parallel=4 --path-ignore-patterns= tests desktop/tests plugin",
     "test:isolated-env": "isolated_env() ( dir=$(mktemp -d /tmp/copilot-api-isolated.XXXXXX) && trap 'rm -rf -- \"$dir\"' EXIT && mkdir -p \"$dir/home\" \"$dir/cache\" && HOME=\"$dir/home\" XDG_CACHE_HOME=\"$dir/cache\" COPILOT_API_TEST_HOME=\"$dir/home\" COPILOT_API_SQLITE_DB_PATH=:memory: COPILOT_API_HOME=\"$dir/home\" COPILOT_API_LOG_DIR=\"$dir/log\" bun \"$@\" ); isolated_env",
     "typecheck": "tsc",
     "typecheck:all": "bun run typecheck && bun run --cwd desktop typecheck",

@@ -13,6 +13,7 @@ import {
   type ChatCompletionFailure,
 } from "~/lib/http/chat-completions-stream"
 import { getRawProviderConfig } from "~/lib/config"
+import { HTTPError } from "~/lib/http/error"
 import {
   recordAnthropicFirstToken,
   recordChatCompletionFirstToken,
@@ -26,7 +27,6 @@ import {
   getAttachedPremiumInfo,
   writeStreamLog,
 } from "~/lib/logger"
-import { getProviderModelPdfSupport } from "~/lib/catalog/model-pdf-support"
 import { getReasoningReplayIdentity } from "~/lib/reasoning-replay"
 import { writeSSEIfConnected } from "~/lib/http/sse"
 import { resolveResponsesToolSearchName } from "~/lib/cli/tool-search"
@@ -47,7 +47,7 @@ import {
   type TokenUsageEndpoint,
   type UsageTokens,
 } from "~/lib/token-usage"
-import { isAsyncIterable } from "~/lib/utils"
+import { isAsyncIterable, isResponsesStream } from "~/lib/utils"
 import {
   buildErrorEvent,
   createResponsesStreamState,
@@ -77,9 +77,11 @@ import {
   applyCopilotContextCache,
   isCopilotGeminiModel,
 } from "~/services/copilot/context-cache"
+import { isCodexUserAgent } from "~/routes/models/codex-models"
 import { createChatCompletions as createCopilotChatCompletions } from "~/services/copilot/create-chat-completions"
 import { createMessages as createCopilotMessages } from "~/services/copilot/create-messages"
 import { createResponses as createCopilotResponses } from "~/services/copilot/create-responses"
+import { peekResponsesStreamForFailover } from "~/services/upstream-failover"
 
 import {
   type AnthropicMessagesPayload,
@@ -126,6 +128,7 @@ export const messagesApiFlowDependencies = {
   createChatCompletions: createCopilotChatCompletions,
   createMessages: createCopilotMessages,
   createResponses: createCopilotResponses,
+  getRawProviderConfig,
 }
 
 export interface FlowBaseOptions {
@@ -134,6 +137,7 @@ export interface FlowBaseOptions {
   requestId: string
   sessionId?: string
   compactType?: CompactType
+  forwardStructuredOutput?: boolean
   usageEndpoint?: TokenUsageEndpoint
 }
 
@@ -148,6 +152,49 @@ interface MessagesFlowOptions extends FlowBaseOptions {
 
 interface ChatCompletionsFlowOptions extends FlowBaseOptions {
   selectedModel?: Model
+  omitTrailingThinkingSignature?: boolean
+}
+
+const assertStructuredOutputSupport = (
+  payload: AnthropicMessagesPayload,
+  selectedModel: Model | undefined,
+  forwardStructuredOutput: boolean | undefined,
+): void => {
+  if (
+    forwardStructuredOutput
+    && payload.output_config?.format
+    && selectedModel?.capabilities.supports.structured_outputs === false
+  ) {
+    const message = `Model '${selectedModel.id}' does not support structured JSON schema output`
+    throw new HTTPError(
+      message,
+      Response.json(
+        {
+          error: {
+            type: "invalid_request_error",
+            message,
+          },
+        },
+        { status: 400 },
+      ),
+    )
+  }
+}
+
+// Copilot's /chat/completions endpoint rejects `file` content parts even when
+// model metadata advertises `application/pdf`, so only enable PDF files when
+// explicitly opted in via per-model config.
+const getCopilotChatCompletionsPdfSupport = (
+  modelId: string,
+  selectedModel?: Model,
+): boolean => {
+  const copilotConfig = messagesApiFlowDependencies.getRawProviderConfig(
+    GITHUB_COPILOT_PROVIDER,
+  )
+  const rawId = selectedModel?.id ?? modelId
+  const modelConfig =
+    copilotConfig?.models?.[rawId] ?? copilotConfig?.models?.[modelId]
+  return modelConfig?.supportPdf === true
 }
 
 type GuardedChatStreamEvent =
@@ -201,6 +248,7 @@ interface StreamMessagesViaChatOptions {
   model: string
   drainAbort: AbortController
   recordUsage: UsageRecorder
+  omitTrailingThinkingSignature?: boolean
 }
 
 interface MessagesChatStreamSession extends AnthropicEventWriter {
@@ -208,6 +256,7 @@ interface MessagesChatStreamSession extends AnthropicEventWriter {
   response: CopilotChatStream
   clientSignal: AbortSignal | undefined
   recordUsage: UsageRecorder
+  omitTrailingThinkingSignature?: boolean
   streamState: AnthropicStreamState
   usage: UsageTokens
   copilotUsage: CopilotUsageTokens
@@ -228,6 +277,7 @@ interface NonStreamingResponsesResultContext {
 
 interface StreamMessagesViaResponsesOptions {
   response: CopilotResponsesStream
+  stream: CopilotResponsesStream
   sourceHeaders: Headers | null
   logger: ConsolaInstance
   anthropicPayload: AnthropicMessagesPayload
@@ -292,14 +342,17 @@ const writeAnthropicStreamEvent = async (
 const prepareOpenAIPayloadForMessages = (
   anthropicPayload: AnthropicMessagesPayload,
   selectedModel: Model | undefined,
+  forwardStructuredOutput: boolean | undefined,
 ): ChatCompletionsPayload => {
+  assertStructuredOutputSupport(
+    anthropicPayload,
+    selectedModel,
+    forwardStructuredOutput,
+  )
   const openAIPayload = translateToOpenAI(anthropicPayload, {
-    supportPdf: getProviderModelPdfSupport(
+    forwardStructuredOutput,
+    supportPdf: getCopilotChatCompletionsPdfSupport(
       anthropicPayload.model,
-      {
-        ...getRawProviderConfig(GITHUB_COPILOT_PROVIDER),
-        name: GITHUB_COPILOT_PROVIDER,
-      },
       selectedModel,
     ),
     validateReasoningEffort:
@@ -402,7 +455,9 @@ const processMessagesChatStreamEvent = async (
   writeStreamLog({ model: session.model, chunks: session.chunks, done: false })
   recordChatCompletionFirstToken(chunk)
   mergeMessagesChatUsage(session, chunk)
-  const events = translateChunkToAnthropicEvents(chunk, session.streamState)
+  const events = translateChunkToAnthropicEvents(chunk, session.streamState, {
+    omitTrailingThinkingSignature: session.omitTrailingThinkingSignature,
+  })
   await emitMessagesChatEvents(session, events)
 }
 
@@ -463,6 +518,11 @@ const streamMessagesViaChat = (
   options: StreamMessagesViaChatOptions,
 ) => {
   options.logger.debug("Streaming response from Copilot")
+  if (options.omitTrailingThinkingSignature) {
+    options.logger.debug(
+      "Omitting trailing finish-chunk thinking signature for Claude print-mode stream",
+    )
+  }
   applyForwardableResponseHeaders(c, options.sourceHeaders)
   const clientSignal = c.req?.raw?.signal
   return streamSSE(c, async (stream) => {
@@ -473,6 +533,7 @@ const streamMessagesViaChat = (
       response: options.response,
       clientSignal,
       recordUsage: options.recordUsage,
+      omitTrailingThinkingSignature: options.omitTrailingThinkingSignature,
       usage: {},
       copilotUsage: {},
       failure: undefined,
@@ -532,16 +593,14 @@ export const handleWithChatCompletions = async (
     requestId,
     sessionId,
     compactType,
+    forwardStructuredOutput,
+    omitTrailingThinkingSignature,
   } = options
   const openAIPayload = prepareOpenAIPayloadForMessages(
     anthropicPayload,
     selectedModel,
+    forwardStructuredOutput,
   )
-  const recordUsage = createCopilotUsageRecorder({
-    endpoint: options.usageEndpoint ?? "chat_completions",
-    fallbackSessionId: sessionId,
-    model: openAIPayload.model,
-  })
   debugJson(logger, "Translated OpenAI request payload:", openAIPayload)
 
   const drainAbort = new AbortController()
@@ -559,8 +618,16 @@ export const handleWithChatCompletions = async (
       requestId,
       sessionId,
       compactType,
+      applyResponsesBodyLimit:
+        options.usageEndpoint === "responses"
+        && isCodexUserAgent(c.req.header("user-agent")),
     },
   )
+  const recordUsage = createCopilotUsageRecorder({
+    endpoint: options.usageEndpoint ?? "chat_completions",
+    fallbackSessionId: sessionId,
+    model: openAIPayload.model,
+  })
   const sourceHeaders = getAttachedResponseHeaders(response)
 
   if (!isAsyncIterable(response)) {
@@ -577,6 +644,7 @@ export const handleWithChatCompletions = async (
     model: openAIPayload.model,
     drainAbort,
     recordUsage,
+    omitTrailingThinkingSignature,
   })
 }
 
@@ -726,7 +794,7 @@ const streamMessagesViaResponses = (
 
     try {
       try {
-        for await (const chunk of options.response) {
+        for await (const chunk of options.stream) {
           if (await processMessagesResponsesChunk(session, chunk)) {
             break
           }
@@ -783,15 +851,18 @@ export const handleWithResponsesApi = async (
   anthropicPayload: AnthropicMessagesPayload,
   options: ResponsesFlowOptions,
 ) => {
-  const { logger, selectedModel, ...requestOptions } = options
+  const { logger, selectedModel, forwardStructuredOutput, ...requestOptions } =
+    options
+  assertStructuredOutputSupport(
+    anthropicPayload,
+    selectedModel,
+    forwardStructuredOutput,
+  )
 
-  const responsesPayload =
-    translateAnthropicMessagesToResponsesPayload(anthropicPayload)
-  const recordUsage = createCopilotUsageRecorder({
-    endpoint: options.usageEndpoint ?? "responses",
-    fallbackSessionId: requestOptions.sessionId,
-    model: responsesPayload.model,
-  })
+  const responsesPayload = translateAnthropicMessagesToResponsesPayload(
+    anthropicPayload,
+    { forwardStructuredOutput },
+  )
 
   const shouldCompactInput = applyResponsesApiContextManagement(
     responsesPayload,
@@ -826,11 +897,31 @@ export const handleWithResponsesApi = async (
       ...requestOptions,
     },
   )
+  const recordUsage = createCopilotUsageRecorder({
+    endpoint: options.usageEndpoint ?? "responses",
+    fallbackSessionId: requestOptions.sessionId,
+    model: responsesPayload.model,
+  })
   const sourceHeaders = getAttachedResponseHeaders(response)
 
-  if (responsesPayload.stream && isAsyncIterable(response)) {
+  if (responsesPayload.stream && isResponsesStream(response)) {
+    const prepared =
+      transport === "websocket" ?
+        await peekResponsesStreamForFailover(response)
+      : { stream: response }
+    if ("error" in prepared) {
+      const { message, statusCode, headers } = prepared.error
+      throw new HTTPError(
+        message,
+        Response.json(buildErrorEvent(message), {
+          status: statusCode,
+          headers,
+        }),
+      )
+    }
     return streamMessagesViaResponses(c, {
       response,
+      stream: prepared.stream,
       sourceHeaders,
       logger,
       anthropicPayload,
@@ -977,14 +1068,15 @@ export const handleWithMessagesApi = async (
     requestId,
     sessionId,
     compactType,
+    forwardStructuredOutput,
   } = options
 
+  assertStructuredOutputSupport(
+    anthropicPayload,
+    selectedModel,
+    forwardStructuredOutput,
+  )
   prepareMessagesApiPayload(anthropicPayload, selectedModel)
-  const recordUsage = createCopilotUsageRecorder({
-    endpoint: options.usageEndpoint ?? "messages",
-    fallbackSessionId: sessionId,
-    model: anthropicPayload.model,
-  })
 
   debugJson(logger, "Translated Messages payload:", anthropicPayload)
 
@@ -1000,6 +1092,11 @@ export const handleWithMessagesApi = async (
       compactType,
     },
   )
+  const recordUsage = createCopilotUsageRecorder({
+    endpoint: options.usageEndpoint ?? "messages",
+    fallbackSessionId: sessionId,
+    model: anthropicPayload.model,
+  })
   const sourceHeaders = getAttachedResponseHeaders(response)
 
   if (isAsyncIterable(response)) {

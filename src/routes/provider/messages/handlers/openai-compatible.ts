@@ -108,19 +108,29 @@ export const applyOpenAICompatibleExtraBodyThinkingBudget = (
 export const handleOpenAICompatibleProviderMessages = async (
   c: Context,
   options: {
+    forwardStructuredOutput?: boolean
     modelConfig: ModelConfig | undefined
+    omitTrailingThinkingSignature?: boolean
     payload: AnthropicMessagesPayload
     provider: string
     providerConfig: ResolvedProviderConfig
     usageEndpoint?: TokenUsageEndpoint
   },
 ): Promise<Response> => {
-  const { modelConfig, payload, provider, providerConfig, usageEndpoint } =
-    options
+  const {
+    forwardStructuredOutput,
+    modelConfig,
+    omitTrailingThinkingSignature,
+    payload,
+    provider,
+    providerConfig,
+    usageEndpoint,
+  } = options
   const openAIPayload = createOpenAICompatiblePayload(
     payload,
     modelConfig,
     providerConfig,
+    forwardStructuredOutput,
   )
   debugJson(logger, "provider.messages.openai_compatible.request", {
     payload: openAIPayload,
@@ -161,6 +171,7 @@ export const handleOpenAICompatibleProviderMessages = async (
           new Error("Failed stream usage drain deadline exceeded"),
         )
       },
+      omitTrailingThinkingSignature,
       payload,
       pricingCurrency: providerConfig.pricingCurrency,
       provider,
@@ -230,8 +241,10 @@ export const createOpenAICompatiblePayload = (
   payload: AnthropicMessagesPayload,
   modelConfig: ModelConfig | undefined,
   providerConfig: ResolvedProviderConfig,
+  forwardStructuredOutput?: boolean,
 ): ChatCompletionsPayload => {
   const openAIPayload = translateToOpenAI(payload, {
+    forwardStructuredOutput,
     supportPdf: getProviderModelPdfSupport(payload.model, providerConfig),
     toolContentSupportType: modelConfig?.toolContentSupportType ?? [],
   })
@@ -382,6 +395,7 @@ interface OpenAICompatibleMessagesStreamContext {
   ) => void
   upstreamResponse: Response
   onFailureDrainTimeout?: () => void
+  omitTrailingThinkingSignature?: boolean
   usage: UsageTokens
   copilotUsage?: CopilotUsageTokens
   failure?: ChatCompletionFailure
@@ -432,6 +446,9 @@ const forwardTranslatedChunkEvents = async (
   const translatedEvents = translateChunkToAnthropicEvents(
     parsed,
     context.streamState,
+    {
+      omitTrailingThinkingSignature: context.omitTrailingThinkingSignature,
+    },
   )
   for (const event of translatedEvents) {
     // A finish can still be followed by usage or failure.
@@ -551,6 +568,7 @@ export const streamOpenAICompatibleProviderMessages = ({
   c,
   modelConfig,
   onFailureDrainTimeout,
+  omitTrailingThinkingSignature,
   payload,
   pricingCurrency,
   provider,
@@ -560,6 +578,7 @@ export const streamOpenAICompatibleProviderMessages = ({
   c: Context
   modelConfig: ModelConfig | undefined
   onFailureDrainTimeout?: () => void
+  omitTrailingThinkingSignature?: boolean
   payload: AnthropicMessagesPayload
   pricingCurrency: string | undefined
   provider: string
@@ -568,6 +587,11 @@ export const streamOpenAICompatibleProviderMessages = ({
 }): Response => {
   logger.debug("provider.messages.openai_compatible.streaming")
   applyForwardableResponseHeaders(c, upstreamResponse.headers)
+  if (omitTrailingThinkingSignature) {
+    logger.debug(
+      "provider.messages.openai_compatible.omit_trailing_thinking_signature",
+    )
+  }
   const recordUsage = createProviderMessagesUsageRecorder(
     payload,
     provider,
@@ -578,6 +602,7 @@ export const streamOpenAICompatibleProviderMessages = ({
   return streamSSE(c, (stream) =>
     pumpOpenAICompatibleMessagesStream({
       failureDrainTimedOut: false,
+      omitTrailingThinkingSignature,
       onFailureDrainTimeout,
       provider,
       recordUsage,

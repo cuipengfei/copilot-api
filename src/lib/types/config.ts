@@ -54,12 +54,18 @@ export interface ModelConfig {
   reasoningField?: ModelReasoningField
 }
 
+export type ModelMappingTarget = string | Array<string>
+export type UpstreamRoutingStrategy = "failover" | "session-balanced"
+export type ProviderApiKeyStrategy = UpstreamRoutingStrategy
+
 export interface ProviderConfig {
   type?: string
   enabled?: boolean
   baseUrl?: string
   modelsDevProviderId?: string
   apiKey?: string
+  apiKeys?: Array<string>
+  apiKeyStrategy?: ProviderApiKeyStrategy
   authType?: ProviderAuthType
   accountId?: string
   pricingCurrency?: string
@@ -73,7 +79,10 @@ export interface ResolvedProviderConfig {
   baseUrl: string
   modelsDevProviderId?: string
   apiKey: string
+  apiKeys?: Array<string>
+  apiKeyStrategy?: ProviderApiKeyStrategy
   authType: ProviderAuthType
+  oauthAccountId?: string
   authTypeExplicit?: boolean
   pricingCurrency?: string
   models?: Record<string, ModelConfig>
@@ -106,7 +115,8 @@ export interface AppConfig {
     adminApiKey?: string
   }
   providers?: Record<string, ProviderConfig>
-  modelMappings?: Record<string, string>
+  modelMappings?: Record<string, ModelMappingTarget>
+  modelMappingStrategies?: Record<string, UpstreamRoutingStrategy>
   extraPrompts?: Record<string, string>
   telemetry?: boolean
   smallModel?: string
