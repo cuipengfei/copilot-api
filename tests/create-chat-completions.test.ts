@@ -16,6 +16,7 @@ import type { ResponsesPayload } from "~/lib/types/responses"
 import * as autoSession from "../src/lib/auto-session"
 import * as configModule from "../src/lib/config"
 import { COMPACT_REQUEST } from "../src/lib/http/compact"
+import { getAttachedPremiumInfo } from "../src/lib/logger"
 import { getAttachedResponseHeaders } from "../src/lib/response-headers"
 import { state } from "../src/lib/state"
 import { translateToOpenAI } from "../src/routes/messages/completions-translation"
@@ -1248,4 +1249,267 @@ describe("default reasoning effort injection", () => {
     ])
     expect(trackRequestSentSpy).toHaveBeenCalledTimes(1)
   })
+})
+
+describe("non-streaming chat completion object normalization", () => {
+  const originalFetch = globalThis.fetch
+  const originalModels = state.models
+  const premiumHeader =
+    "ent=300&ov=0.0&ovPerm=false&rem=35.5&rst=2026-04-01T00%3A00%3A00Z"
+  const rateLimitHeader = "remaining=9;resetAt=2026-07-05T12:00:00.000Z"
+
+  const createValidCompletionBody = (
+    overrides: Record<string, unknown> = {},
+  ): Record<string, unknown> => {
+    const body: Record<string, unknown> = {
+      id: "chatcmpl-nonstream-test",
+      created: 1733500000,
+      model: "gemini-3.8-flash",
+      choices: [
+        {
+          index: 0,
+          finish_reason: "stop",
+          logprobs: null,
+          message: { role: "assistant", content: "ok" },
+        },
+      ],
+      usage: {
+        prompt_tokens: 12,
+        completion_tokens: 3,
+        total_tokens: 15,
+      },
+      copilot_usage: { total_nano_aiu: 1_250_000 },
+      ...overrides,
+    }
+    if ("choices" in overrides && overrides.choices === undefined) {
+      delete body.choices
+    }
+    return body
+  }
+
+  const installNonStreamingUpstream = (body: unknown): void => {
+    globalThis.fetch = mock((url: string) => {
+      if (!url.endsWith("/chat/completions")) {
+        return Promise.resolve(new Response(null, { status: 500 }))
+      }
+      return Promise.resolve(
+        Response.json(body, {
+          status: 200,
+          headers: {
+            "x-github-request-id": "gh-nonstream-obj",
+            "x-quota-snapshot-premium_interactions": premiumHeader,
+            "x-usage-ratelimit-session": rateLimitHeader,
+          },
+        }),
+      )
+    }) as unknown as typeof fetch
+  }
+
+  const runNonStreaming = (model = "gemini-3.8-flash") =>
+    createChatCompletions({
+      model,
+      messages: [{ role: "user", content: "hi" }],
+      stream: false,
+    })
+
+  beforeEach(() => {
+    state.interactionId = "test-interaction-id"
+    state.forceAgent = false
+    state.models = undefined
+
+    spyOn(autoSession, "getAutoSessionForModel").mockResolvedValue(undefined)
+    spyOn(telemetryModule, "trackRequestSent").mockImplementation(() => {})
+    spyOn(telemetryModule, "trackResponseSuccess").mockImplementation(() => {})
+    spyOn(telemetryModule, "trackResponseError").mockImplementation(() => {})
+    spyOn(telemetryModule, "scheduleFeedbackEvents").mockImplementation(
+      () => {},
+    )
+    spyOn(telemetryModule, "schedulePostResponseEvents").mockImplementation(
+      () => {},
+    )
+    spyOn(telemetryModule, "trackPanelRequest").mockImplementation(() => {})
+    spyOn(telemetryModule, "trackGhostTextShown").mockImplementation(() => {})
+  })
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch
+    state.models = originalModels
+    mock.restore()
+  })
+
+  test.each([
+    { label: "text answer", overrides: {} },
+    { label: "empty copilot_errors array", overrides: { copilot_errors: [] } },
+    {
+      label: "null copilot_errors",
+      overrides: { copilot_errors: null },
+    },
+    {
+      label: "tool calls and reasoning fields",
+      overrides: {
+        choices: [
+          {
+            index: 0,
+            finish_reason: "tool_calls",
+            logprobs: null,
+            message: {
+              role: "assistant",
+              content: null,
+              reasoning: "plan",
+              reasoning_text: "plan detail",
+              reasoning_content: "plan content",
+              reasoning_opaque: "sig-opaque-1",
+              tool_calls: [
+                {
+                  id: "call_lookup_1",
+                  type: "function",
+                  function: { name: "lookup", arguments: '{"q":"status"}' },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    },
+  ])(
+    "fills missing object on valid non-streaming $label while preserving body, headers, and premium info",
+    async ({ overrides }) => {
+      const upstreamBody = createValidCompletionBody(overrides)
+      installNonStreamingUpstream(upstreamBody)
+
+      const result = await runNonStreaming()
+
+      expect<unknown>(result).toEqual({
+        ...upstreamBody,
+        object: "chat.completion",
+      })
+      expect(getAttachedPremiumInfo(result)).toEqual({
+        remaining: 106.5,
+        total: 300,
+      })
+      expect(
+        getAttachedResponseHeaders(result)?.get("x-usage-ratelimit-session"),
+      ).toBe(rateLimitHeader)
+    },
+  )
+
+  test.each([
+    { label: "existing valid object", objectValue: "chat.completion" },
+    { label: "explicit chunk object", objectValue: "chat.completion.chunk" },
+    { label: "explicit error object", objectValue: "error" },
+    { label: "empty string object", objectValue: "" },
+    { label: "explicit null object", objectValue: null },
+  ])("preserves $label without overwriting", async ({ objectValue }) => {
+    installNonStreamingUpstream(
+      createValidCompletionBody({ object: objectValue }),
+    )
+
+    const result = await runNonStreaming("gpt-test")
+
+    expect((result as { object?: unknown }).object).toBe(objectValue)
+  })
+
+  test.each([
+    {
+      label: "top-level error",
+      overrides: {
+        choices: undefined,
+        error: {
+          type: "api_error",
+          code: "capacity_exhausted",
+          message: "Capacity exhausted",
+        },
+      },
+    },
+    {
+      label: "finish_reason:error",
+      overrides: {
+        choices: [
+          {
+            index: 0,
+            finish_reason: "error",
+            logprobs: null,
+            message: { role: "assistant", content: "partial" },
+          },
+        ],
+      },
+    },
+    {
+      label: "finish_reason:error with copilot_errors",
+      overrides: {
+        choices: [
+          {
+            index: 0,
+            finish_reason: "error",
+            logprobs: null,
+            message: { role: "assistant", content: "partial" },
+          },
+        ],
+        copilot_errors: [
+          {
+            type: "server_error",
+            code: "generation_failed",
+            message: "Generation failed",
+          },
+        ],
+      },
+    },
+    {
+      label: "standalone copilot_errors",
+      overrides: {
+        copilot_errors: [
+          {
+            type: "server_error",
+            code: "generation_failed",
+            message: "Generation failed",
+          },
+        ],
+      },
+    },
+    {
+      label: "non-array copilot_errors",
+      overrides: {
+        copilot_errors: { message: "Generation failed" },
+      },
+    },
+  ])(
+    "does not add object:chat.completion to HTTP 200 $label and keeps body and metadata",
+    async ({ overrides }) => {
+      const upstreamBody = createValidCompletionBody(overrides)
+      installNonStreamingUpstream(upstreamBody)
+
+      const result = await runNonStreaming()
+
+      expect("object" in result).toBe(false)
+      expect<unknown>(result).toEqual(upstreamBody)
+      expect(getAttachedPremiumInfo(result)).toEqual({
+        remaining: 106.5,
+        total: 300,
+      })
+      expect(
+        getAttachedResponseHeaders(result)?.get("x-usage-ratelimit-session"),
+      ).toBe(rateLimitHeader)
+    },
+  )
+
+  test.each([
+    { label: "empty object", body: {} },
+    { label: "non-array choices", body: { id: "bad", choices: "invalid" } },
+    { label: "choice without message", body: { id: "bad", choices: [{}] } },
+    {
+      label: "streaming chunk delta shape",
+      body: { id: "bad", choices: [{ index: 0, delta: { content: "hi" } }] },
+    },
+    { label: "top-level array", body: [] },
+  ])(
+    "does not wrap malformed $label with object:chat.completion",
+    async ({ body }) => {
+      installNonStreamingUpstream(body)
+
+      const result = await runNonStreaming()
+
+      expect("object" in result).toBe(false)
+      expect<unknown>(result).toEqual(body)
+    },
+  )
 })

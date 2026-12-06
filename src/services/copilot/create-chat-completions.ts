@@ -1,6 +1,7 @@
 import consola from "consola"
 import { randomUUID } from "node:crypto"
 
+import { getChatCompletionFailure } from "~/lib/http/chat-completions-stream"
 import { COMPACT_REQUEST, type CompactType } from "~/lib/http/compact"
 import type { SubagentMarker } from "~/lib/http/subagent"
 import type {
@@ -215,12 +216,30 @@ const createChatCompletionStream = async function* (
   }
 }
 
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value)
+
 const finalizeNonStreamingChatCompletion = async (
   okResponse: Response,
   telemetry: CopilotResponseSuccessTelemetry,
 ) => {
   const result = (await okResponse.json()) as
     ChatCompletionResponse | ChatCompletionErrorResponse
+  const raw: unknown = result
+  // 部分 Copilot 模型在非流式响应中省略 object，仅对确认为成功的标准载荷原地补齐。
+  if (
+    isPlainRecord(raw)
+    && raw.object === undefined
+    && !getChatCompletionFailure(raw)
+    && (!raw.copilot_errors
+      || (Array.isArray(raw.copilot_errors) && raw.copilot_errors.length === 0))
+    && Array.isArray(raw.choices)
+    && raw.choices.every(
+      (choice) => isPlainRecord(choice) && isPlainRecord(choice.message),
+    )
+  ) {
+    raw.object = "chat.completion"
+  }
   const finishReason =
     result.choices?.length ? result.choices[0].finish_reason : "stop"
   emitCopilotResponseSuccessTelemetry(telemetry, {

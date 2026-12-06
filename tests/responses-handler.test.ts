@@ -5552,3 +5552,351 @@ describe("Responses Messages fallback SSE cleanup, local image-limit usage guard
     }
   })
 })
+
+describe("Responses Chat fallback non-streaming object normalization", () => {
+  const model = "gemini-3.8-flash"
+  const originalFetch = globalThis.fetch
+  const quotaHeaders = {
+    "content-type": "application/json",
+    "x-quota-snapshot-premium_interactions": "ent=400;rem=80",
+    "x-usage-ratelimit-session": "remaining=4;resetAt=2026-07-05T14:00:00.000Z",
+  }
+  const expectedResponseUsage = {
+    input_tokens: 14,
+    output_tokens: 2,
+    total_tokens: 16,
+    input_tokens_details: { cached_tokens: 4 },
+  }
+  const expectedCopilotUsage = { total_nano_aiu: 1_500_000 }
+  let spies: Array<{ mockRestore: () => void }> = []
+  let chatFetchCalls = 0
+
+  const createChatFallbackBody = (
+    overrides: Record<string, unknown> = {},
+  ): Record<string, unknown> => {
+    const body: Record<string, unknown> = {
+      id: "chatcmpl-gemini",
+      created: 1733500000,
+      model,
+      choices: [
+        {
+          index: 0,
+          finish_reason: "stop",
+          message: { role: "assistant", content: "ok" },
+        },
+      ],
+      usage: {
+        prompt_tokens: 14,
+        completion_tokens: 2,
+        total_tokens: 16,
+        prompt_tokens_details: { cached_tokens: 4 },
+      },
+      copilot_usage: expectedCopilotUsage,
+      ...overrides,
+    }
+    if ("choices" in overrides && overrides.choices === undefined) {
+      delete body.choices
+    }
+    return body
+  }
+
+  const installChatUpstream = (body: unknown): void => {
+    chatFetchCalls = 0
+    globalThis.fetch = mock((input: string | URL | Request) => {
+      const url =
+        typeof input === "string" ? input
+        : input instanceof URL ? input.toString()
+        : input.url
+      if (!url.includes("/chat/completions")) {
+        return Promise.resolve(new Response(null, { status: 500 }))
+      }
+      chatFetchCalls += 1
+      return Promise.resolve(
+        new Response(JSON.stringify(body), {
+          status: 200,
+          headers: quotaHeaders,
+        }),
+      )
+    }) as unknown as typeof fetch
+  }
+
+  const postNonStreamingResponses = async (upstreamBody: unknown) => {
+    installChatUpstream(upstreamBody)
+    const app = new Hono()
+    app.use(traceIdMiddleware)
+    app.use(requestEventsMiddleware(undefined, 4141))
+    app.route("/v1/responses", responsesRoutes)
+    app.route("/token-usage", tokenUsageRoute)
+    const response = await app.request("/v1/responses", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "user-agent": "OpenAI/Node",
+      },
+      body: JSON.stringify({ model, input: "hello", stream: false }),
+    })
+    expect(chatFetchCalls).toBe(1)
+    return { app, response }
+  }
+
+  const expectSingleResponsesUsage = async (
+    app: Hono,
+    outcome: "completed" | "error",
+  ) => {
+    const pageResponse = await app.request(
+      "/token-usage/events?period=day&page=1&page_size=10",
+    )
+    const page = (await pageResponse.json()) as {
+      items: Array<TokenUsageEventRecord>
+    }
+    expect(page.items).toHaveLength(1)
+    expect(page.items[0]).toMatchObject({
+      endpoint: "responses",
+      model,
+      request_outcome: outcome,
+      input_tokens: 10,
+      cache_read_input_tokens: 4,
+      output_tokens: 2,
+      total_tokens: 16,
+      total_nano_aiu: expectedCopilotUsage.total_nano_aiu,
+    })
+  }
+
+  beforeEach(() => {
+    state.models = {
+      object: "list",
+      data: [
+        {
+          capabilities: {
+            family: "gemini",
+            limits: { max_prompt_tokens: 128000 },
+            supports: {},
+          },
+          id: model,
+          supported_endpoints: ["/chat/completions"],
+        },
+      ],
+    } as typeof state.models
+    spies = [
+      spyOn(autoSession, "getAutoSessionForModel").mockResolvedValue(undefined),
+      spyOn(telemetryModule, "trackRequestSent").mockImplementation(() => {}),
+      spyOn(telemetryModule, "trackResponseSuccess").mockImplementation(
+        () => {},
+      ),
+      spyOn(telemetryModule, "trackResponseError").mockImplementation(() => {}),
+      spyOn(telemetryModule, "scheduleFeedbackEvents").mockImplementation(
+        () => {},
+      ),
+      spyOn(telemetryModule, "schedulePostResponseEvents").mockImplementation(
+        () => {},
+      ),
+    ]
+  })
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch
+    for (const spy of spies) {
+      spy.mockRestore()
+    }
+    spies = []
+  })
+
+  test.each([
+    {
+      label: "text answer",
+      overrides: {},
+      expectedOutputText: "ok",
+      expectedOutputItem: {
+        type: "message",
+        role: "assistant",
+        status: "completed",
+        content: [{ type: "output_text", text: "ok" }],
+      },
+    },
+    {
+      label: "tool calls answer",
+      overrides: {
+        choices: [
+          {
+            index: 0,
+            finish_reason: "tool_calls",
+            message: {
+              role: "assistant",
+              content: null,
+              tool_calls: [
+                {
+                  id: "call_1",
+                  type: "function",
+                  function: { name: "lookup", arguments: '{"q":"ok"}' },
+                },
+              ],
+            },
+          },
+        ],
+      },
+      expectedOutputText: "",
+      expectedOutputItem: {
+        type: "function_call",
+        call_id: "call_1",
+        name: "lookup",
+        arguments: '{"q":"ok"}',
+        status: "completed",
+      },
+    },
+  ])(
+    "completes non-streaming normal-UA /v1/responses through real createChatCompletions when upstream $label omits object",
+    async ({ expectedOutputItem, expectedOutputText, overrides }) => {
+      const { app, response } = await postNonStreamingResponses(
+        createChatFallbackBody(overrides),
+      )
+
+      expect(response.status).toBe(200)
+      expect(response.headers.get("x-upstream-provider")).toBe("github-copilot")
+      expect(response.headers.get("x-upstream-model")).toBe(model)
+      expect(
+        response.headers.get("x-quota-snapshot-premium_interactions"),
+      ).toBe(quotaHeaders["x-quota-snapshot-premium_interactions"])
+      expect(response.headers.get("x-usage-ratelimit-session")).toBe(
+        quotaHeaders["x-usage-ratelimit-session"],
+      )
+
+      const body = (await response.json()) as ResponsesResult
+      expect(body).toMatchObject({
+        object: "response",
+        status: "completed",
+        model,
+        error: null,
+        output_text: expectedOutputText,
+        usage: expectedResponseUsage,
+        copilot_usage: expectedCopilotUsage,
+      })
+      expect(body.output).toHaveLength(1)
+      expect(body.output[0]).toMatchObject(expectedOutputItem)
+      await expectSingleResponsesUsage(app, "completed")
+    },
+  )
+
+  test.each([
+    {
+      label: "explicit error object",
+      upstreamBody: createChatFallbackBody({ object: "error" }),
+    },
+    {
+      label: "explicit chunk object",
+      upstreamBody: createChatFallbackBody({ object: "chat.completion.chunk" }),
+    },
+    {
+      label: "explicit null object",
+      upstreamBody: createChatFallbackBody({ object: null }),
+    },
+    {
+      label: "standalone copilot_errors",
+      upstreamBody: createChatFallbackBody({
+        copilot_errors: [{ message: "Provider generation failed" }],
+      }),
+    },
+    { label: "empty object", upstreamBody: {} },
+    {
+      label: "malformed choices",
+      upstreamBody: { id: "chatcmpl-bad-choices", model, choices: "invalid" },
+    },
+  ])(
+    "still rejects non-streaming /v1/responses with 502 for $label",
+    async ({ upstreamBody }) => {
+      const { response } = await postNonStreamingResponses(upstreamBody)
+
+      expect(response.status).toBe(502)
+      expect(await response.json()).toEqual({
+        error: {
+          message: "Chat Completions fallback did not return a completion",
+          type: "invalid_request_error",
+        },
+      })
+    },
+  )
+
+  test.each([
+    {
+      label: "top-level error",
+      expectedError: {
+        type: "server_error",
+        code: "generation_failed",
+        message: "Upstream generation failed",
+      },
+      expectedOutputText: "",
+      overrides: {
+        choices: undefined,
+        error: {
+          type: "server_error",
+          code: "generation_failed",
+          message: "Upstream generation failed",
+        },
+      },
+    },
+    {
+      label: "finish_reason:error",
+      expectedError: {
+        type: "api_error",
+        code: null,
+        message: "Provider returned error finish_reason",
+      },
+      expectedOutputText: "Partial answer",
+      overrides: {
+        choices: [
+          {
+            index: 0,
+            finish_reason: "error",
+            message: { role: "assistant", content: "Partial answer" },
+          },
+        ],
+      },
+    },
+    {
+      label: "finish_reason:error with copilot_errors",
+      expectedError: {
+        type: "server_error",
+        code: "generation_failed",
+        message: "Provider generation failed",
+      },
+      expectedOutputText: "Partial answer",
+      overrides: {
+        choices: [
+          {
+            index: 0,
+            finish_reason: "error",
+            message: { role: "assistant", content: "Partial answer" },
+          },
+        ],
+        copilot_errors: [
+          {
+            type: "server_error",
+            code: "generation_failed",
+            message: "Provider generation failed",
+          },
+        ],
+      },
+    },
+  ])(
+    "keeps HTTP 200 $label without object failing on non-streaming /v1/responses and records usage once",
+    async ({ expectedError, expectedOutputText, overrides }) => {
+      const { app, response } = await postNonStreamingResponses(
+        createChatFallbackBody(overrides),
+      )
+
+      expect(response.status).toBe(502)
+      expect(
+        response.headers.get("x-quota-snapshot-premium_interactions"),
+      ).toBe(quotaHeaders["x-quota-snapshot-premium_interactions"])
+      const body = (await response.json()) as ResponsesResult
+      expect(body).toMatchObject({
+        object: "response",
+        status: "failed",
+        output_text: expectedOutputText,
+        error: expectedError,
+        usage: expectedResponseUsage,
+        copilot_usage: expectedCopilotUsage,
+      })
+      await expectSingleResponsesUsage(app, "error")
+    },
+  )
+})

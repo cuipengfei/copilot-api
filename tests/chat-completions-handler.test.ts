@@ -1808,6 +1808,232 @@ describe("native chat completions usage and outcomes", () => {
     },
   )
 
+  describe("non-streaming missing object handling", () => {
+    const createMissingObjectCompletion = (
+      overrides: Record<string, unknown> = {},
+    ): Record<string, unknown> => {
+      const body: Record<string, unknown> = {
+        id: "chatcmpl-missing-object-http",
+        created: 1733500000,
+        model: "gemini-3.8-flash",
+        choices: [
+          {
+            index: 0,
+            message: { role: "assistant" as const, content: "ok" },
+            finish_reason: "stop",
+            logprobs: null,
+          },
+        ],
+        usage: {
+          ...usageChunk.usage,
+          prompt_tokens_details: { cached_tokens: 4 },
+        },
+        copilot_usage: { total_nano_aiu: 1_612_500 },
+        ...overrides,
+      }
+      if ("choices" in overrides && overrides.choices === undefined) {
+        delete body.choices
+      }
+      return body
+    }
+
+    const postMissingObjectChat = (
+      upstreamBody: Record<string, unknown>,
+    ): Promise<Response> => {
+      chatCompletionsHandlerDependencies.createChatCompletions =
+        originalCreateChatCompletions
+      state.models = {
+        object: "list",
+        data: [
+          {
+            ...state.models!.data[0],
+            capabilities: {
+              ...state.models!.data[0].capabilities,
+              family: "gemini",
+            },
+            id: "gemini-3.8-flash",
+            name: "gemini-3.8-flash",
+            vendor: "google",
+          },
+        ],
+      }
+      installFetch(
+        mock((url: string) => {
+          if (!url.endsWith("/chat/completions")) {
+            return Promise.resolve(new Response(null, { status: 500 }))
+          }
+          return Promise.resolve(
+            new Response(JSON.stringify(upstreamBody), {
+              status: 200,
+              headers: {
+                "content-type": "application/json",
+                "x-quota-snapshot-premium_interactions": PREMIUM_HEADER,
+                "x-usage-ratelimit-session": RATE_LIMIT_HEADER,
+              },
+            }),
+          )
+        }),
+      )
+      return requestCompletion({
+        model: "gemini-3.8-flash",
+        stream: false,
+      })
+    }
+
+    const expectSingleChatUsage = async (outcome: "completed" | "error") => {
+      const events = await getTokenUsageEventsPage({
+        page: 1,
+        pageSize: 10,
+        period: "today",
+      })
+      expect(events.items).toHaveLength(1)
+      expect(events.items[0]).toMatchObject({
+        endpoint: "chat_completions",
+        model: "gemini-3.8-flash",
+        request_outcome: outcome,
+        input_tokens: 8,
+        cache_read_input_tokens: 4,
+        output_tokens: 5,
+        total_tokens: 17,
+        total_nano_aiu: 1_612_500,
+      })
+    }
+
+    test.each([
+      { label: "text answer", overrides: {} },
+      {
+        label: "tool calls and reasoning fields",
+        overrides: {
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: "assistant" as const,
+                content: null,
+                reasoning_text: "plan detail",
+                reasoning_opaque: "sig-opaque",
+                tool_calls: [
+                  {
+                    id: "call_1",
+                    type: "function" as const,
+                    function: { name: "lookup", arguments: '{"q":"ok"}' },
+                  },
+                ],
+              },
+              finish_reason: "tool_calls",
+              logprobs: null,
+            },
+          ],
+        },
+      },
+    ])(
+      "HTTP /v1/chat/completions non-streaming fills missing object for $label and preserves body, headers, and usage",
+      async ({ overrides }) => {
+        const upstreamBody = createMissingObjectCompletion(overrides)
+        const response = await postMissingObjectChat(upstreamBody)
+
+        expect(response.status).toBe(200)
+        expect(await response.json()).toEqual({
+          ...upstreamBody,
+          object: "chat.completion",
+        })
+        expect(
+          response.headers.get("x-quota-snapshot-premium_interactions"),
+        ).toBe(PREMIUM_HEADER)
+        expect(response.headers.get("x-usage-ratelimit-session")).toBe(
+          RATE_LIMIT_HEADER,
+        )
+        expect(response.headers.get("x-upstream-provider")).toBe(
+          "github-copilot",
+        )
+        expect(response.headers.get("x-upstream-model")).toBe(
+          "gemini-3.8-flash",
+        )
+        await expectSingleChatUsage("completed")
+      },
+    )
+
+    test.each([
+      {
+        kind: "json_error" as const,
+        expectedError: {
+          type: "api_error",
+          code: "capacity_exhausted",
+          message: "Generation capacity exhausted",
+        },
+        overrides: {
+          choices: undefined,
+          error: {
+            type: "api_error",
+            code: "capacity_exhausted",
+            message: "Generation capacity exhausted",
+          },
+        },
+      },
+      {
+        kind: "finish_reason" as const,
+        expectedError: {
+          type: "api_error",
+          message: "Provider returned error finish_reason",
+        },
+        overrides: {
+          choices: [
+            {
+              index: 0,
+              message: { role: "assistant", content: "partial" },
+              finish_reason: "error",
+              logprobs: null,
+            },
+          ],
+        },
+      },
+      {
+        kind: "copilot_errors" as const,
+        expectedError: {
+          type: "server_error",
+          code: "generation_failed",
+          message: "Provider generation failed",
+        },
+        overrides: {
+          choices: [
+            {
+              index: 0,
+              message: { role: "assistant", content: "partial" },
+              finish_reason: "error",
+              logprobs: null,
+            },
+          ],
+          copilot_errors: [
+            {
+              type: "server_error",
+              code: "generation_failed",
+              message: "Provider generation failed",
+            },
+          ],
+        },
+      },
+    ])(
+      "HTTP /v1/chat/completions keeps HTTP 200 $kind without object failing and bills usage once",
+      async ({ expectedError, overrides }) => {
+        const response = await postMissingObjectChat(
+          createMissingObjectCompletion(overrides),
+        )
+
+        expect(response.status).toBe(502)
+        const body = (await response.json()) as {
+          object?: unknown
+          error?: { type?: string; code?: string | null; message?: string }
+        }
+        expect(body.object).toBeUndefined()
+        expect(body.error).toMatchObject(expectedError)
+        expect(response.headers.get("x-usage-ratelimit-session")).toBe(
+          RATE_LIMIT_HEADER,
+        )
+        await expectSingleChatUsage("error")
+      },
+    )
+  })
+
   const requestCompletion = async (
     streamOrBody: boolean | Record<string, unknown> = true,
   ): Promise<Response> => {
