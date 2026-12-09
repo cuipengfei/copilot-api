@@ -106,7 +106,6 @@ describe("backend probe selection headers", () => {
     expect(Object.fromEntries(headers)).toMatchObject({
       authorization: "Bearer test-only-copilot-token",
       "content-type": "application/json",
-      "copilot-integration-id": "vscode-chat",
       "editor-device-id": "test-device-from-auth",
       "editor-version": "vscode/test-editor-version",
       "editor-plugin-version": "copilot-chat/test-plugin-version",
@@ -117,6 +116,7 @@ describe("backend probe selection headers", () => {
       "openai-intent": "model-access",
       "x-interaction-type": "model-access",
     })
+    expect(headers.get("copilot-integration-id")).toBeNull()
     expect(auth).toEqual(original)
   })
 

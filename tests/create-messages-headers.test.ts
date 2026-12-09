@@ -392,7 +392,7 @@ describe("Standard Copilot Messages request compatibility", () => {
     )
     expect(getRequestHeaders()["x-initiator"]).toBe("user")
     expect(getRequestHeaders()["x-request-id"]).toBe("request-1")
-    expect(getRequestHeaders()["copilot-integration-id"]).toBe("vscode-chat")
+    expect(getRequestHeaders()["copilot-integration-id"]).toBeUndefined()
   })
 
   test("keeps OpenCode OAuth identity and Copilot authentication for native Claude requests", async () => {

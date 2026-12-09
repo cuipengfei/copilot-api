@@ -369,7 +369,6 @@ export const copilotWebSocketHeaders = (
       EDITOR_WEBSOCKET_PLUGIN_VERSION,
     ),
     "Editor-Version": source("editor-version"),
-    "Copilot-Integration-Id": source("copilot-integration-id", "vscode-chat"),
   })
 
   setPreparedHeader(
@@ -434,7 +433,6 @@ const githubCopilotHeaders = (
   const headers: Record<string, string> = {
     Authorization: `Bearer ${state.copilotToken}`,
     "content-type": standardHeaders()["content-type"],
-    "copilot-integration-id": "vscode-chat",
     "editor-device-id": state.vsCodeDeviceId,
     "editor-version": `vscode/${state.vsCodeVersion}`,
     "editor-plugin-version": EDITOR_PLUGIN_VERSION,

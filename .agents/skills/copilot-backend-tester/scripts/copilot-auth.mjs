@@ -153,7 +153,6 @@ export function copilotCommonHeaders(auth) {
   return {
     Authorization: `Bearer ${auth.token}`,
     "content-type": "application/json",
-    "copilot-integration-id": "vscode-chat",
     "editor-device-id": auth.deviceId,
     "editor-version": `vscode/${auth.vscodeVersion}`,
     "editor-plugin-version": `copilot-chat/${auth.copilotVersion}`,

@@ -901,7 +901,6 @@ describe("createResponses websocket helpers", () => {
 
     expect(headers).toMatchObject({
       Authorization: "Bearer test-token",
-      "Copilot-Integration-Id": "vscode-chat",
       "Copilot-Vision-Request": "true",
       "Editor-Device-Id": "device-1",
       "Editor-Plugin-Version": "copilot-chat/0.72.0",
@@ -923,6 +922,7 @@ describe("createResponses websocket helpers", () => {
     ).toEqual(["VScode-SessionId", "VScode-MachineId"])
     expect(headerNames[headerNames.length - 1]).toBe("user-agent")
     expect(headers.accept).toBeUndefined()
+    expect(headers["Copilot-Integration-Id"]).toBeUndefined()
     expect(headers["accept-encoding"]).toBeUndefined()
     expect(headers["accept-language"]).toBeUndefined()
     expect(headers["cache-control"]).toBeUndefined()
