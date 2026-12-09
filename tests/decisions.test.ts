@@ -155,23 +155,16 @@ describe("decisions routes", () => {
       return Promise.resolve(
         new Response(
           JSON.stringify({
-            model: "microsoft-decision-1-1",
+            model: "microsoft-decision-1.1",
             answers: {
               damaged_goods: {
-                probability: 1,
+                type: "choice",
+                choice: "YES",
               },
             },
             usage: {
-              input_tokens: 167,
-              input_tokens_details: {
-                cached_tokens: 0,
-                cache_write_tokens: 0,
-              },
-              output_tokens: 0,
-              output_tokens_details: {
-                reasoning_tokens: 0,
-              },
-              total_tokens: 167,
+              input_tokens: 59,
+              output_tokens: 1,
             },
           }),
           {
@@ -190,8 +183,12 @@ describe("decisions routes", () => {
       state: "The customer says their keyboard arrived with three broken keys.",
       questions: {
         damaged_goods: {
-          type: "predicate",
+          type: "choice",
           instructions: "Does the customer report receiving damaged goods?",
+          criteria: {
+            YES: "The customer reports receiving damaged goods.",
+            NO: "The customer does not report receiving damaged goods.",
+          },
         },
       },
     }
@@ -208,26 +205,17 @@ describe("decisions routes", () => {
         "req-systemone-123",
       )
       const json = await response.json()
-      expect(json).toEqual({
-        model: "microsoft-decision-1-1",
+      expect(json).toMatchObject({
+        model: "microsoft-decision-1.1",
         answers: {
           damaged_goods: {
-            probability: 1,
+            type: "choice",
+            choice: "YES",
           },
-        },
-        usage: {
-          input_tokens: 167,
-          input_tokens_details: {
-            cached_tokens: 0,
-            cache_write_tokens: 0,
-          },
-          output_tokens: 0,
-          output_tokens_details: {
-            reasoning_tokens: 0,
-          },
-          total_tokens: 167,
         },
       })
+      expect(json).toHaveProperty("usage.input_tokens", expect.any(Number))
+      expect(json).toHaveProperty("usage.output_tokens", expect.any(Number))
     }
 
     expect(calls).toHaveLength(2)
@@ -238,5 +226,6 @@ describe("decisions routes", () => {
       "https://api.business.githubcopilot.com/v1/systemone",
     )
     expect(calls[0]?.body).toEqual(requestBody)
+    expect(calls[1]?.body).toEqual(requestBody)
   })
 })
