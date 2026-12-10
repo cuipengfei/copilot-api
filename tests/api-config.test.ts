@@ -1,16 +1,24 @@
-import { afterEach, beforeEach, expect, test } from "bun:test"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 
 import type { State } from "~/lib/state"
 
 import {
   copilotBaseUrl,
   copilotHeaders,
+  copilotWebSocketHeaders,
+  githubHeaders,
+  githubUserHeaders,
   prepareForCompact,
   prepareMessageProxyHeaders,
 } from "~/lib/providers/api-config"
 import { COMPACT_AUTO_CONTINUE, COMPACT_REQUEST } from "~/lib/http/compact"
 import { requestContext } from "~/lib/http/request-context"
 import { state } from "~/lib/state"
+import { invalidateConfigCache, reloadConfig } from "~/lib/config/config-store"
+import { PATHS } from "~/lib/storage/paths"
 
 const originalOauthApp = process.env.COPILOT_API_OAUTH_APP
 const originalEnterpriseUrl = process.env.COPILOT_API_ENTERPRISE_URL
@@ -31,6 +39,33 @@ const proxyState: State = {
   verbose: false,
   responsesReplayLearned: new Set(),
 }
+const originalAppDir = PATHS.APP_DIR
+const originalConfigPath = PATHS.CONFIG_PATH
+const tempConfigDirs: Array<string> = []
+
+const useTempClientVersionsConfig = (clientVersions: unknown): void => {
+  const tempDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "api-config-client-versions-"),
+  )
+  tempConfigDirs.push(tempDir)
+  PATHS.APP_DIR = tempDir
+  PATHS.CONFIG_PATH = path.join(tempDir, "config.json")
+  fs.writeFileSync(
+    PATHS.CONFIG_PATH,
+    `${JSON.stringify({ clientVersions })}\n`,
+    "utf8",
+  )
+  reloadConfig()
+}
+
+const restoreTempConfig = (): void => {
+  PATHS.APP_DIR = originalAppDir
+  PATHS.CONFIG_PATH = originalConfigPath
+  invalidateConfigCache()
+  while (tempConfigDirs.length > 0) {
+    fs.rmSync(tempConfigDirs.pop()!, { recursive: true, force: true })
+  }
+}
 
 beforeEach(() => {
   delete process.env.COPILOT_API_OAUTH_APP
@@ -39,6 +74,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  restoreTempConfig()
   if (originalUpstreamBaseUrl === undefined) {
     delete process.env.GITHUB_COPILOT_PROVIDER_BASE_URL
   } else {
@@ -103,11 +139,10 @@ test("prepareMessageProxyHeaders rebuilds proxy headers with GitHub auth and fre
   expect(headers["VScode-MachineId"]).toBe(proxyState.macMachineId!)
   expect(headers["Editor-Device-Id"]).toBe(proxyState.vsCodeDeviceId)
 
-  // Editor version headers derive from the VS Code version input, not a pinned constant.
+  // Editor version derives from the VS Code version, while the plugin version
+  // always comes from the Copilot Chat version, never the VS Code version.
   expect(headers["Editor-Version"]).toBe(`vscode/${proxyState.vsCodeVersion}`)
-  expect(headers["Editor-Plugin-Version"]).toBe(
-    `copilot-chat/${proxyState.vsCodeVersion}`,
-  )
+  expect(headers["Editor-Plugin-Version"]).toBe("copilot-chat/0.72.0")
 
   // Every upstream request gets a fresh UUID request id, never the client's.
   expect(headers["X-Request-Id"]).toMatch(
@@ -173,4 +208,78 @@ test("prepareForCompact marks compact traffic as agent initiated", () => {
   expect(compactHeaders["x-initiator"]).toBe("agent")
   expect(autoContinueHeaders["x-initiator"]).toBe("agent")
   expect(normalHeaders["x-initiator"]).toBe("user")
+})
+
+describe("clientVersions config", () => {
+  test("serves Copilot and GitHub headers from configured client versions", () => {
+    useTempClientVersionsConfig({ vsCode: "9.9.9", copilotChat: "8.8.8" })
+
+    const headers = copilotHeaders(proxyState)
+    expect(headers["editor-version"]).toBe("vscode/9.9.9")
+    expect(headers["editor-plugin-version"]).toBe("copilot-chat/8.8.8")
+    expect(headers["user-agent"]).toBe("GitHubCopilotChat/8.8.8")
+
+    expect(githubUserHeaders(proxyState)).toMatchObject({
+      "user-agent": "GitHubCopilotChat/8.8.8",
+    })
+    expect(githubHeaders(proxyState)).toMatchObject({
+      "user-agent": "GitHubCopilotChat/8.8.8",
+    })
+
+    fs.writeFileSync(
+      PATHS.CONFIG_PATH,
+      JSON.stringify({
+        clientVersions: { vsCode: "10.1.2", copilotChat: "3.4.5" },
+      }),
+      "utf8",
+    )
+    reloadConfig()
+    const reloadedHeaders = copilotHeaders(proxyState)
+    expect(reloadedHeaders["editor-version"]).toBe("vscode/10.1.2")
+    expect(reloadedHeaders["editor-plugin-version"]).toBe("copilot-chat/3.4.5")
+    expect(reloadedHeaders["user-agent"]).toBe("GitHubCopilotChat/3.4.5")
+    expect(githubUserHeaders(proxyState)["user-agent"]).toBe(
+      "GitHubCopilotChat/3.4.5",
+    )
+    expect(githubHeaders(proxyState)["user-agent"]).toBe(
+      "GitHubCopilotChat/3.4.5",
+    )
+  })
+
+  test("reads messages proxy plugin and editor versions from config instead of state", () => {
+    useTempClientVersionsConfig({ vsCode: "9.9.9", copilotChat: "8.8.8" })
+
+    const headers: Record<string, string> = {}
+    prepareMessageProxyHeaders(headers, proxyState)
+
+    // proxyState.vsCodeVersion stays "1.144.0": the plugin header must use
+    // the configured Copilot Chat version, the editor header the configured
+    // VS Code version, without any manual state assignment.
+    expect(headers["Editor-Plugin-Version"]).toBe("copilot-chat/8.8.8")
+    expect(headers["Editor-Version"]).toBe("vscode/9.9.9")
+    // The Claude agent identity survives version overrides.
+    expect(headers["User-Agent"]).toStartWith("vscode_claude_code/")
+  })
+
+  test("falls back to configured client versions for WebSocket headers", () => {
+    useTempClientVersionsConfig({ vsCode: "9.9.9", copilotChat: "8.8.8" })
+
+    const headers = copilotWebSocketHeaders({
+      authorization: "Bearer test-token",
+    })
+
+    expect(headers["Editor-Plugin-Version"]).toBe("copilot-chat/8.8.8")
+    expect(headers["Editor-Version"]).toBe("vscode/9.9.9")
+    // The WebSocket transport keeps its pinned node identity.
+    expect(headers["user-agent"]).toBe("node")
+
+    const prepared = copilotWebSocketHeaders({
+      authorization: "Bearer test-token",
+      "editor-version": "vscode/2.3.4",
+      "editor-plugin-version": "copilot-chat/5.6.7",
+    })
+    expect(prepared["Editor-Version"]).toBe("vscode/2.3.4")
+    expect(prepared["Editor-Plugin-Version"]).toBe("copilot-chat/5.6.7")
+    expect(prepared["user-agent"]).toBe("node")
+  })
 })

@@ -1,6 +1,6 @@
-const FALLBACK = "1.144.0"
+import { getClientVersions } from "~/lib/config/config-store"
 
 export async function getVSCodeVersion() {
   await Promise.resolve()
-  return FALLBACK
+  return getClientVersions().vsCode
 }

@@ -1,8 +1,8 @@
 import consola from "consola"
 import { type ServerSentEventMessage } from "fetch-event-stream"
 import { getConfig } from "~/lib/config"
+import { getClientVersions } from "~/lib/config/config-store"
 import { readResponsesStreamEvent } from "~/lib/http/responses-stream-event"
-import { COPILOT_VERSION } from "~/lib/providers/api-config"
 import { state } from "~/lib/state"
 
 import { getCommonProperties } from "./identity"
@@ -77,7 +77,7 @@ function createEnvelope(
         name: eventName,
         properties: {
           ...getCommonProperties({
-            vsCodeVersion: state.vsCodeVersion ?? "",
+            vsCodeVersion: getClientVersions().vsCode,
             vsCodeSessionId: state.vsCodeSessionId,
             macMachineId: state.macMachineId,
             vsCodeDeviceId: state.vsCodeDeviceId,
@@ -494,7 +494,7 @@ function trackCodeEditEvents(context: TelemetryRequestContext): void {
     presentation: "highlightedEdit",
     feature: "sideBarChat",
     sourceExtensionId: "github.copilot-chat",
-    sourceExtensionVersion: COPILOT_VERSION,
+    sourceExtensionVersion: getClientVersions().copilotChat,
     languageId: context.languageId,
     modeId: context.mode === "plan" ? "custom" : context.mode,
     modelId: resolveAdoptionModel(context).replace(/[/\\]/g, "|"),

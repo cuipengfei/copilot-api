@@ -1,6 +1,11 @@
-import { describe, expect, it } from "bun:test"
+import { afterEach, describe, expect, it } from "bun:test"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 
+import { invalidateConfigCache, reloadConfig } from "~/lib/config/config-store"
 import { COPILOT_VERSION } from "~/lib/providers/api-config"
+import { PATHS } from "~/lib/storage/paths"
 import { getCommonProperties } from "../src/services/telemetry/identity"
 
 describe("telemetry identity", () => {
@@ -50,6 +55,74 @@ describe("telemetry identity", () => {
       editor_plugin_version: `copilot-chat/${COPILOT_VERSION}`,
       sku: "",
       copilot_trackingId: "",
+    })
+  })
+})
+
+describe("telemetry identity: configured client versions", () => {
+  const originalAppDir = PATHS.APP_DIR
+  const originalConfigPath = PATHS.CONFIG_PATH
+  const tempDirs: string[] = []
+
+  afterEach(() => {
+    PATHS.APP_DIR = originalAppDir
+    PATHS.CONFIG_PATH = originalConfigPath
+    invalidateConfigCache()
+    for (const dir of tempDirs.splice(0)) {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  function useTempConfigPath() {
+    const dir = mkdtempSync(join(tmpdir(), "telemetry-identity-"))
+    tempDirs.push(dir)
+    PATHS.APP_DIR = dir
+    const configPath = join(dir, "config.json")
+    PATHS.CONFIG_PATH = configPath
+    return configPath
+  }
+
+  function writeClientVersionsConfig(
+    configPath: string,
+    clientVersions: { vsCode?: string; copilotChat?: string },
+  ) {
+    writeFileSync(configPath, JSON.stringify({ clientVersions }))
+  }
+
+  it("uses configured clientVersions for extension version fields", () => {
+    const configPath = useTempConfigPath()
+    writeClientVersionsConfig(configPath, {
+      vsCode: "1.155.0",
+      copilotChat: "0.80.0",
+    })
+    reloadConfig()
+    expect(getCommonProperties({ vsCodeVersion: "2.222.0" })).toMatchObject({
+      common_extversion: "0.80.0",
+      editor_plugin_version: "copilot-chat/0.80.0",
+      common_vscodeversion: "2.222.0",
+      editor_version: "vscode/2.222.0",
+    })
+  })
+
+  it("updates extension version fields after a config reload", () => {
+    const configPath = useTempConfigPath()
+    writeClientVersionsConfig(configPath, { copilotChat: "0.80.0" })
+    reloadConfig()
+    expect(getCommonProperties({})).toMatchObject({
+      common_extversion: "0.80.0",
+      editor_plugin_version: "copilot-chat/0.80.0",
+    })
+
+    writeClientVersionsConfig(configPath, {
+      vsCode: "1.156.0",
+      copilotChat: "0.81.0",
+    })
+    reloadConfig()
+    expect(getCommonProperties({ vsCodeVersion: "3.1.4" })).toMatchObject({
+      common_extversion: "0.81.0",
+      editor_plugin_version: "copilot-chat/0.81.0",
+      common_vscodeversion: "3.1.4",
+      editor_version: "vscode/3.1.4",
     })
   })
 })

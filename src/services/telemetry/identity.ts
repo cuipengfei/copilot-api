@@ -1,4 +1,4 @@
-import { COPILOT_VERSION } from "~/lib/providers/api-config"
+import { getClientVersions } from "~/lib/config/config-store"
 
 /**
  * Build common telemetry properties shared across all events.
@@ -18,9 +18,10 @@ export function getCommonProperties({
   macMachineId?: string
   vsCodeDeviceId?: string
 }): Record<string, string> {
+  const copilotChat = getClientVersions().copilotChat
   return {
     common_extname: "copilot-chat",
-    common_extversion: COPILOT_VERSION,
+    common_extversion: copilotChat,
     common_vscodeversion: vsCodeVersion ?? "",
     common_vscodesessionid: vsCodeSessionId ?? "",
     common_vscodemachineid: macMachineId ?? "",
@@ -31,7 +32,7 @@ export function getCommonProperties({
     common_remotename: "none",
     common_isnewappinstall: "",
     editor_version: `vscode/${vsCodeVersion ?? ""}`,
-    editor_plugin_version: `copilot-chat/${COPILOT_VERSION}`,
+    editor_plugin_version: `copilot-chat/${copilotChat}`,
     sku: sku ?? "",
     copilot_trackingId: copilotTrackingId ?? "",
   }

@@ -14,6 +14,11 @@ export type ProviderType =
 
 export type ToolContentSupportType = "array" | "image" | "pdf"
 
+export interface ClientVersionsConfig {
+  vsCode?: string
+  copilotChat?: string
+}
+
 export interface SmallModelsConfig {
   codex?: string
   copilot?: string
@@ -161,4 +166,8 @@ export interface AppConfig {
   autoDiscovery?: { models?: Array<string> }
   // Days of token_usage_events to keep. Unset means keep every row.
   tokenUsageRetentionDays?: number
+  // Client versions this gateway identifies as when talking to the Copilot
+  // backend. Invalid values fall back to defaults at load time; the raw
+  // on-disk values are preserved.
+  clientVersions?: ClientVersionsConfig
 }

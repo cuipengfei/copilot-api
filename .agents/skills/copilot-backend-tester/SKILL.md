@@ -171,7 +171,7 @@ curl -sS https://api.github.com/copilot_internal/user \
 
 脚本目录为 `.agents/skills/copilot-backend-tester/scripts/`；`.claude/skills/copilot-backend-tester` 只是兼容指针。
 
-所有脚本均为 `.mjs`，由 Bun 直接运行（`bun <script>.mjs`）。脚本共享 `copilot-auth.mjs`（token exchange、版本常量运行时读取、凭证优先级），输出辅助共享 `probe-common.mjs`（脱敏、响应头过滤、SSE 透传）。不要为单次探针重新实现 `/token` 或硬编码旧版本。
+所有脚本均为 `.mjs`，由 Bun 直接运行（`bun <script>.mjs`）。脚本共享 `copilot-auth.mjs`（token exchange、经 getClientVersions() 与源码实时读取版本与协议常量、凭证优先级），输出辅助共享 `probe-common.mjs`（脱敏、响应头过滤、SSE 透传）。不要为单次探针重新实现 `/token` 或硬编码旧版本。
 
 Fusion 探测使用 `test-fusion-select.mjs`，默认执行去重后的共享条件及真实源码条件，`--runtime-seeds` 只选择原始四题。输出始终是单个脱敏 JSON 报告。
 
@@ -197,7 +197,7 @@ bun .agents/skills/copilot-backend-tester/scripts/test-chat-completions.mjs \
 
 ## 版本和 headers
 
-版本不是 skill 的静态事实。请求头与身份常量（`COPILOT_VERSION`、`API_VERSION`、`x-github-api-version`、VS Code fallback、编辑器身份头）由 `copilot-auth.mjs` 运行时从仓库源码读取，每次探针取当前值；不要把某次读取结果复制为永久默认值。
+版本不是 skill 的静态事实。VS Code 与 Copilot Chat 版本由 `copilot-auth.mjs` 经 `getClientVersions()` 实时解析（含 `config.json` 覆盖与默认值），`API_VERSION` 等其余请求头常量运行时从仓库源码读取，每次探针取当前值；不要把某次读取结果复制为永久默认值。
 
 修改或排查选模与 header 行为时先读：
 
@@ -205,7 +205,7 @@ bun .agents/skills/copilot-backend-tester/scripts/test-chat-completions.mjs \
 - `src/services/copilot/get-fusion-selection.ts` — `POST /model/fusion` 请求体、Fusion 响应校验
 - `src/lib/auto-probe-prompts.ts` — `ProbeCondition`、`getProbeConditions()`、四档 Auto 条件和两个 Fusion 版本共用的题面
 - `src/lib/auto-session.ts` — 进程内存 session 配对、预热/刷新/过期、`sampleHardSnippet()` 真实片段采样
-- `src/services/get-vscode-version.ts` — VS Code fallback
+- `src/lib/config/client-versions.ts` / `src/services/get-vscode-version.ts` — 默认客户端版本与 VS Code 版本解析
 - `src/services/github/get-copilot-token.ts` — `/copilot_internal/v2/token`
 
 如需说明“仓库当前值”，引用读取时的源码值和观测结果。

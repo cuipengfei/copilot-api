@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 import { createServer } from "node:http"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
 import { Hono } from "hono"
 import { traceIdMiddleware } from "~/lib/http/trace"
 
@@ -12,6 +15,8 @@ import { COMPACT_REQUEST } from "~/lib/http/compact"
 import { HTTPError } from "~/lib/http/error"
 import { state } from "~/lib/state"
 import { requestContext } from "~/lib/http/request-context"
+import { invalidateConfigCache, reloadConfig } from "~/lib/config/config-store"
+import { PATHS } from "~/lib/storage/paths"
 import { isAsyncIterable } from "~/lib/utils"
 import { createMessages } from "~/services/copilot/create-messages"
 import { getVSCodeVersion } from "~/services/get-vscode-version"
@@ -32,6 +37,33 @@ const originalState = {
   forceAgent: state.forceAgent,
   tokenBasedBilling: state.tokenBasedBilling,
   copilotTelemetryEnabled: state.copilotTelemetryEnabled,
+}
+const originalAppDir = PATHS.APP_DIR
+const originalConfigPath = PATHS.CONFIG_PATH
+const tempConfigDirs: Array<string> = []
+
+const useTempClientVersionsConfig = (clientVersions: unknown): void => {
+  const tempDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "messages-headers-client-versions-"),
+  )
+  tempConfigDirs.push(tempDir)
+  PATHS.APP_DIR = tempDir
+  PATHS.CONFIG_PATH = path.join(tempDir, "config.json")
+  fs.writeFileSync(
+    PATHS.CONFIG_PATH,
+    `${JSON.stringify({ clientVersions })}\n`,
+    "utf8",
+  )
+  reloadConfig()
+}
+
+const restoreTempConfig = (): void => {
+  PATHS.APP_DIR = originalAppDir
+  PATHS.CONFIG_PATH = originalConfigPath
+  invalidateConfigCache()
+  while (tempConfigDirs.length > 0) {
+    fs.rmSync(tempConfigDirs.pop()!, { recursive: true, force: true })
+  }
 }
 
 const responsePayload: AnthropicResponse = {
@@ -114,6 +146,7 @@ beforeEach(async () => {
 })
 
 afterEach(() => {
+  restoreTempConfig()
   globalThis.fetch = originalFetch
   Object.assign(state, originalState)
   if (originalOauthApp === undefined) {
@@ -358,6 +391,21 @@ describe("Messages proxy request headers", () => {
     expect(getRequestHeaders().connection).toBeUndefined()
     expect(getRequestHeaders()["VScode-SessionId"]).toBeUndefined()
     expect(getRequestHeaders()["VScode-MachineId"]).toBeUndefined()
+  })
+
+  test("reads configured client versions for the proxy identity", async () => {
+    useTempClientVersionsConfig({ vsCode: "9.9.9", copilotChat: "8.8.8" })
+    await createClaudeMessages(createPayload(), undefined, {
+      requestId: "request-1",
+    })
+
+    // Do not refresh state.vsCodeVersion after reloading the configuration.
+    expect(getRequestHeaders().Authorization).toBe("Bearer test-github-token")
+    expect(getRequestHeaders()["Editor-Plugin-Version"]).toBe(
+      "copilot-chat/8.8.8",
+    )
+    expect(getRequestHeaders()["Editor-Version"]).toBe("vscode/9.9.9")
+    expect(getRequestHeaders()["User-Agent"]).toStartWith("vscode_claude_code/")
   })
 })
 

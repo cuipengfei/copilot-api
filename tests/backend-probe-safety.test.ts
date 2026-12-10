@@ -1,6 +1,17 @@
-import { describe, expect, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
 
-import { copilotSelectionHeaders } from "../.agents/skills/copilot-backend-tester/scripts/copilot-auth.mjs"
+import { DEFAULT_CLIENT_VERSIONS } from "~/lib/config/client-versions"
+import { invalidateConfigCache, reloadConfig } from "~/lib/config/config-store"
+import { PATHS, reconfigurePaths } from "~/lib/storage/paths"
+
+import {
+  copilotAuthInit,
+  copilotCommonHeaders,
+  copilotSelectionHeaders,
+} from "../.agents/skills/copilot-backend-tester/scripts/copilot-auth.mjs"
 import { sanitizeJson } from "../.agents/skills/copilot-backend-tester/scripts/probe-common.mjs"
 
 const auth = {
@@ -159,5 +170,121 @@ describe("backend probe selection headers", () => {
         }
       }
     }
+  })
+})
+
+const ORIGINAL_PATHS = { ...PATHS }
+const ORIGINAL_GITHUB_TOKEN = process.env.COPILOT_API_GITHUB_TOKEN
+const ORIGINAL_FETCH = globalThis.fetch
+const TEST_GITHUB_TOKEN = "ghp_backend_probe_test_token"
+let backendProbeTempDir: string
+const exchangeCalls: Array<{ url: string; headers: Headers }> = []
+
+describe("backend probe auth init client versions", () => {
+  beforeEach(() => {
+    backendProbeTempDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "copilot-api-backend-probe-"),
+    )
+    reconfigurePaths({
+      homeDir: backendProbeTempDir,
+      oauthApp: "",
+      enterpriseUrl: "",
+    })
+    invalidateConfigCache()
+    exchangeCalls.length = 0
+    process.env.COPILOT_API_GITHUB_TOKEN = TEST_GITHUB_TOKEN
+    globalThis.fetch = ((
+      input: Parameters<typeof fetch>[0],
+      init?: RequestInit,
+    ) => {
+      exchangeCalls.push({
+        url: input instanceof Request ? input.url : input.toString(),
+        headers: new Headers(init?.headers),
+      })
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            token: "tid_backend_probe_test",
+            endpoints: { api: "https://api.githubcopilot.com" },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+    }) as typeof fetch
+  })
+
+  afterEach(() => {
+    globalThis.fetch = ORIGINAL_FETCH
+    if (ORIGINAL_GITHUB_TOKEN === undefined) {
+      delete process.env.COPILOT_API_GITHUB_TOKEN
+    } else {
+      process.env.COPILOT_API_GITHUB_TOKEN = ORIGINAL_GITHUB_TOKEN
+    }
+    Object.assign(PATHS, ORIGINAL_PATHS)
+    invalidateConfigCache()
+    fs.rmSync(backendProbeTempDir, { recursive: true, force: true })
+  })
+
+  test("token exchange and common headers carry the shared default client versions", async () => {
+    const auth = await copilotAuthInit("https://proxy.invalid", {
+      expectedAccount: "individual",
+    })
+
+    expect(auth.copilotVersion).toBe(DEFAULT_CLIENT_VERSIONS.copilotChat)
+    expect(auth.vscodeVersion).toBe(DEFAULT_CLIENT_VERSIONS.vsCode)
+
+    expect(exchangeCalls).toHaveLength(1)
+    const exchange = exchangeCalls[0]
+    expect(exchange.url).toBe(
+      "https://api.github.com/copilot_internal/v2/token",
+    )
+    expect(exchange.headers.get("authorization")).toBe(
+      `token ${TEST_GITHUB_TOKEN}`,
+    )
+    expect(exchange.headers.get("user-agent")).toBe(
+      `GitHubCopilotChat/${DEFAULT_CLIENT_VERSIONS.copilotChat}`,
+    )
+
+    const common = copilotCommonHeaders(auth)
+    expect(common["editor-version"]).toBe(
+      `vscode/${DEFAULT_CLIENT_VERSIONS.vsCode}`,
+    )
+    expect(common["editor-plugin-version"]).toBe(
+      `copilot-chat/${DEFAULT_CLIENT_VERSIONS.copilotChat}`,
+    )
+    expect(common["user-agent"]).toBe(
+      `GitHubCopilotChat/${DEFAULT_CLIENT_VERSIONS.copilotChat}`,
+    )
+  })
+
+  test("token exchange and common headers pick up explicitly overridden versions after a reload", async () => {
+    const before = await copilotAuthInit("https://proxy.invalid", {
+      expectedAccount: "individual",
+    })
+    expect(before.vscodeVersion).toBe(DEFAULT_CLIENT_VERSIONS.vsCode)
+
+    fs.writeFileSync(
+      PATHS.CONFIG_PATH,
+      JSON.stringify({
+        clientVersions: { vsCode: "10.1.2", copilotChat: "3.4.5" },
+      }),
+    )
+    reloadConfig()
+
+    const auth = await copilotAuthInit("https://proxy.invalid", {
+      expectedAccount: "individual",
+    })
+
+    expect(auth.vscodeVersion).toBe("10.1.2")
+    expect(auth.copilotVersion).toBe("3.4.5")
+
+    expect(exchangeCalls).toHaveLength(2)
+    const exchange = exchangeCalls[1]
+    expect(exchange.headers.get("user-agent")).toBe("GitHubCopilotChat/3.4.5")
+
+    const common = copilotCommonHeaders(auth)
+    expect(common["editor-version"]).toBe("vscode/10.1.2")
+    expect(common["editor-plugin-version"]).toBe("copilot-chat/3.4.5")
+    expect(common["user-agent"]).toBe("GitHubCopilotChat/3.4.5")
   })
 })

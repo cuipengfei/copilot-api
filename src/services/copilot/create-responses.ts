@@ -27,6 +27,7 @@ import {
   getUpstreamTransportConfig,
   isOutputEncryptedContentDisabled,
 } from "~/lib/config"
+import { getClientVersions } from "~/lib/config/config-store"
 import {
   logCopilotQuotaSnapshots,
   logCopilotRateLimits,
@@ -513,7 +514,16 @@ export const buildResponsesWebSocketPoolKey = (
       ].join(":")
     : "main"
 
-  return [tokenFingerprint, payload.model, requestId, subagentKey]
+  const { vsCode, copilotChat } = getClientVersions()
+
+  return [
+    tokenFingerprint,
+    payload.model,
+    requestId,
+    subagentKey,
+    vsCode,
+    copilotChat,
+  ]
     .map(encodePoolKeyPart)
     .join("|")
 }

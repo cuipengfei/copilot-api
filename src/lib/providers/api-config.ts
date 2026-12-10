@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto"
 import { assertGitHubCopilotEnabled } from "./github-copilot-provider"
 
 import { COMPACT_REQUEST, type CompactType } from "~/lib/http/compact"
+import { getClientVersions } from "~/lib/config/config-store"
+import { DEFAULT_CLIENT_VERSIONS } from "~/lib/config/client-versions"
 
 import type { State } from "../state"
 
@@ -164,14 +166,10 @@ const OPENCODE_VERSION = "opencode/1.14.29"
 const OPENCODE_LLM_USER_AGENT =
   "opencode/1.14.29 ai-sdk/provider-utils/4.0.23 runtime/bun/1.3.13, opencode/1.14.29"
 
-const COPILOT_VERSION = "0.72.0"
-const EDITOR_PLUGIN_VERSION = `copilot-chat/${COPILOT_VERSION}`
-const USER_AGENT = `GitHubCopilotChat/${COPILOT_VERSION}`
+export const COPILOT_VERSION = DEFAULT_CLIENT_VERSIONS.copilotChat
 const CLAUDE_CODE_VERSION = "2.1.304"
 const CLAUDE_AGENT_SDK_VERSION = "0.3.304"
 const CLAUDE_AGENT_USER_AGENT = `vscode_claude_code/${CLAUDE_CODE_VERSION} (external, sdk-ts, agent-sdk/${CLAUDE_AGENT_SDK_VERSION})`
-const COPILOT_WEBSOCKET_VERSION = COPILOT_VERSION
-const EDITOR_WEBSOCKET_PLUGIN_VERSION = `copilot-chat/${COPILOT_WEBSOCKET_VERSION}`
 
 const API_VERSION = "2026-08-01"
 const WEBSOCKET_API_VERSION = API_VERSION
@@ -214,6 +212,7 @@ export const prepareMessageProxyHeaders = (
   }
 
   if (!state.githubToken) throw new Error("GitHub token not found")
+  const { vsCode, copilotChat } = getClientVersions()
 
   // Preserve the Claude agent's fresh request ID for every upstream request.
   const requestIdValue = randomUUID()
@@ -244,8 +243,11 @@ export const prepareMessageProxyHeaders = (
   )
   Object.assign(proxyHeaders, {
     "Editor-Device-Id": source("editor-device-id", state.vsCodeDeviceId),
-    "Editor-Plugin-Version": `copilot-chat/${state.vsCodeVersion}`,
-    "Editor-Version": source("editor-version", `vscode/${state.vsCodeVersion}`),
+    "Editor-Plugin-Version": source(
+      "editor-plugin-version",
+      `copilot-chat/${copilotChat}`,
+    ),
+    "Editor-Version": source("editor-version", `vscode/${vsCode}`),
   })
 
   for (const headerName of Object.keys(headers)) {
@@ -264,7 +266,7 @@ export const githubUserHeaders = (state: State): Record<string, string> => {
   return {
     accept: "application/vnd.github+json",
     authorization: `token ${state.githubToken}`,
-    "user-agent": USER_AGENT,
+    "user-agent": `GitHubCopilotChat/${getClientVersions().copilotChat}`,
     "x-github-api-version": "2022-11-28",
     "x-vscode-user-agent-library-version": "electron-fetch",
   }
@@ -332,6 +334,7 @@ export const copilotWebSocketHeaders = (
     return omitHeader(preparedHeaders, "x-initiator")
   }
 
+  const { vsCode, copilotChat } = getClientVersions()
   const requestId =
     getPreparedHeader(preparedHeaders, "x-request-id") ?? randomUUID()
   const source = createHeaderResolver(preparedHeaders)
@@ -366,9 +369,9 @@ export const copilotWebSocketHeaders = (
     "Editor-Device-Id": source("editor-device-id"),
     "Editor-Plugin-Version": source(
       "editor-plugin-version",
-      EDITOR_WEBSOCKET_PLUGIN_VERSION,
+      `copilot-chat/${copilotChat}`,
     ),
-    "Editor-Version": source("editor-version"),
+    "Editor-Version": source("editor-version", `vscode/${vsCode}`),
   })
 
   setPreparedHeader(
@@ -430,13 +433,14 @@ const githubCopilotHeaders = (
   vision: boolean = false,
 ) => {
   const requestIdValue = requestId ?? randomUUID()
+  const { vsCode, copilotChat } = getClientVersions()
   const headers: Record<string, string> = {
     Authorization: `Bearer ${state.copilotToken}`,
     "content-type": standardHeaders()["content-type"],
     "editor-device-id": state.vsCodeDeviceId,
-    "editor-version": `vscode/${state.vsCodeVersion}`,
-    "editor-plugin-version": EDITOR_PLUGIN_VERSION,
-    "user-agent": USER_AGENT,
+    "editor-version": `vscode/${vsCode}`,
+    "editor-plugin-version": `copilot-chat/${copilotChat}`,
+    "user-agent": `GitHubCopilotChat/${copilotChat}`,
     "openai-intent": "conversation-agent",
     "x-github-api-version": API_VERSION,
     "x-request-id": requestIdValue,
@@ -469,7 +473,7 @@ export const githubHeaders = (state: State): Record<string, string> => {
   }
   return {
     authorization: `token ${state.githubToken}`,
-    "user-agent": USER_AGENT,
+    "user-agent": `GitHubCopilotChat/${getClientVersions().copilotChat}`,
     "x-github-api-version": "2025-04-01",
     "x-vscode-user-agent-library-version": "electron-fetch",
   }
@@ -479,5 +483,3 @@ export const GITHUB_BASE_URL = "https://github.com"
 export const GITHUB_CLIENT_ID = "Iv1.b507a08c87ecfe98"
 export const GITHUB_APP_SCOPES = ["read:user"].join(" ")
 export const OPENCODE_GITHUB_CLIENT_ID = "Ov23li8tweQw6odWQebz"
-
-export { COPILOT_VERSION }

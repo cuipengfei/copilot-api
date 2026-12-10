@@ -39,6 +39,7 @@ let tempDir: string
 let originalState: State
 let setupCopilotTokenMock: Mock<typeof tokens.setupCopilotToken>
 let stopModelsRefreshLoopMock: Mock<typeof models.stopModelsRefreshLoop>
+let cacheVSCodeVersionMock: Mock<typeof vscode.cacheVSCodeVersion>
 
 function saveConfig(overrides: AppConfig = {}): void {
   writeConfigToDisk({
@@ -93,7 +94,10 @@ beforeEach(() => {
     models,
     "stopModelsRefreshLoop",
   ).mockImplementation(() => {})
-  spyOn(vscode, "cacheVSCodeVersion").mockResolvedValue(undefined)
+  cacheVSCodeVersionMock = spyOn(
+    vscode,
+    "cacheVSCodeVersion",
+  ).mockResolvedValue(undefined)
   spyOn(vscode, "cacheMacMachineId").mockImplementation(() => {})
   spyOn(vscode, "cacheVsCodeSessionId").mockImplementation(() => {})
   spyOn(vscode, "cacheVsCodeDeviceId").mockResolvedValue(undefined)
@@ -163,6 +167,35 @@ describe("running server config reload", () => {
     await reloadServerConfig()
     await reloadServerConfig()
     expect(tokens.setupCopilotToken).toHaveBeenCalledTimes(1)
+  })
+
+  test("refreshes the Copilot client versions from disk when the GitHub token is unchanged", async () => {
+    cacheVSCodeVersionMock.mockRestore()
+    saveConfig({ providers: { "github-copilot": { enabled: true } } })
+    await reloadServerConfig()
+    const initialModels = state.models
+    expect(initialModels).toBeDefined()
+
+    const config = JSON.parse(
+      fs.readFileSync(PATHS.CONFIG_PATH, "utf8"),
+    ) as Record<string, unknown>
+    fs.writeFileSync(
+      PATHS.CONFIG_PATH,
+      JSON.stringify({
+        ...config,
+        clientVersions: { vsCode: "1.150.0", copilotChat: "0.80.0" },
+      }),
+    )
+    await reloadServerConfig()
+
+    expect(state.vsCodeVersion).toBe("1.150.0")
+    expect(state.githubToken).toBe("saved-github-token")
+    expect(state.copilotToken).toBe("copilot-saved-github-token")
+    expect(tokens.setupCopilotToken).toHaveBeenCalledTimes(1)
+    expect(models.cacheModels).toHaveBeenCalledTimes(1)
+    expect(state.githubTokenSource).toBe("file")
+    expect(state.models).toBe(initialModels)
+    expect(tokens.logUser).toHaveBeenCalledTimes(1)
   })
 
   test("reloads changed GitHub credentials without restarting the process", async () => {

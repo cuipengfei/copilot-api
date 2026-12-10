@@ -176,6 +176,24 @@ Most settings can keep their defaults. Change only the fields you need. A provid
   History is separated by listening instance and writer in `probe-history/<instanceId>/<writer>/conditions.json` and `runs/YYYY-MM-DD.jsonl`, under the active OAuth namespace in `COPILOT_API_HOME` or the default application directory. Runtime owns its `runtime` directory, while each tester run owns a separate writer directory. Readers merge conditions and observations. Exact prompts are saved only after credential checks and are excluded from standard output together with source text, tokens, and authentication headers. Restarted discovery replays historical conditions to obtain current tokens. Historical models and costs describe observations on their recorded dates. Actual discounts are checked from upstream `copilot_usage` against same-model no-token requests. Expected discounts are not multiplied into billed costs again.
   Startup logs `wanted` once; `obtained` is the union of models with at least one valid candidate under the current credential, and `missing` is the subset of `wanted` without one. It also logs `fusion_obtained`, `auto_obtained`, `fusion_missing`, and `auto_missing` for per-source coverage. Budget expiry reports a snapshot; an unchanged final snapshot is not repeated, and the startup result and snapshot keep the full two-source lists. A single-source round logs only `source`, `reason`, and that source's `missing` on start, then only `source`, the models that source newly covered this round, and its `missing` on end; `added` never includes the other source's models. The first valid candidate for a model and source, a 10% to 30% upgrade, an expired or rejected reacquisition, and a successful timer or explicit refresh log at info; a background re-fetch that repeats coverage over a still-valid candidate of the same source logs `refresh` at debug and still updates the token, expiry, and refresh timer, and a successful renewal is logged only after a valid candidate is registered. Per-request selection is logged by the auto-session helper shared by HTTP and WebSocket: normal model IDs omit outer double quotes; unusual model IDs keep JSON quoting and escaping, with control characters escaped on one line; only on a TTY with color enabled does the normal model ID use the same color as IN logs, with hit green and miss yellow, while `NO_COLOR` or non-TTY output is plain text. WebSocket passes no selection, uses `transport=websocket`, and records no duplicate reason field. Tokens, headers, prompts, and session identifiers are never logged. The expected discount describes the source of the attached token, while actual cost continues to use upstream `copilot_usage` without applying 30%/10% again. Repeated identical network failures within a probe use debug after the first warning, with one recovery message. Expired and old-credential pairings are excluded from coverage.
 
+### Client versions
+
+Both fields are optional and can be overridden independently. Values must match the format `major.minor.patch`, optionally followed by `-` and letters, digits, dots, underscores or hyphens. An invalid value logs a warning and falls back to the default for that field without rewriting the stored configuration.
+
+```json
+{
+  "clientVersions": {
+    "vsCode": "1.155.0",
+    "copilotChat": "0.80.0"
+  }
+}
+```
+
+- **clientVersions.vsCode:** VS Code version in HTTP and Responses WebSocket headers and telemetry. Defaults to `1.144.0`.
+- **clientVersions.copilotChat:** Copilot Chat extension version in HTTP headers, telemetry, and Responses WebSocket version headers. Defaults to `0.72.0`.
+
+After manual edits, restart the server or call `POST /admin/config/reload`. HTTP requests and telemetry then use the new versions. WebSocket connections opened before the reload keep the old versions; subsequent connections use the new ones.
+
 ### Usage history
 
 - **tokenUsageRetentionDays:** How many days of rows to keep in `token_usage_events`. Omit the field to keep every row. A positive integer deletes rows older than that many days when the gateway starts and once a day after that. Zero, negative, and non-integer values are ignored and nothing is deleted.

@@ -15,6 +15,7 @@ import {
   invalidateCodexRuntime,
   stopCopilotRefreshLoop,
 } from "~/lib/auth/token"
+import { cacheVSCodeVersion } from "~/services/vscode-env"
 import { stopModelsRefreshLoop } from "~/services/copilot/models-cache"
 
 let pendingReload: Promise<void> = Promise.resolve()
@@ -80,6 +81,8 @@ async function applyConfigReload(): Promise<void> {
     consola.debug(
       "Config reload: GitHub token unchanged and Copilot runtime ready; keeping current credentials",
     )
+    // clientVersions can change on disk without touching the token.
+    await cacheVSCodeVersion()
     return
   }
 

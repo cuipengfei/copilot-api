@@ -7,6 +7,15 @@ import {
   mock,
   spyOn,
 } from "bun:test"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import {
+  invalidateConfigCache,
+  mergeConfigWithDefaults,
+  reloadConfig,
+} from "~/lib/config/config-store"
+import { PATHS } from "~/lib/storage/paths"
 
 let mockTelemetryEnabled: boolean | undefined = false
 
@@ -47,6 +56,8 @@ function getMockConfig(): {
   }
 }
 
+const actualMergeConfigWithDefaults = mergeConfigWithDefaults
+
 void mock.module("~/lib/config", () => ({
   getConfig: getMockConfig,
   getExtraPromptForModel: (model: string): string =>
@@ -56,7 +67,7 @@ void mock.module("~/lib/config", () => ({
     getMockConfig().modelReasoningEfforts[model] ?? "high",
   shouldCompactUseSmallModel: (): boolean =>
     getMockConfig().compactUseSmallModel,
-  mergeConfigWithDefaults: getMockConfig,
+  mergeConfigWithDefaults: actualMergeConfigWithDefaults,
 }))
 
 import type {
@@ -65,6 +76,7 @@ import type {
 } from "../src/services/telemetry/types"
 import {
   initTelemetry,
+  scheduleFeedbackEvents,
   schedulePostResponseEvents,
 } from "../src/services/telemetry/telemetry"
 
@@ -370,5 +382,95 @@ describe("schedulePostResponseEvents", () => {
 
     expect(timers).toHaveLength(0)
     expect(fetchCalls).toHaveLength(0)
+  })
+})
+
+describe("client version payload fields", () => {
+  let originalAppDir: string
+  let originalConfigPath: string
+  let tempDir: string
+
+  beforeEach(() => {
+    originalAppDir = PATHS.APP_DIR
+    originalConfigPath = PATHS.CONFIG_PATH
+    tempDir = mkdtempSync(join(tmpdir(), "telemetry-versions-"))
+    PATHS.APP_DIR = tempDir
+    PATHS.CONFIG_PATH = join(tempDir, "config.json")
+  })
+
+  afterEach(() => {
+    PATHS.APP_DIR = originalAppDir
+    PATHS.CONFIG_PATH = originalConfigPath
+    invalidateConfigCache()
+    rmSync(tempDir, { recursive: true, force: true })
+  })
+
+  function setClientVersions(vsCode: string, copilotChat: string): void {
+    writeFileSync(
+      PATHS.CONFIG_PATH,
+      JSON.stringify({
+        auth: { adminApiKey: "test-admin-key" },
+        clientVersions: { vsCode, copilotChat },
+      }),
+    )
+    reloadConfig()
+  }
+
+  it("updates common version payload fields after a config reload", () => {
+    setClientVersions("9.8.7", "6.5.4")
+    runPostResponseEvents(0.1)
+    for (const envelope of envelopes()) {
+      expect(envelope.data.baseData.properties).toMatchObject({
+        common_extversion: "6.5.4",
+        editor_plugin_version: "copilot-chat/6.5.4",
+        common_vscodeversion: "9.8.7",
+        editor_version: "vscode/9.8.7",
+      })
+    }
+
+    fetchCalls = []
+    timers = []
+    schedulePostResponseEvents(context)
+    setClientVersions("9.9.9", "6.6.6")
+    timers[0].fn()
+    expect(fetchCalls).toHaveLength(5)
+    for (const envelope of envelopes()) {
+      expect(envelope.data.baseData.properties).toMatchObject({
+        common_extversion: "6.6.6",
+        editor_plugin_version: "copilot-chat/6.6.6",
+        common_vscodeversion: "9.9.9",
+        editor_version: "vscode/9.9.9",
+      })
+    }
+  })
+
+  it("updates sourceExtensionVersion in both feedback events after a config reload", () => {
+    const names = [
+      "copilot-chat/vscode.editTelemetry.codeSuggested",
+      "copilot-chat/vscode.editTelemetry.codeAccepted",
+    ]
+    setClientVersions("9.8.7", "6.5.4")
+    scheduleFeedbackEvents(context)
+    expect(timers).toHaveLength(1)
+    timers[0].fn()
+    for (const name of names) {
+      expect(event(name).data.baseData.properties).toMatchObject({
+        sourceExtensionId: "github.copilot-chat",
+        sourceExtensionVersion: "6.5.4",
+      })
+    }
+
+    fetchCalls = []
+    timers = []
+    scheduleFeedbackEvents(context)
+    setClientVersions("9.9.9", "6.6.6")
+    timers[0].fn()
+    expect(fetchCalls).toHaveLength(4)
+    for (const name of names) {
+      expect(event(name).data.baseData.properties).toMatchObject({
+        sourceExtensionId: "github.copilot-chat",
+        sourceExtensionVersion: "6.6.6",
+      })
+    }
   })
 })

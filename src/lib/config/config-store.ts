@@ -9,8 +9,10 @@ import {
   type GatewayApiKeyConfig,
 } from "./api-key-config"
 import { PATHS } from "../storage/paths"
+import { normalizeClientVersions } from "./client-versions"
 import type {
   AppConfig,
+  ClientVersionsConfig,
   ContextManagementConfig,
   ProviderConfig,
   ProviderType,
@@ -19,6 +21,7 @@ import type {
 
 export type {
   AppConfig,
+  ClientVersionsConfig,
   CodexReasoningEffort,
   ContextManagementConfig,
   ModelConfig,
@@ -86,7 +89,24 @@ export const defaultConfig: AppConfig = {
   messageApiWebSearchModel: "gpt-6-luna",
 }
 
-let cachedConfig: AppConfig | null = null
+// Normalized clientVersions live in the cache record while the on-disk file keeps raw values.
+interface CachedConfigRecord {
+  config: AppConfig
+  clientVersions: Required<ClientVersionsConfig>
+}
+
+let cachedConfig: CachedConfigRecord | null = null
+
+function getCachedConfig(): CachedConfigRecord {
+  if (cachedConfig === null) {
+    const config = mergeDefaultConfig(readConfigFromDisk()).mergedConfig
+    cachedConfig = {
+      config,
+      clientVersions: normalizeClientVersions(config.clientVersions),
+    }
+  }
+  return cachedConfig
+}
 
 function normalizeAdminApiKey(adminApiKey: unknown): string | null {
   if (typeof adminApiKey !== "string") {
@@ -493,13 +513,15 @@ export function mergeConfigWithDefaults(): AppConfig {
     }
   }
 
-  cachedConfig = migratedConfig
+  cachedConfig = {
+    config: migratedConfig,
+    clientVersions: normalizeClientVersions(migratedConfig.clientVersions),
+  }
   return migratedConfig
 }
 
 export function getConfig(): AppConfig {
-  cachedConfig ??= mergeDefaultConfig(readConfigFromDisk()).mergedConfig
-  return cachedConfig
+  return getCachedConfig().config
 }
 
 // Refresh this process on its next read without rewriting defaults to disk.
@@ -509,6 +531,10 @@ export function invalidateConfigCache(): void {
 
 export function reloadConfig(): AppConfig {
   return mergeConfigWithDefaults()
+}
+
+export function getClientVersions(): Required<ClientVersionsConfig> {
+  return getCachedConfig().clientVersions
 }
 
 export function isMessagesApiEnabled(): boolean {

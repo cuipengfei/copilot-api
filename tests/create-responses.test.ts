@@ -1147,3 +1147,56 @@ describe("Reasoning replay learning", () => {
     expect(state.responsesReplayLearned.size).toBe(0)
   })
 })
+
+describe("websocket pool key client versions", () => {
+  const payload: ResponsesPayload = {
+    input: "hello",
+    model: "gpt-test",
+  }
+  const poolKey = () =>
+    buildResponsesWebSocketPoolKey(payload, {
+      requestId: "request-pool-versions",
+    })
+  const writeClientVersions = (clientVersions?: {
+    vsCode?: string
+    copilotChat?: string
+  }) => {
+    fs.writeFileSync(
+      PATHS.CONFIG_PATH,
+      JSON.stringify(clientVersions === undefined ? {} : { clientVersions }),
+    )
+    invalidateConfigCache()
+  }
+
+  test.each([{ vsCode: "1.150.0" }, { copilotChat: "0.80.0" }])(
+    "separates pool keys when client version changes: %j",
+    (clientVersions) => {
+      const defaultKey = poolKey()
+      writeClientVersions(clientVersions)
+      expect(poolKey()).not.toBe(defaultKey)
+    },
+  )
+
+  test("keeps the pool key stable while both client versions stay unchanged", () => {
+    const clientVersions = { vsCode: "1.150.0", copilotChat: "0.80.0" }
+    writeClientVersions(clientVersions)
+    const firstKey = poolKey()
+    writeClientVersions(clientVersions)
+
+    expect(poolKey()).toBe(firstKey)
+  })
+
+  test.each([{ vsCode: "1.150.0" }, { copilotChat: "0.80.0" }])(
+    "restores the default pool key when clientVersions are removed: %j",
+    (clientVersions) => {
+      const defaultKey = poolKey()
+      writeClientVersions(clientVersions)
+      const changedKey = poolKey()
+      writeClientVersions()
+      const restoredKey = poolKey()
+      expect(changedKey).not.toBe(defaultKey)
+      expect(restoredKey).not.toBe(changedKey)
+      expect(restoredKey).toBe(defaultKey)
+    },
+  )
+})

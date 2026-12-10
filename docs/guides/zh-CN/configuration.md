@@ -203,6 +203,24 @@
   条件历史按监听实例与写入者分别保存到 `probe-history/<instanceId>/<writer>/conditions.json` 和 `runs/YYYY-MM-DD.jsonl`，目录位于当前 `COPILOT_API_HOME` 或默认应用目录的 OAuth 命名空间内。runtime 使用 `runtime` 写入者，tester 使用独立运行 ID，读取时合并条件及观察记录。完整题面只在通过凭据检查后保存到条件文件，标准输出不包含题面、源码、token 或认证头。历史条件可在重启后重新发送并获取当前 token，历史模型与费用只表示对应日期的观察。真实优惠依据上游 `copilot_usage` 及同模型无 token 对照核对，预期优惠不会再次乘入费用。
   启动输出一次 `wanted`；`obtained` 为当前身份下至少有一个有效候选的模型并集，`missing` 为 `wanted` 中没有有效候选的模型；另输出 `fusion_obtained`、`auto_obtained`、`fusion_missing`、`auto_missing` 显示来源覆盖。等待预算到期输出快照，最终列表未变化时不重复输出；启动结果与快照保留完整双来源列表。单来源轮次开始时只输出 source、reason 与该来源 missing，结束时只输出 source、该来源本轮新增的 added 与 missing，added 不包含另一来源。首次取得某模型与来源的有效候选、10% 升至 30%、过期或拒绝后的重新取得、定时器或显式刷新成功使用 info；后台补采重复覆盖尚有效的同来源候选只记 debug，仍更新 token、到期时间与刷新定时器，有效候选登记成功后才输出续期 INFO。取得、升级、失效、续期与逐请求选择字段限于模型 ID、source（`fusion`/`auto`/`none`）、expected_discount、升级时的 previous_discount、endpoint、transport 与固定 reason；逐请求日志由 HTTP 与 WebSocket 共用 auto-session 导出函数输出，常规模型 ID 去除外围双引号，异常模型 ID 保留 JSON 引号与安全转义，控制字符按 JSON 转义保持单行；仅在 TTY 且启用颜色时正常模型 ID 与 IN 同色、命中绿色、未命中黄色，`NO_COLOR` 或非 TTY 为纯文本；WebSocket 不传 selection，记录 `transport=websocket`。不输出 token、header、题面或 session 标识。预期折扣表示本次携带 token 的来源，真实费用沿用上游 `copilot_usage` 字段，不重复乘 30%/10%。同一探测点连续相同网络错误首次输出 warning，重复使用 debug，恢复时输出一次结果。过期与旧凭据配对不计入取得列表。
 
+### 客户端版本
+
+`clientVersions` 的两个字段均可选，可以分别覆盖。值必须为 `major.minor.patch` 格式，可选地在后面添加 `-` 以及字母、数字、点、下划线或连字符。非法值会记录警告，该字段回退到默认值，不会改写磁盘上的配置。
+
+```json
+{
+  "clientVersions": {
+    "vsCode": "1.155.0",
+    "copilotChat": "0.80.0"
+  }
+}
+```
+
+- **clientVersions.vsCode：** HTTP 和 Responses WebSocket 请求头及遥测中的 VS Code 版本，默认 `1.144.0`。
+- **clientVersions.copilotChat：** HTTP 和 Responses WebSocket 请求头及遥测中的 Copilot Chat 扩展版本，默认 `0.72.0`。
+
+手动编辑配置后，重启服务或调用 `POST /admin/config/reload`。此后 HTTP 请求和遥测使用新版本；重载前建立的 WebSocket 连接继续使用旧版本，后续新建连接使用新版本。
+
 ### 用量历史
 
 - **tokenUsageRetentionDays：** 用量历史保留多少天。不填写时一直保留。设为正整数后，网关会在启动时以及之后每天删除早于该天数的记录。零、负数和非整数会被忽略，不会删除任何记录。

@@ -6,6 +6,7 @@
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import { execSync } from "node:child_process"
+import { getClientVersions } from "../../../../src/lib/config/config-store.ts"
 
 const REPO_ROOT = join(import.meta.dirname, "../../../..")
 
@@ -94,8 +95,7 @@ export async function copilotAuthInit(proxyUrl, options) {
   // options: legacy expectedAccount string, or { expectedAccount, signal }.
   const expectedAccount = typeof options === "string" ? options : options?.expectedAccount
   const signal = typeof options === "string" ? undefined : options?.signal
-  const copilotVersion = readSourceConst("COPILOT_VERSION", "src/lib/providers/api-config.ts")
-  const vscodeVersion = readSourceConst("FALLBACK", "src/services/get-vscode-version.ts")
+  const { copilotChat: copilotVersion, vsCode: vscodeVersion } = getClientVersions()
   const apiVersion = readSourceConst("API_VERSION", "src/lib/providers/api-config.ts")
   const githubApiVersion = readSourceHeaderConst("x-github-api-version", "src/lib/providers/api-config.ts")
 
