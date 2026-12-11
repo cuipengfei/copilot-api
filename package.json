@@ -86,7 +86,7 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@opencode-ai/models": "0.0.151",
+    "@opencode-ai/models": "0.0.152",
     "@typescript/native": "npm:typescript@^7.0.2",
     "@types/bun": "^1.4.5",
     "@types/proxy-from-env": "^1.0.4",
@@ -97,7 +97,7 @@
     "eslint-config-prettier": "^10.1.9",
     "eslint-plugin-prettier": "^5.5.7",
     "eslint-plugin-unused-imports": "^4.4.1",
-    "globals": "^17.14.0",
+    "globals": "^17.15.0",
     "happy-dom": "21.0.4",
     "knip": "^6.49.0",
     "lint-staged": "^17.6.3",
