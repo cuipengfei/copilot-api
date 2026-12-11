@@ -37,6 +37,7 @@ import {
   TELEMETRY_ENVELOPE_NAME,
   TELEMETRY_IKEY,
   TELEMETRY_SDK_VERSION,
+  TELEMETRY_SAMPLE_RATE,
   parseSku,
   parseTid,
   type TelemetryEnvelope,
@@ -206,7 +207,7 @@ export function trackEvent(
     eventName,
     properties,
     measurements,
-    sampled: Math.random() <= 0.1,
+    sampled: Math.random() <= TELEMETRY_SAMPLE_RATE,
   })
 }
 

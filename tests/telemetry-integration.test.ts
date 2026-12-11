@@ -80,7 +80,10 @@ import {
   trackGhostTextShown,
   trackPanelRequest,
 } from "~/services/telemetry/telemetry"
-import { DEFAULT_TELEMETRY_ENDPOINT } from "~/services/telemetry/types"
+import {
+  DEFAULT_TELEMETRY_ENDPOINT,
+  TELEMETRY_SAMPLE_RATE,
+} from "~/services/telemetry/types"
 
 const DIRECT_TELEMETRY_ENDPOINT = DEFAULT_TELEMETRY_ENDPOINT
 
@@ -225,7 +228,7 @@ beforeEach(() => {
     scheduledTimers.push({ fn, delay: delay ?? 0 })
     return 0 as never
   }) as unknown as typeof globalThis.setTimeout
-  Math.random = () => 0.1 // Always pass the 10% sampling gate in trackEvent
+  Math.random = () => TELEMETRY_SAMPLE_RATE // Always pass the 5% sampling gate in trackEvent
   mockTelemetryEnabled = false
 
   state.copilotToken = "test-copilot-token"
@@ -1313,7 +1316,7 @@ describe("telemetry integration per-request sampling", () => {
         Math.random = () => {
           if (first) {
             first = false
-            return selected ? 0.1 : 0.9
+            return selected ? TELEMETRY_SAMPLE_RATE : 0.9
           }
           return selected ? 0.99 : 0.01
         }

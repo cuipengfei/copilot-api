@@ -69,6 +69,7 @@ import type {
   TelemetryMode,
   TelemetryRequestContext,
 } from "../src/services/telemetry/types"
+import { TELEMETRY_SAMPLE_RATE } from "../src/services/telemetry/types"
 import {
   clearTelemetryConversations,
   createMockRequestContext,
@@ -118,7 +119,7 @@ beforeEach(() => {
   originalFetch = globalThis.fetch
   originalRandom = Math.random
   originalSetTimeout = globalThis.setTimeout
-  Math.random = () => 0.1
+  Math.random = () => TELEMETRY_SAMPLE_RATE
 
   globalThis.fetch = mock((url: string, options: FetchCall["options"]) => {
     fetchCalls.push({ url, options })
@@ -253,6 +254,24 @@ describe("mock telemetry context", () => {
     )
     expect(context.conversationId).not.toBe(context.messageId)
   })
+
+  it.each([
+    { roll: 0.049, sampled: true },
+    { roll: TELEMETRY_SAMPLE_RATE, sampled: true },
+    { roll: 0.051, sampled: false },
+    { roll: 0.1, sampled: false },
+  ])(
+    "samples the request context at 5% for roll $roll",
+    ({ roll, sampled }) => {
+      Math.random = () => roll
+      expect(
+        createMockRequestContext({
+          requestId: "rate-boundary",
+          model: "gpt-test",
+        }).sampled,
+      ).toBe(sampled)
+    },
+  )
 
   it("shares conversation and advances turns within a session without exposing session ids", () => {
     const first = {
@@ -1164,7 +1183,8 @@ describe("feedback events", () => {
 })
 
 describe("trackEvent sampling and gating", () => {
-  it("sends only events that pass the 10% sampling gate", () => {
+  it("sends only events that pass the 5% sampling gate", () => {
+    Math.random = () => TELEMETRY_SAMPLE_RATE
     trackEvent("sampled.event", { value: "sent" })
     Math.random = () => 0.95
     trackEvent("skipped.event", { value: "skipped" })

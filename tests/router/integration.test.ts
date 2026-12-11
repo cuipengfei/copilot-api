@@ -7,7 +7,11 @@ import { Script, createContext } from "node:vm"
 import {
   createDashboardHandler,
   createRouterHandler,
+  createSseResponse,
   createStickyRouterState,
+  getStatusPayload,
+  getTotalRequestCount,
+  incrementCount,
 } from "../../router/state"
 
 function createFetchStub(
@@ -449,6 +453,271 @@ describe("router handlers", () => {
     expect(await unknown.json()).toEqual({
       error: "no instance serves model: does-not-exist",
     })
+  })
+})
+
+// eslint-disable-next-line max-lines-per-function
+describe("auxiliary request paths", () => {
+  test("forwards /embeddings with model, keeps sticky, records nothing", async () => {
+    const state = createState()
+    state.modelToPorts.set("text-embedding-3-small", [4141, 4142])
+    const proxiedUrls: Array<string> = []
+    const logs: Array<string> = []
+    const fetchImpl = createFetchStub((input) => {
+      proxiedUrls.push(toInputUrl(input))
+      return Promise.resolve(
+        new Response('{"data":[{"embedding":[0.1]}]}', {
+          status: 200,
+          headers: {
+            "x-upstream": "emb",
+            "x-quota-snapshot-premium_interactions":
+              "ent=300&ov=0.0&ovPerm=false&rem=29.7&rst=2026-05-01T00%3A00%3A00Z",
+          },
+        }),
+      )
+    })
+    const handler = createRouterHandler({
+      state,
+      fetchImpl,
+      logger: (line) => logs.push(line),
+      now: () => "2026-03-13T00:00:00.000Z",
+    })
+    const headers = {
+      "content-type": "application/json",
+      "x-session-id": "session-emb",
+      "x-oc-agent": "atlas",
+      "x-oc-provider": "openai",
+    }
+    const first = await handler(
+      new Request("http://localhost/embeddings", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: "text-embedding-3-small",
+          input: "hello",
+        }),
+      }),
+    )
+    const second = await handler(
+      new Request("http://localhost/v1/embeddings?encoding=utf-8", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: "text-embedding-3-small",
+          input: "world",
+        }),
+      }),
+    )
+
+    expect(first.status).toBe(200)
+    expect(second.status).toBe(200)
+    expect(await first.json()).toEqual({ data: [{ embedding: [0.1] }] })
+    expect(first.headers.get("x-upstream")).toBe("emb")
+    expect(proxiedUrls.length).toBe(2)
+    const firstUrl = new URL(proxiedUrls[0])
+    const secondUrl = new URL(proxiedUrls[1])
+    expect(firstUrl.pathname).toBe("/embeddings")
+    expect(secondUrl.pathname).toBe("/v1/embeddings")
+    expect(secondUrl.search).toBe("?encoding=utf-8")
+    expect(firstUrl.port).toBe(secondUrl.port)
+    expect(state.routeHistory).toEqual([])
+    expect(state.portModelCounts.size).toBe(0)
+    expect(state.portLastActive.size).toBe(0)
+    expect(state.totalNanoAiuSinceStart).toBe(0)
+    expect(getTotalRequestCount(state, 4141)).toBe(0)
+    expect(getTotalRequestCount(state, 4142)).toBe(0)
+    const boundPort = state.sessionBindings.get(
+      "session-emb:atlas:text-embedding-3-small",
+    )
+    if (boundPort === undefined) throw new Error("binding missing")
+    expect(boundPort).toBe(Number(firstUrl.port))
+    expect(state.portHeaderSnapshots.get(boundPort)?.premiumUsage).toEqual({
+      used: 210.9,
+      total: 300,
+    })
+    const payload = getStatusPayload(state)
+    expect(payload.sessionBindings).toEqual({})
+    expect(payload.routeHistorySize).toBe(0)
+    expect(
+      logs.some((line) => line.includes("model=text-embedding-3-small")),
+    ).toBe(true)
+  })
+
+  test("forwards decisions and trailing-slash paths via nomodel without recording", async () => {
+    const state = createState()
+    const proxiedTargets: Array<string> = []
+    const fetchImpl = createFetchStub((input) => {
+      const url = new URL(toInputUrl(input))
+      proxiedTargets.push(`${url.pathname}${url.search}`)
+      return Promise.resolve(new Response("{}", { status: 200 }))
+    })
+    const handler = createRouterHandler({ state, fetchImpl, logger: () => {} })
+    const targets = [
+      "/decisions",
+      "/v1/decisions",
+      "/embeddings/",
+      "/v1/embeddings/",
+      "/decisions?trace=1",
+    ]
+    for (const target of targets) {
+      const response = await handler(
+        new Request(`http://localhost${target}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: "{}",
+        }),
+      )
+      expect(response.status).toBe(200)
+      expect(await response.json()).toEqual({})
+    }
+    expect(proxiedTargets).toEqual(targets)
+    expect(state.routeHistory).toEqual([])
+    expect(state.portModelCounts.size).toBe(0)
+    expect(state.portLastActive.size).toBe(0)
+    expect(state.sessionBindings.size).toBe(0)
+  })
+
+  test("auxiliary traffic never skews least-loaded; real LLM requests still record", async () => {
+    const state = createState()
+    state.modelToPorts.set("gpt-4.1", [4141, 4142])
+    state.modelToPorts.set("text-embedding-3-small", [4141, 4142])
+    incrementCount(state, 4141, "gpt-4.1")
+    const proxiedPorts: Array<string> = []
+    const fetchImpl = createFetchStub((input) => {
+      proxiedPorts.push(new URL(toInputUrl(input)).port)
+      return Promise.resolve(new Response("ok"))
+    })
+    const handler = createRouterHandler({ state, fetchImpl, logger: () => {} })
+    for (let i = 0; i < 3; i++) {
+      const response = await handler(
+        new Request("http://localhost/v1/decisions", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-session-id": "session-aux",
+            "x-oc-agent": "atlas",
+          },
+          body: '{"model":"text-embedding-3-small"}',
+        }),
+      )
+      expect(response.status).toBe(200)
+    }
+    expect(getTotalRequestCount(state, 4141)).toBe(1)
+    expect(getTotalRequestCount(state, 4142)).toBe(0)
+    const response = await handler(
+      new Request("http://localhost/v1/messages", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-session-id": "session-llm",
+          "x-oc-agent": "atlas",
+        },
+        body: '{"model":"text-embedding-3-small"}',
+      }),
+    )
+    expect(response.status).toBe(200)
+    expect(proxiedPorts.at(-1)).toBe("4142")
+    expect(state.routeHistory.map((entry) => entry.model)).toEqual([
+      "text-embedding-3-small",
+    ])
+    expect(getTotalRequestCount(state, 4142)).toBe(1)
+    expect(state.portLastActive.size).toBe(1)
+    expect(
+      state.sessionBindings.get("session-llm:atlas:text-embedding-3-small"),
+    ).toBe(4142)
+    expect(getStatusPayload(state).sessionBindings).toEqual({
+      "session-llm:atlas:text-embedding-3-small": 4142,
+    })
+  })
+
+  test("aux-created binding reappears in payload after real LLM traffic reuses it", async () => {
+    const state = createState()
+    state.modelToPorts.set("gpt-4.1", [4141, 4142])
+    const proxiedPorts: Array<string> = []
+    const fetchImpl = createFetchStub((input) => {
+      proxiedPorts.push(new URL(toInputUrl(input)).port)
+      return Promise.resolve(new Response("ok"))
+    })
+    const handler = createRouterHandler({ state, fetchImpl, logger: () => {} })
+    const headers = {
+      "content-type": "application/json",
+      "x-session-id": "session-1",
+      "x-oc-agent": "atlas",
+    }
+    await handler(
+      new Request("http://localhost/embeddings", {
+        method: "POST",
+        headers,
+        body: '{"model":"gpt-4.1","input":"hi"}',
+      }),
+    )
+    expect(state.sessionBindings.size).toBe(1)
+    expect(getStatusPayload(state).sessionBindings).toEqual({})
+    const response = await handler(
+      new Request("http://localhost/v1/messages", {
+        method: "POST",
+        headers,
+        body: '{"model":"gpt-4.1"}',
+      }),
+    )
+    expect(response.status).toBe(200)
+    expect(proxiedPorts.length).toBe(2)
+    expect(proxiedPorts[0]).toBe(proxiedPorts[1])
+    const boundPort = state.sessionBindings.get("session-1:atlas:gpt-4.1")
+    if (boundPort === undefined) throw new Error("binding missing")
+    expect(getStatusPayload(state).sessionBindings).toEqual({
+      "session-1:atlas:gpt-4.1": boundPort,
+    })
+    expect(state.routeHistory.map((entry) => entry.reason)).toEqual(["sticky"])
+  })
+
+  test("auxiliary requests emit no SSE route events while LLM requests do", async () => {
+    const state = createState()
+    state.modelToPorts.set("gpt-4.1", [4141, 4142])
+    state.modelToPorts.set("text-embedding-3-small", [4141, 4142])
+    const abortController = new AbortController()
+    const events = createSseResponse(
+      state,
+      new Request("http://localhost/api/events", {
+        signal: abortController.signal,
+      }),
+    )
+    const reader = events.body!.getReader()
+    const firstChunk = await reader.read()
+    const firstChunkValue =
+      firstChunk.value instanceof Uint8Array ? firstChunk.value : undefined
+    expect(new TextDecoder().decode(firstChunkValue)).toContain("retry: 2000")
+    const fetchImpl = createFetchStub(() => Promise.resolve(new Response("ok")))
+    const handler = createRouterHandler({
+      state,
+      fetchImpl,
+      logger: () => {},
+      now: () => "2026-03-13T00:00:00.000Z",
+    })
+    const headers = { "content-type": "application/json" }
+    await handler(
+      new Request("http://localhost/v1/embeddings", {
+        method: "POST",
+        headers,
+        body: '{"model":"text-embedding-3-small"}',
+      }),
+    )
+    await handler(
+      new Request("http://localhost/v1/messages", {
+        method: "POST",
+        headers,
+        body: '{"model":"gpt-4.1"}',
+      }),
+    )
+    const nextChunk = await reader.read()
+    if (!(nextChunk.value instanceof Uint8Array)) {
+      throw new TypeError("missing SSE route event")
+    }
+    const eventText = new TextDecoder().decode(nextChunk.value)
+    const record: unknown = JSON.parse(eventText.slice("data: ".length))
+    expect(record).toMatchObject({ reason: "new", model: "gpt-4.1" })
+    abortController.abort()
+    await new Promise((resolve) => setTimeout(resolve, 0))
   })
 })
 

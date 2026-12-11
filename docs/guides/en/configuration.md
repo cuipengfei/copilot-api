@@ -183,14 +183,14 @@ Both fields are optional and can be overridden independently. Values must match 
 ```json
 {
   "clientVersions": {
-    "vsCode": "1.155.0",
-    "copilotChat": "0.80.0"
+    "vsCode": "1.149.0",
+    "copilotChat": "0.77.0"
   }
 }
 ```
 
-- **clientVersions.vsCode:** VS Code version in HTTP and Responses WebSocket headers and telemetry. Defaults to `1.144.0`.
-- **clientVersions.copilotChat:** Copilot Chat extension version in HTTP headers, telemetry, and Responses WebSocket version headers. Defaults to `0.72.0`.
+- **clientVersions.vsCode:** VS Code version in HTTP and Responses WebSocket headers and telemetry. Defaults to `1.149.0`.
+- **clientVersions.copilotChat:** Copilot Chat extension version in HTTP headers, telemetry, and Responses WebSocket version headers. Defaults to `0.77.0`.
 
 After manual edits, restart the server or call `POST /admin/config/reload`. HTTP requests and telemetry then use the new versions. WebSocket connections opened before the reload keep the old versions; subsequent connections use the new ones.
 

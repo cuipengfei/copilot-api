@@ -85,6 +85,7 @@ import {
   TELEMETRY_IKEY,
   TELEMETRY_ENVELOPE_NAME,
   TELEMETRY_SDK_VERSION,
+  TELEMETRY_SAMPLE_RATE,
 } from "../src/services/telemetry/types"
 import { createMockRequestContext } from "../src/services/telemetry/mock-values"
 import { state } from "~/lib/state"
@@ -105,7 +106,7 @@ beforeEach(() => {
   fetchCalls = []
   originalFetch = globalThis.fetch
   originalRandom = Math.random
-  Math.random = () => 0.1 // Always pass the 10% sampling gate in trackEvent
+  Math.random = () => TELEMETRY_SAMPLE_RATE // Always pass the 5% sampling gate in trackEvent
   mockTelemetryEnabled = false
   state.vsCodeSessionId = "editor-core"
   state.macMachineId = "machine-core"
@@ -387,6 +388,22 @@ describe("telemetry: trackEvent", () => {
       ["[telemetry] accepted:", "copilot-chat/response.success", "count=1"],
     ])
     expect(infoSpy).toHaveBeenCalledTimes(4)
+  })
+})
+
+describe("telemetry: trackEvent sampling rate", () => {
+  it.each([
+    { roll: 0.049, sends: 1 },
+    { roll: TELEMETRY_SAMPLE_RATE, sends: 1 },
+    { roll: 0.051, sends: 0 },
+    { roll: 0.1, sends: 0 },
+  ])("roll $roll sends $sends envelope(s)", async ({ roll, sends }) => {
+    mockTelemetryEnabled = true
+    installFetchMock()
+    Math.random = () => roll
+    trackEvent("sampling-rate.event", {})
+    await flushMicrotasks()
+    expect(getTelemetryEnvelopes()).toHaveLength(sends)
   })
 })
 

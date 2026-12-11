@@ -210,14 +210,14 @@
 ```json
 {
   "clientVersions": {
-    "vsCode": "1.155.0",
-    "copilotChat": "0.80.0"
+    "vsCode": "1.149.0",
+    "copilotChat": "0.77.0"
   }
 }
 ```
 
-- **clientVersions.vsCode：** HTTP 和 Responses WebSocket 请求头及遥测中的 VS Code 版本，默认 `1.144.0`。
-- **clientVersions.copilotChat：** HTTP 和 Responses WebSocket 请求头及遥测中的 Copilot Chat 扩展版本，默认 `0.72.0`。
+- **clientVersions.vsCode：** HTTP 和 Responses WebSocket 请求头及遥测中的 VS Code 版本，默认 `1.149.0`。
+- **clientVersions.copilotChat：** HTTP 和 Responses WebSocket 请求头及遥测中的 Copilot Chat 扩展版本，默认 `0.77.0`。
 
 手动编辑配置后，重启服务或调用 `POST /admin/config/reload`。此后 HTTP 请求和遥测使用新版本；重载前建立的 WebSocket 连接继续使用旧版本，后续新建连接使用新版本。
 

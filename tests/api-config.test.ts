@@ -18,6 +18,7 @@ import { COMPACT_AUTO_CONTINUE, COMPACT_REQUEST } from "~/lib/http/compact"
 import { requestContext } from "~/lib/http/request-context"
 import { state } from "~/lib/state"
 import { invalidateConfigCache, reloadConfig } from "~/lib/config/config-store"
+import { DEFAULT_CLIENT_VERSIONS } from "~/lib/config/client-versions"
 import { PATHS } from "~/lib/storage/paths"
 
 const originalOauthApp = process.env.COPILOT_API_OAUTH_APP
@@ -139,10 +140,13 @@ test("prepareMessageProxyHeaders rebuilds proxy headers with GitHub auth and fre
   expect(headers["VScode-MachineId"]).toBe(proxyState.macMachineId!)
   expect(headers["Editor-Device-Id"]).toBe(proxyState.vsCodeDeviceId)
 
-  // Editor version derives from the VS Code version, while the plugin version
-  // always comes from the Copilot Chat version, never the VS Code version.
-  expect(headers["Editor-Version"]).toBe(`vscode/${proxyState.vsCodeVersion}`)
-  expect(headers["Editor-Plugin-Version"]).toBe("copilot-chat/0.72.0")
+  // Both version headers come from the configured client versions, not the state's vsCodeVersion, which here differs from the defaults.
+  expect(headers["Editor-Version"]).toBe(
+    `vscode/${DEFAULT_CLIENT_VERSIONS.vsCode}`,
+  )
+  expect(headers["Editor-Plugin-Version"]).toBe(
+    `copilot-chat/${DEFAULT_CLIENT_VERSIONS.copilotChat}`,
+  )
 
   // Every upstream request gets a fresh UUID request id, never the client's.
   expect(headers["X-Request-Id"]).toMatch(

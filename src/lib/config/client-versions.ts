@@ -6,8 +6,8 @@ import type { ClientVersionsConfig } from "../types/config"
 // gateway identifies as. Consumed via DEFAULT_CLIENT_VERSIONS, never
 // duplicated in other modules.
 export const DEFAULT_CLIENT_VERSIONS: Required<ClientVersionsConfig> = {
-  vsCode: "1.144.0",
-  copilotChat: "0.72.0",
+  vsCode: "1.149.0",
+  copilotChat: "0.77.0",
 }
 
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z._-]+)?$/u
@@ -19,7 +19,7 @@ function normalizeVersion(
   if (value === undefined) return DEFAULT_CLIENT_VERSIONS[field]
   if (typeof value === "string" && VERSION_PATTERN.test(value)) return value
   consola.warn(
-    `Invalid clientVersions.${field} config. Expected a version like "1.144.0" or "1.145.0-insider". Falling back to ${DEFAULT_CLIENT_VERSIONS[field]}.`,
+    `Invalid clientVersions.${field} config. Expected a version like "1.149.0" or "1.150.0-insider". Falling back to ${DEFAULT_CLIENT_VERSIONS[field]}.`,
   )
   return DEFAULT_CLIENT_VERSIONS[field]
 }

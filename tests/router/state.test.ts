@@ -9,6 +9,7 @@ import {
   discoverModels,
   getStatusPayload,
   incrementCount,
+  isAuxiliaryPath,
   pickPort,
   prefetchPremiumUsage,
   recordRoute,
@@ -606,5 +607,48 @@ describe("prefetchPremiumUsage", () => {
       used: 36486,
       total: 100000,
     })
+  })
+})
+
+describe("auxiliary pathname and hidden bindings", () => {
+  test("isAuxiliaryPath identifies auxiliary paths", () => {
+    for (const path of [
+      "/embeddings",
+      "/embeddings/",
+      "/v1/embeddings",
+      "/v1/embeddings/",
+      "/decisions",
+      "/decisions/",
+      "/v1/decisions",
+      "/v1/decisions/",
+    ]) {
+      expect(isAuxiliaryPath(path)).toBe(true)
+    }
+
+    for (const path of [
+      "/v1/messages",
+      "/v1/responses",
+      "/embeddings-extra",
+      "/v1/decisions-probe",
+      "/",
+      "",
+    ]) {
+      expect(isAuxiliaryPath(path)).toBe(false)
+    }
+  })
+
+  test("status hides auxiliary bindings and clearing removes all bindings", () => {
+    const state = createState()
+    state.sessionBindings.set("session-1:atlas:gpt-4.1", 4141)
+    state.sessionBindings.set("session-1:atlas:text-embedding-3-small", 4142)
+    state.hiddenBindingKeys.add("session-1:atlas:text-embedding-3-small")
+
+    expect(getStatusPayload(state).sessionBindings).toEqual({
+      "session-1:atlas:gpt-4.1": 4141,
+    })
+
+    clearSessionBindings(state)
+    expect(state.sessionBindings.size).toBe(0)
+    expect(state.hiddenBindingKeys.size).toBe(0)
   })
 })

@@ -1,6 +1,10 @@
 // Synthetic telemetry values only.
 
-import type { TelemetryMode, TelemetryRequestContext } from "./types"
+import {
+  TELEMETRY_SAMPLE_RATE,
+  type TelemetryMode,
+  type TelemetryRequestContext,
+} from "./types"
 
 export interface UpstreamTelemetryHeaders {
   requestId?: string
@@ -126,7 +130,7 @@ export function createMockRequestContext({
   model: string
   sessionId?: string
 }): TelemetryRequestContext {
-  const sampled = Math.random() <= 0.1
+  const sampled = Math.random() <= TELEMETRY_SAMPLE_RATE
   let conversation =
     sessionId ? telemetryConversations.get(sessionId) : undefined
   if (!conversation) {

@@ -4,6 +4,7 @@ import {
   createRouterHandler,
   createStickyRouterState,
   discoverModels,
+  getStatusPayload,
   proxyTo,
 } from "../../router/state"
 
@@ -695,6 +696,53 @@ describe("router handler cooldown semantics", () => {
       weeklyRateLimit: null,
     })
     expect(logs.some((line) => line.includes("cooldown"))).toBe(true)
+  })
+
+  test("router handler keeps cooldown, retry, and snapshot on auxiliary paths without recording", async () => {
+    const state = createState()
+    state.modelToPorts.set("gpt-4.1", [4141, 4142])
+    state.sessionBindings.set("session-1:atlas:gpt-4.1", 4141)
+    const fixedNowMs = new Date("2026-03-13T00:00:00.000Z").getTime()
+
+    const fetchImpl = createFetchStub((input) => {
+      const port = new URL(toInputUrl(input)).port
+      if (port === "4141") {
+        return Promise.resolve(
+          new Response("too-many", {
+            status: 429,
+            headers: {
+              "Retry-After": "7",
+              "x-quota-snapshot-premium_interactions":
+                "ent=300&ov=0.0&ovPerm=false&rem=29.7&rst=2026-05-01T00%3A00%3A00Z",
+            },
+          }),
+        )
+      }
+      return Promise.resolve(new Response("ok", { status: 200 }))
+    })
+    const handler = createRouterHandlerForTest({ state, fetchImpl, fixedNowMs })
+    const res = await handler(
+      createRouterRequest(
+        '{"model":"gpt-4.1","input":"hi"}',
+        { "x-session-id": "session-1" },
+        "http://localhost/embeddings",
+      ),
+    )
+
+    expect(res.status).toBe(200)
+    expect(await res.text()).toBe("ok")
+    expect(state.portCooldownUntil.get(4141)).toBe(fixedNowMs + 7000)
+    expect(state.portCooldownRetryAfter.get(4141)).toBe("7")
+    expect(state.portHeaderSnapshots.get(4141)?.premiumUsage).toEqual({
+      used: 210.9,
+      total: 300,
+    })
+    expect(state.sessionBindings.get("session-1:atlas:gpt-4.1")).toBe(4142)
+    expect(getStatusPayload(state).sessionBindings).toEqual({})
+    expect(state.routeHistory).toEqual([])
+    expect(state.portModelCounts.size).toBe(0)
+    expect(state.portLastActive.size).toBe(0)
+    expect(state.totalNanoAiuSinceStart).toBe(0)
   })
 
   test("router handler excludes cooling ports on nomodel least-loaded path", async () => {

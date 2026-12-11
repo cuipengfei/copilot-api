@@ -11,6 +11,9 @@ export const TELEMETRY_SDK_VERSION = "javascript:3.3.11"
 export const DEFAULT_TELEMETRY_ENDPOINT =
   "https://copilot-telemetry.githubusercontent.com/telemetry"
 
+// Independent events and per-request contexts each sample at 5%.
+export const TELEMETRY_SAMPLE_RATE = 0.05
+
 // Event name constants
 export const EVENT_REQUEST_SENT = "copilot-chat/request.sent"
 export const EVENT_RESPONSE_SUCCESS = "copilot-chat/response.success"

@@ -74,10 +74,19 @@ bun run typecheck                         # 类型检查
 `getTotalRequestCount` 对该端口所有模型计数求和，取最小者。
 平局时 `Math.random()` 随机——故测试中不可断言具体端口号，
 当以 sorted 比较或 `proxiedPorts[0] === proxiedPorts[1]` 验证 sticky 行为。
+辅助路径（见下节）不计数——`getTotalRequestCount` 与 `requestCounts` 仅计真实 LLM 请求。
 
 ### 无模型降级
 
 请求中无 model → `pickLeastLoaded` 在全部端口中选一个，reason 记为 `nomodel`。
+
+### 辅助路径不记录（/embeddings、/decisions）
+
+`/embeddings`、`/v1/embeddings`、`/decisions`、`/v1/decisions`（含尾斜杠与 query）按 URL pathname 判定，与 model 名无关；`isAuxiliaryPath` 收于 `state.ts`。这些请求照常走 `pickPort`/`nomodel` 选点、转发、sticky、重试、冷却与 quota/header snapshot 更新，但**不入任何记录**：不进 `routeHistory`、不发 SSE 路由事件、不增 `requestCounts`/`lastActive`、不计 `totalNanoAiuSinceStart`，也不影响 least-loaded。
+
+此四路若新建或 rebalance sticky binding，键入 `hiddenBindingKeys`，`getStatusPayload`（即 `/status` 与 dashboard `/api/status` 数据源）排除之；内部 `sessionBindings` 保留供 sticky 复用；同键随后出现真实 LLM 流量即恢复展示；`clearSessionBindings` 一并清空。
+
+测试见 `state.test.ts`（`isAuxiliaryPath`、hidden bindings）、`integration.test.ts`（转发不记录、SSE 无事件、binding 复现）、`proxy.test.ts`（辅助路径冷却/重试/snapshot）。
 
 ### Model 来源优先级
 
@@ -206,6 +215,7 @@ import type { Instance } from "./lib"      // 类型单独 import type
 | 膨胀 `sticky-router.ts` | 装配壳当薄如蝉翼，业务逻辑归 `state.ts` |
 | 把 `x-oc-provider` 纳入 binding key | provider 只记来路，不该打碎 sticky 复用 |
 | 在 `state.ts` / `dashboard.html` 手写 header 解析 | quota/rate-limit 快照之解析须收于 `lib.ts` 纯函数层 |
+| 让辅助路径进 routeHistory/requestCounts/lastActive/费用 | 看板只记真实 LLM 调用；判定只看 URL pathname，勿按 model 名前缀过滤 |
 | 测试中断言 `pickLeastLoaded` 返回具体端口 | 平局随机，断言会闪烁 |
 | 硬编码 token 或账户信息 | 敏感之物，概不入代码 |
 | `as any` / `@ts-ignore` | 类型当严，不可苟且 |

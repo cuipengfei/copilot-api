@@ -19,6 +19,22 @@ export const DEFAULT_HISTORY_LIMIT = 200
 export const DEFAULT_SSE_RETRY_MS = 2000
 export const DEFAULT_INSTANCE_COOLDOWN_MS = 18_000_000 // 300 min (5h): exhausted instance (402/429 w/o Retry-After) stays out long enough to skip dead quota
 
+// Helper paths are forwarded but never recorded, based only on URL pathname, not model names.
+const AUXILIARY_PATHNAMES: ReadonlySet<string> = new Set([
+  "/embeddings",
+  "/v1/embeddings",
+  "/decisions",
+  "/v1/decisions",
+])
+
+export function isAuxiliaryPath(pathname: string): boolean {
+  const normalized =
+    pathname.length > 1 && pathname.endsWith("/") ?
+      pathname.slice(0, -1)
+    : pathname
+  return AUXILIARY_PATHNAMES.has(normalized)
+}
+
 export interface ProxyContext {
   body: string
   req: Request
@@ -65,6 +81,7 @@ export interface StickyRouterState {
   portToModels: Map<number, Array<string>>
   modelToPorts: Map<string, Array<number>>
   sessionBindings: Map<string, number>
+  hiddenBindingKeys: Set<string>
   routeHistory: Array<RouteRecord>
   sseClients: Set<ReadableStreamDefaultController<Uint8Array>>
   portModelCounts: Map<number, Map<string, number>>
@@ -135,6 +152,7 @@ export function createStickyRouterState(
     portToModels: new Map<number, Array<string>>(),
     modelToPorts: new Map<string, Array<number>>(),
     sessionBindings: new Map<string, number>(),
+    hiddenBindingKeys: new Set<string>(),
     routeHistory: [],
     sseClients: new Set<ReadableStreamDefaultController<Uint8Array>>(),
     portModelCounts: new Map<number, Map<string, number>>(),
@@ -314,7 +332,11 @@ export function getStatusPayload(
         disabled: state.disabledPorts.has(instance.port),
       }
     }),
-    sessionBindings: Object.fromEntries(state.sessionBindings),
+    sessionBindings: Object.fromEntries(
+      [...state.sessionBindings].filter(
+        ([key]) => !state.hiddenBindingKeys.has(key),
+      ),
+    ),
     modelToPorts: Object.fromEntries(state.modelToPorts),
     routeHistorySize: state.routeHistory.length,
     totalNanoAiuSinceStart: state.totalNanoAiuSinceStart,
@@ -448,6 +470,7 @@ export function clearSessionBindings(
   encoder = DEFAULT_ENCODER,
 ) {
   state.sessionBindings.clear()
+  state.hiddenBindingKeys.clear()
   broadcastSse(
     state,
     `event: reset\ndata: ${JSON.stringify({ target: "bindings" })}\n\n`,
@@ -899,6 +922,7 @@ interface RouterRequestContext {
   agent: string
   provider: string
   model: string
+  auxiliary: boolean
   requestNowMs: number
 }
 
@@ -974,6 +998,7 @@ function buildRequestContext(params: {
     agent,
     provider,
     model,
+    auxiliary: isAuxiliaryPath(params.url.pathname),
     requestNowMs: params.requestNowMs,
   }
 }
@@ -1120,7 +1145,9 @@ async function handleNoModelRequest(
     reason: "nomodel",
     instanceName,
   }
-  recordRoute(runtime.state, routeRecord)
+  if (!request.auxiliary) {
+    recordRoute(runtime.state, routeRecord)
+  }
   runtime.logger(
     `sid=${routeRecord.sid} agent=${request.agent} provider=${request.provider} → ${instanceName}:${port} model=(none) reason=nomodel`,
   )
@@ -1177,6 +1204,13 @@ async function handleModelRequest(
     }
 
     const instanceName = getInstanceName(runtime.state, result.port)
+    if (result.bindingKey) {
+      if (request.auxiliary && result.reason !== "sticky") {
+        runtime.state.hiddenBindingKeys.add(result.bindingKey)
+      } else if (!request.auxiliary) {
+        runtime.state.hiddenBindingKeys.delete(result.bindingKey)
+      }
+    }
     const routeRecord: RouteRecord = {
       ts: runtime.now(),
       sid: request.sessionId || "-",
@@ -1187,7 +1221,9 @@ async function handleModelRequest(
       reason: result.reason,
       instanceName,
     }
-    recordRoute(runtime.state, routeRecord)
+    if (!request.auxiliary) {
+      recordRoute(runtime.state, routeRecord)
+    }
     runtime.logger(
       `sid=${routeRecord.sid} agent=${request.agent} provider=${request.provider} → ${instanceName}:${result.port} model=${request.model} reason=${result.reason}`,
     )
