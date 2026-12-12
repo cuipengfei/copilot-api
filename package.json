@@ -55,7 +55,8 @@
     "typecheck:desktop": "bun run --cwd desktop typecheck"
   },
   "simple-git-hooks": {
-    "pre-commit": "bunx lint-staged"
+    "pre-commit": "bunx lint-staged",
+    "pre-push": "bun run check:all"
   },
   "lint-staged": {
     "*": "bun run lint --fix",

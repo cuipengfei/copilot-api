@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test"
 
+import { createServer } from "~/server"
+
 import {
   DEFAULT_HISTORY_LIMIT,
   clearRouteHistory,
@@ -656,5 +658,84 @@ describe("auxiliary pathname and hidden bindings", () => {
     clearSessionBindings(state)
     expect(state.sessionBindings.size).toBe(0)
     expect(state.hiddenBindingKeys.size).toBe(0)
+  })
+
+  test("classifies every registered server route against isAuxiliaryPath", () => {
+    const registeredPaths = new Set(
+      createServer()
+        .routes.filter((route) => route.method !== "ALL")
+        .map((route) => route.path),
+    )
+    expect(registeredPaths.size).toBeGreaterThan(0)
+
+    const expectedAuxiliary = new Set([
+      "/embeddings",
+      "/v1/embeddings",
+      "/decisions",
+      "/v1/decisions",
+      "/systemone",
+      "/v1/systemone",
+    ])
+    const expectedNonAuxiliary = [
+      "/",
+      "/usage-viewer",
+      "/usage-viewer/",
+      "/:telemetry{v1beta:.+}",
+      "/chat/completions",
+      "/v1/chat/completions",
+      "/responses",
+      "/v1/responses",
+      "/v1/messages",
+      "/v1beta/models",
+      "/alpha/search",
+      "/v1/alpha/search",
+      "/images",
+      "/v1/images",
+      "/videos",
+      "/v1/videos",
+      "/models",
+      "/v1/models",
+      "/usage",
+      "/token-usage",
+      "/console",
+      "/admin/config",
+      "/admin/providers",
+      "/admin/logs",
+      "/admin/status",
+      "/admin/models",
+      "/admin/usage",
+      "/admin/token-usage",
+      "/admin/api-keys",
+      "/admin/clients",
+      "/:provider/v1/messages",
+      "/:provider/v1/models",
+      "/:provider/v1/responses",
+      "/:provider/v1/alpha/search",
+      "/:provider/v1/images",
+      "/:provider/models",
+      "/:provider/responses",
+      "/:provider/alpha/search",
+      "/:provider/images",
+    ]
+
+    const unclassified = Array.from(registeredPaths).filter(
+      (path) =>
+        !expectedAuxiliary.has(path)
+        && !expectedNonAuxiliary.some(
+          (prefix) => path === prefix || path.startsWith(`${prefix}/`),
+        ),
+    )
+    if (unclassified.length > 0) {
+      throw new Error(
+        `Unclassified registered server route(s): ${unclassified.join(", ")}. Classify in router/state.ts AUXILIARY_PATHNAMES or tests/router/state.test.ts.`,
+      )
+    }
+
+    for (const path of expectedAuxiliary) {
+      expect(registeredPaths.has(path)).toBe(true)
+    }
+    for (const path of registeredPaths) {
+      expect(isAuxiliaryPath(path)).toBe(expectedAuxiliary.has(path))
+    }
   })
 })

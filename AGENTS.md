@@ -42,7 +42,14 @@ bun run --cwd desktop build # 桌面端 Electron 构建
 
 准备正式提交或合并包含代码的改动时，在最后一次代码修改后直接运行 `bun run check:all`，或按以下顺序运行并通过完整检查。
 
-pre-commit hook 只跑 `lint-staged`（仅暂存文件的 lint），不保证项目级完整性。
+pre-commit hook 只跑 `lint-staged`（仅暂存文件的 lint）。安装项目 hooks 后，`pre-push` 会在推送前执行 `bun run check:all`，检查失败则终止推送；正式提交前仍须主动执行上面的完整检查。CI 覆盖相同检查项。
+
+| 规则 | 执行方式 |
+|:---|:---|
+| 暂存代码格式与 lint | `simple-git-hooks` `pre-commit`（`lint-staged`） |
+| 正式提交前全量检查 | 提交前主动执行 `bun run check:all` |
+| 推送前与 CI 全量检查 | `simple-git-hooks` `pre-push`（`bun run check:all`）与 `.github/workflows/ci.yml` |
+| 新增业务路由必须有统计归类 | `tests/router/state.test.ts` 核对实际注册路由及 `router/state.ts` 辅助路径判定 |
 
 1. `bun run lint:all --fix` — 先修复格式或 lint；若改动文件，继续后续所有检查
 2. `bun run build`（涉及桌面端或共享代码时一并运行 `bun run build:desktop`）

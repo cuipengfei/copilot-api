@@ -82,6 +82,8 @@ bun run typecheck                         # 类型检查
 
 ### 辅助路径不记录（/embeddings、/decisions、/systemone）
 
+> 改路径过滤或看板统计前，先核对 `src/server.ts` 全量路由表，并查 `~/.local/share/copilot-api/copilot-api.sqlite`（`token_usage_events.endpoint`）或 `:4139/api/history` 确认真实流量端点。
+
 `/embeddings`、`/v1/embeddings`、`/decisions`、`/v1/decisions`、`/systemone`、`/v1/systemone`（含尾斜杠与 query）按 URL pathname 判定，与 model 名无关；`isAuxiliaryPath` 收于 `state.ts`。这些请求照常走 `pickPort`/`nomodel` 选点、转发、sticky、重试、冷却与 quota/header snapshot 更新，但**不入任何记录**：不进 `routeHistory`、不发 SSE 路由事件、不增 `requestCounts`/`lastActive`、不计 `totalNanoAiuSinceStart`，也不影响 least-loaded。
 
 此六路若新建或 rebalance sticky binding，键入 `hiddenBindingKeys`，`getStatusPayload`（即 `/status` 与 dashboard `/api/status` 数据源）排除之；内部 `sessionBindings` 保留供 sticky 复用；同键随后出现真实 LLM 流量即恢复展示；`clearSessionBindings` 一并清空。
@@ -172,6 +174,8 @@ tmux 会话默认启用 `mouse on`，滚轮不再误作箭头乱窜。
 
 ## 卷五 · 文法（代码风格）
 
+命名与格式遵循根 `AGENTS.md`；此处仅记 router 独有约定。
+
 ### 导入
 
 ```typescript
@@ -179,20 +183,6 @@ import { readFileSync } from "node:fs"    // Node 内置加 node: 前缀
 import { readPort, parseInstances } from "./lib"  // 本地相对路径
 import type { Instance } from "./lib"      // 类型单独 import type
 ```
-
-### 命名
-
-- 函数：`camelCase`，动词开头（`pickPort`、`getStatusPayload`、`broadcastSse`）
-- 接口：`PascalCase`（`StickyRouterState`、`RouteRecord`）
-- 常量：`UPPER_SNAKE`（`DEFAULT_HISTORY_LIMIT`、`DEFAULT_SSE_RETRY_MS`）
-
-### 格式
-
-- 无分号
-- 双引号
-- 尾逗号
-- `Array<T>` 而非 `T[]`
-- 函数参数多于两个时用 options 对象 + 解构
 
 ### 错误处理
 
