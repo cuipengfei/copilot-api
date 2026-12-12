@@ -25,6 +25,8 @@ const AUXILIARY_PATHNAMES: ReadonlySet<string> = new Set([
   "/v1/embeddings",
   "/decisions",
   "/v1/decisions",
+  "/systemone",
+  "/v1/systemone",
 ])
 
 export function isAuxiliaryPath(pathname: string): boolean {

@@ -558,6 +558,10 @@ describe("auxiliary request paths", () => {
       "/embeddings/",
       "/v1/embeddings/",
       "/decisions?trace=1",
+      "/systemone",
+      "/v1/systemone",
+      "/systemone/",
+      "/v1/systemone/?trace=1",
     ]
     for (const target of targets) {
       const response = await handler(
@@ -575,6 +579,90 @@ describe("auxiliary request paths", () => {
     expect(state.portModelCounts.size).toBe(0)
     expect(state.portLastActive.size).toBe(0)
     expect(state.sessionBindings.size).toBe(0)
+  })
+
+  test("forwards systemone decision traffic via sticky bindings without recording", async () => {
+    const state = createState()
+    state.modelToPorts.set("microsoft-decision-1-1", [4141, 4142])
+    const proxiedUrls: Array<string> = []
+    const upstreamPayload = {
+      id: "decision_9f2c",
+      model: "microsoft-decision-1-1",
+      usage: { input_tokens: 574, output_tokens: 1 },
+    }
+    const fetchImpl = createFetchStub((input) => {
+      proxiedUrls.push(toInputUrl(input))
+      return Promise.resolve(
+        new Response(JSON.stringify(upstreamPayload), {
+          status: 200,
+          headers: { "x-upstream": "systemone" },
+        }),
+      )
+    })
+    const handler = createRouterHandler({
+      state,
+      fetchImpl,
+      logger: () => {},
+    })
+    const body = JSON.stringify({ model: "microsoft-decision-1-1" })
+    const realtime = await handler(
+      new Request("http://localhost/v1/systemone", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body,
+      }),
+    )
+    const sessionHeaders = {
+      "content-type": "application/json",
+      "x-session-id": "session-systemone",
+      "x-oc-agent": "atlas",
+    }
+    const first = await handler(
+      new Request("http://localhost/systemone", {
+        method: "POST",
+        headers: sessionHeaders,
+        body,
+      }),
+    )
+    const second = await handler(
+      new Request("http://localhost/v1/systemone?trace=1", {
+        method: "POST",
+        headers: sessionHeaders,
+        body,
+      }),
+    )
+
+    expect(realtime.status).toBe(200)
+    expect(first.status).toBe(200)
+    expect(second.status).toBe(200)
+    expect(await realtime.json()).toEqual(upstreamPayload)
+    expect(await first.json()).toEqual(upstreamPayload)
+    expect(await second.json()).toEqual(upstreamPayload)
+    expect(realtime.headers.get("x-upstream")).toBe("systemone")
+    expect(first.headers.get("x-upstream")).toBe("systemone")
+    expect(second.headers.get("x-upstream")).toBe("systemone")
+    expect(proxiedUrls.length).toBe(3)
+    const realtimeUrl = new URL(proxiedUrls[0])
+    const firstUrl = new URL(proxiedUrls[1])
+    const secondUrl = new URL(proxiedUrls[2])
+    expect(realtimeUrl.pathname).toBe("/v1/systemone")
+    expect(firstUrl.pathname).toBe("/systemone")
+    expect(secondUrl.pathname).toBe("/v1/systemone")
+    expect(secondUrl.search).toBe("?trace=1")
+    expect(firstUrl.port).toBe(secondUrl.port)
+    expect(state.sessionBindings.size).toBe(1)
+    const boundPort = state.sessionBindings.get(
+      "session-systemone:atlas:microsoft-decision-1-1",
+    )
+    if (boundPort === undefined) throw new Error("binding missing")
+    expect(boundPort).toBe(Number(firstUrl.port))
+    expect(state.routeHistory).toEqual([])
+    expect(state.portModelCounts.size).toBe(0)
+    expect(state.portLastActive.size).toBe(0)
+    expect(state.totalNanoAiuSinceStart).toBe(0)
+    expect(getTotalRequestCount(state, 4141)).toBe(0)
+    expect(getTotalRequestCount(state, 4142)).toBe(0)
+    expect(getStatusPayload(state).sessionBindings).toEqual({})
   })
 
   test("auxiliary traffic never skews least-loaded; real LLM requests still record", async () => {

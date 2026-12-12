@@ -745,6 +745,54 @@ describe("router handler cooldown semantics", () => {
     expect(state.totalNanoAiuSinceStart).toBe(0)
   })
 
+  test("router handler keeps cooldown, retry, and rebalance on systemone paths without recording", async () => {
+    const state = createState()
+    state.modelToPorts.set("microsoft-decision-1-1", [4141, 4142])
+    state.sessionBindings.set("session-1:atlas:microsoft-decision-1-1", 4141)
+    const fixedNowMs = new Date("2026-03-13T00:00:00.000Z").getTime()
+
+    const fetchImpl = createFetchStub((input) => {
+      const port = new URL(toInputUrl(input)).port
+      if (port === "4141") {
+        return Promise.resolve(
+          new Response("too-many", {
+            status: 429,
+            headers: {
+              "Retry-After": "7",
+              "x-quota-snapshot-premium_interactions":
+                "ent=300&ov=0.0&ovPerm=false&rem=29.7&rst=2026-05-01T00%3A00%3A00Z",
+            },
+          }),
+        )
+      }
+      return Promise.resolve(new Response("ok", { status: 200 }))
+    })
+    const handler = createRouterHandlerForTest({ state, fetchImpl, fixedNowMs })
+    const res = await handler(
+      createRouterRequest(
+        '{"model":"microsoft-decision-1-1"}',
+        { "x-session-id": "session-1" },
+        "http://localhost/v1/systemone",
+      ),
+    )
+
+    expect(res.status).toBe(200)
+    expect(await res.text()).toBe("ok")
+    expect(state.portCooldownUntil.get(4141)).toBe(fixedNowMs + 7000)
+    expect(state.portCooldownRetryAfter.get(4141)).toBe("7")
+    expect(state.portHeaderSnapshots.get(4141)?.premiumUsage).toEqual({
+      used: 210.9,
+      total: 300,
+    })
+    expect(
+      state.sessionBindings.get("session-1:atlas:microsoft-decision-1-1"),
+    ).toBe(4142)
+    expect(getStatusPayload(state).sessionBindings).toEqual({})
+    expect(state.routeHistory).toEqual([])
+    expect(state.portModelCounts.size).toBe(0)
+    expect(state.portLastActive.size).toBe(0)
+  })
+
   test("router handler excludes cooling ports on nomodel least-loaded path", async () => {
     const state = createState()
     const fixedNowMs = new Date("2026-03-13T00:00:00.000Z").getTime()

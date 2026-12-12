@@ -621,6 +621,10 @@ describe("auxiliary pathname and hidden bindings", () => {
       "/decisions/",
       "/v1/decisions",
       "/v1/decisions/",
+      "/systemone",
+      "/systemone/",
+      "/v1/systemone",
+      "/v1/systemone/",
     ]) {
       expect(isAuxiliaryPath(path)).toBe(true)
     }
@@ -630,6 +634,8 @@ describe("auxiliary pathname and hidden bindings", () => {
       "/v1/responses",
       "/embeddings-extra",
       "/v1/decisions-probe",
+      "/systemone-extra",
+      "/v1/systemone-probe",
       "/",
       "",
     ]) {
