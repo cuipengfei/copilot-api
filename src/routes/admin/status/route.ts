@@ -1,10 +1,11 @@
 import { Hono } from "hono"
 
-import { getConfig } from "~/lib/config"
+import type { AdminStatusResponse } from "@copilot-api/core/types/admin"
+import { getConfig } from "@copilot-api/runtime/config"
 import {
   isApiKeyActive,
   normalizeApiKeyRecords,
-} from "~/lib/config/api-key-config"
+} from "@copilot-api/runtime/config/api-key-config"
 
 export interface AdminStatusRouteOptions {
   port?: number
@@ -23,7 +24,7 @@ export function createAdminStatusRoutes(
       getConfig().auth?.apiKeyConfigs,
     ).find((key) => isApiKeyActive(key))
 
-    return c.json({
+    const payload: AdminStatusResponse = {
       ok: true,
       running: true,
       port,
@@ -36,7 +37,8 @@ export function createAdminStatusRoutes(
             headerValue: activeKey.key,
           }
         : { enabled: false },
-    })
+    }
+    return c.json(payload)
   })
 
   return routes

@@ -1,6 +1,9 @@
-import type { Model, ModelsResponse } from "~/lib/types/models"
+import type { Model, ModelsResponse } from "@copilot-api/core/types/models"
 import { CODEX_API_BASE_URL } from "~/services/codex/constants"
-import { buildCodexRequestHeaders } from "~/services/codex/create-responses"
+import {
+  buildCodexRequestHeaders,
+  type CodexAuthContext,
+} from "~/services/codex/create-responses"
 
 interface CodexModelDefinition {
   contextWindow: number
@@ -92,6 +95,14 @@ const CODEX_MODELS: Array<CodexModelDefinition> = [
     name: "GPT-6.2 Astra",
     reasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
   },
+  {
+    contextWindow: 872_000,
+    id: "gpt-6.3-astra",
+    input: ["text", "image"],
+    maxTokens: 128_000,
+    name: "GPT-6.3 Astra",
+    reasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
+  },
   ...["codex-auto-review", "gpt-reserve"].map((id) => ({
     contextWindow: 872_000,
     id,
@@ -114,8 +125,9 @@ export function resolveCodexModelsUrl(requestUrl: string): string {
 export async function forwardCodexModels(
   requestUrl: string,
   requestHeaders: Headers,
+  auth?: CodexAuthContext,
 ): Promise<Response> {
-  const headers = buildCodexRequestHeaders(requestHeaders)
+  const headers = buildCodexRequestHeaders(requestHeaders, auth)
   if (!headers.has("accept")) {
     headers.set("accept", "application/json")
   }

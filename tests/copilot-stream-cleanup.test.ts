@@ -11,17 +11,17 @@ import consola from "consola"
 import type { ServerSentEventMessage } from "fetch-event-stream"
 import { Hono } from "hono"
 
-import * as autoSession from "~/lib/auto-session"
+import * as autoSession from "~/services/copilot/auto-session"
 import {
   readEditableConfigFromDisk,
   reloadConfig,
   writeConfigToDisk,
   type AppConfig,
-} from "~/lib/config"
+} from "@copilot-api/runtime/config"
 import { getAttachedPremiumInfo } from "~/lib/logger"
 import { getAttachedResponseHeaders } from "~/lib/response-headers"
 import { clearSmartAgentCache } from "~/lib/smart-agent"
-import { state } from "~/lib/state"
+import { state } from "@copilot-api/runtime/state"
 import type { AnthropicMessagesPayload } from "~/lib/types/anthropic"
 import type { ResponsesPayload } from "~/lib/types/responses"
 import { isAsyncIterable } from "~/lib/utils"

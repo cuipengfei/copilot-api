@@ -19,15 +19,22 @@ import { requestContext, type RequestTiming } from "~/lib/http/request-context"
 import { requestEventsMiddleware } from "~/lib/http/request-events"
 import { attachResponseHeaders } from "~/lib/response-headers"
 import { traceIdMiddleware } from "~/lib/http/trace"
-import type { ChatCompletionChunk } from "~/lib/types/chat-completions"
+import type {
+  ChatCompletionChunk,
+  ChatCompletionResponse,
+} from "~/lib/types/chat-completions"
 
 const originalHome = process.env.COPILOT_API_HOME
 const testHome = mkdtempSync(path.join(tmpdir(), "copilot-api-chat-"))
+const DB_PATH_ENV = "COPILOT_API_SQLITE_DB_PATH"
+const originalDbPath = process.env[DB_PATH_ENV]
 process.env.COPILOT_API_HOME = testHome
+process.env[DB_PATH_ENV] = ":memory:"
 
 // PATHS snapshots COPILOT_API_HOME at import, so load app modules after fixture setup.
-const { state } = await import("../src/lib/state")
-const configPolicy = await import("../src/lib/config")
+const { state } = await import("@copilot-api/runtime/state")
+const configPolicy = await import("@copilot-api/runtime/config")
+const copilotRuntimeModule = await import("~/services/copilot/runtime")
 const { closeUsageStore, getTokenUsageEventsPage } =
   await import("~/lib/token-usage")
 let handlerLogger: ConsolaInstance | undefined
@@ -57,8 +64,6 @@ const originalState = {
 }
 const originalNoColor = process.env.NO_COLOR
 
-const DB_PATH_ENV = "COPILOT_API_SQLITE_DB_PATH"
-const originalDbPath = process.env[DB_PATH_ENV]
 const PREMIUM_HEADER =
   "ent=300&ov=0.0&ovPerm=false&rem=35.5&rst=2026-04-01T00%3A00%3A00Z"
 const RATE_LIMIT_HEADER = "rem=5.7&rst=2026-04-21T06%3A35%3A37Z"
@@ -97,7 +102,7 @@ const postChat = (body: Record<string, unknown>, signal?: AbortSignal) => {
   })
 }
 
-const createChatCompletionJson = () => ({
+const createChatCompletionJson = (): ChatCompletionResponse => ({
   id: "chatcmpl-test",
   object: "chat.completion" as const,
   created: 0,
@@ -106,6 +111,7 @@ const createChatCompletionJson = () => ({
     {
       index: 0,
       message: { role: "assistant" as const, content: "hi" },
+      logprobs: null,
       finish_reason: "stop",
     },
   ],
@@ -607,6 +613,83 @@ describe("chat completions handler logging", () => {
       }
     },
   )
+
+  test("IN 日志 effort 取自请求 runtime 而非全局 state", async () => {
+    const policy = spyOn(
+      configPolicy,
+      "getReasoningEffortForModel",
+    ).mockReturnValue("xhigh")
+    const requestRuntimeModels = structuredClone(state.models!)
+    requestRuntimeModels.data[0].capabilities.supports.reasoning_effort = [
+      "low",
+      "medium",
+    ]
+    const resolveRuntime = spyOn(
+      copilotRuntimeModule,
+      "resolveCopilotRequestRuntime",
+    ).mockResolvedValue({ ...state, models: requestRuntimeModels })
+    const createChatCompletions = mock(originalCreateChatCompletions)
+    chatCompletionsHandlerDependencies.createChatCompletions =
+      createChatCompletions
+    createChatCompletions.mockResolvedValueOnce(createChatCompletionJson())
+    const controller = new AbortController()
+    const info = spyOn(consola, "info")
+    try {
+      const response = await postChat(
+        { model: "gpt-5.4", messages: [{ role: "user", content: "hello" }] },
+        controller.signal,
+      )
+      expect(response.status).toBe(200)
+      expect(
+        info.mock.calls.some(
+          (args) => String(args[0]) === "IN gpt-5.4 [effort=medium (config)]",
+        ),
+      ).toBe(true)
+      expect(
+        info.mock.calls.some(
+          (args) => String(args[0]) === "IN gpt-5.4 [effort=xhigh (config)]",
+        ),
+      ).toBe(false)
+      expect(resolveRuntime).toHaveBeenCalledWith(controller.signal)
+    } finally {
+      info.mockRestore()
+      resolveRuntime.mockRestore()
+      policy.mockRestore()
+    }
+  })
+
+  test("显式请求 effort 优先于请求 runtime 目录", async () => {
+    const requestRuntimeModels = structuredClone(state.models!)
+    requestRuntimeModels.data[0].capabilities.supports.reasoning_effort = [
+      "high",
+    ]
+    const resolveRuntime = spyOn(
+      copilotRuntimeModule,
+      "resolveCopilotRequestRuntime",
+    ).mockResolvedValue({ ...state, models: requestRuntimeModels })
+    const createChatCompletions = mock(originalCreateChatCompletions)
+    chatCompletionsHandlerDependencies.createChatCompletions =
+      createChatCompletions
+    createChatCompletions.mockResolvedValueOnce(createChatCompletionJson())
+    const info = spyOn(consola, "info")
+    try {
+      const response = await postChat({
+        model: "gpt-5.4",
+        reasoning_effort: "medium",
+        messages: [{ role: "user", content: "hello" }],
+      })
+      expect(response.status).toBe(200)
+      expect(
+        info.mock.calls.some(
+          (args) => String(args[0]) === "IN gpt-5.4 [effort=medium (request)]",
+        ),
+      ).toBe(true)
+      expect(resolveRuntime).toHaveBeenCalled()
+    } finally {
+      info.mockRestore()
+      resolveRuntime.mockRestore()
+    }
+  })
 
   test("缺少 quota header 时完成请求不查询 GitHub", async () => {
     const githubToken = state.githubToken

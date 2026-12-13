@@ -114,8 +114,9 @@ describe("native chat completion stream completion checks", () => {
     { chunks: [{ data: '{"choices":[{"finish_reason":null}]}' }] },
     { chunks: [{ data: '{"choices":[{"finish_reason":42}]}' }] },
   ])("reports clean EOF without a terminal event: %j", async ({ chunks }) => {
-    const result = await collect(chunks)
-    expect(result.slice(0, -1)).toEqual([...chunks])
+    const expectedChunks = [...chunks]
+    const result = await collect(expectedChunks)
+    expect(result.slice(0, -1)).toEqual(expectedChunks)
     expect(result.at(-1)?.event).toBe("error")
     expect(JSON.parse(result.at(-1)?.data ?? "")).toMatchObject({
       error: { type: "api_error", code: "incomplete_stream" },

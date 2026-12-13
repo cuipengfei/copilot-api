@@ -8,7 +8,7 @@ import {
   spyOn,
   test,
 } from "bun:test"
-import { createProbeCondition } from "../src/lib/auto-probe-prompts"
+import { createProbeCondition } from "~/services/copilot/auto-probe-prompts"
 import { rejects } from "node:assert/strict"
 
 import type { AnthropicMessagesPayload } from "~/lib/types/anthropic"
@@ -23,14 +23,14 @@ import {
   resumeAutoSessionDiscoveryAfterRotation,
   stopProbeScheduler,
   whenProbeSchedulerIdle,
-} from "../src/lib/auto-session"
-import { getConfig } from "../src/lib/config/config-store"
+} from "~/services/copilot/auto-session"
+import { getConfig } from "@copilot-api/runtime/config/config-store"
 import {
   HTTPError,
   UpstreamStreamInactivityTimeoutError,
 } from "../src/lib/http/error"
 import { requestContext } from "~/lib/http/request-context"
-import { state } from "../src/lib/state"
+import { state } from "@copilot-api/runtime/state"
 import { attachAutoSessionToken } from "../src/services/copilot/auto-session-retry"
 import { createChatCompletions } from "../src/services/copilot/create-chat-completions"
 import { createMessages } from "../src/services/copilot/create-messages"

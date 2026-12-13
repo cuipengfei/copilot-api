@@ -11,22 +11,22 @@ import { events, type ServerSentEventMessage } from "fetch-event-stream"
 import fs from "node:fs"
 import path from "node:path"
 
-import * as autoSession from "~/lib/auto-session"
+import * as autoSession from "~/services/copilot/auto-session"
 import {
   readEditableConfigFromDisk,
   reloadConfig,
   setProviderConfig,
   writeConfigToDisk,
   type AppConfig,
-} from "~/lib/config"
+} from "@copilot-api/runtime/config"
 import { shutdownLoggerRuntime } from "~/lib/logger"
 import {
   GatewayPlugins,
   type GatewayPluginEvents,
 } from "~/lib/plugins/gateway-plugins"
 import { clearSmartAgentCache } from "~/lib/smart-agent"
-import { state } from "~/lib/state"
-import type { ModelsResponse } from "~/lib/types/models"
+import { state } from "@copilot-api/runtime/state"
+import type { ModelsResponse } from "@copilot-api/core/types/models"
 import { createServer } from "~/server"
 import * as telemetryModule from "~/services/telemetry/telemetry"
 import { delay, withBoundedTimeout } from "./fixtures/stream-lifecycle"

@@ -2,8 +2,11 @@ import consola from "consola"
 import { randomUUID } from "node:crypto"
 
 import { getChatCompletionFailure } from "~/lib/http/chat-completions-stream"
-import { COMPACT_REQUEST, type CompactType } from "~/lib/http/compact"
-import type { SubagentMarker } from "~/lib/http/subagent"
+import {
+  COMPACT_REQUEST,
+  type CompactType,
+} from "@copilot-api/runtime/http/compact"
+import type { SubagentMarker } from "@copilot-api/runtime/http/subagent"
 import type {
   ChatCompletionErrorResponse,
   ChatCompletionResponse,
@@ -16,19 +19,20 @@ import {
   copilotHeaders,
   prepareForCompact,
   prepareInteractionHeaders,
-} from "~/lib/providers/api-config"
+} from "@copilot-api/runtime/providers/api-config"
 import {
+  getConfig,
   getReasoningEffortForModel,
   getUpstreamTransportConfig,
-} from "~/lib/config"
-import { logCopilotRateLimits } from "~/lib/providers/copilot-rate-limit"
+} from "@copilot-api/runtime/config"
+import { logCopilotRateLimits } from "@copilot-api/runtime/providers/copilot-rate-limit"
 import { HTTPError } from "~/lib/http/error"
 import { attachPremiumInfo, getPremiumInfoFromHeaders } from "~/lib/logger"
 import { resolveSupportedReasoningEffort } from "~/lib/catalog/reasoning-effort"
 import { setPluginRequestActualModel } from "~/lib/http/request-context"
 import { attachResponseHeaders } from "~/lib/response-headers"
 import { resolveInitiatorWithSmartAgent } from "~/lib/smart-agent"
-import { state } from "~/lib/state"
+import { state, type State } from "@copilot-api/runtime/state"
 import {
   createMockRequestContext,
   extractUpstreamTelemetryHeaders,
@@ -40,12 +44,23 @@ import {
 } from "~/services/telemetry/telemetry"
 
 import { attachAutoSessionToken } from "~/services/copilot/auto-session-retry"
+import {
+  discardRejectedCopilotChatAttachments,
+  prepareCopilotChatAttachments,
+} from "~/services/copilot/chat-attachments"
+import {
+  observeCopilotHttpQuota,
+  resolveCopilotRequestRuntime,
+} from "~/services/copilot/runtime"
 import { ensureChatCompletionOkResponse } from "~/services/copilot/chat-completions-compat"
 import {
   applyCopilotContextCache,
   isCopilotGeminiModel,
 } from "~/services/copilot/context-cache"
-import { sendCopilotRequest } from "~/services/copilot/request"
+import {
+  sendCopilotRequest,
+  type CopilotHttpRequestOptions,
+} from "~/services/copilot/request"
 import {
   emitCopilotResponseSuccessTelemetry,
   type CopilotResponseSuccessTelemetry,
@@ -57,10 +72,11 @@ export type { CopilotUsage } from "~/lib/token-usage"
 // 显式请求优先；配置默认值按模型声明的能力转换。
 export const resolveChatCompletionsReasoningEffort = (
   payload: Pick<ChatCompletionsPayload, "model" | "reasoning_effort">,
+  runtime: State = state,
 ): string | undefined => {
   if (payload.reasoning_effort !== undefined) return payload.reasoning_effort
 
-  const supportedEfforts = state.models?.data.find(
+  const supportedEfforts = runtime.models?.data.find(
     (model) => model.id === payload.model,
   )?.capabilities?.supports?.reasoning_effort
   if (supportedEfforts?.length === 0) return undefined
@@ -93,6 +109,10 @@ interface SendChatRequestOptions {
   headers: Record<string, string>
   payload: ChatCompletionsPayload
   clientSignal?: AbortSignal
+  transportConfig: CopilotHttpRequestOptions["transportConfig"]
+  retryAttachments?: (
+    response: Response,
+  ) => Promise<ChatCompletionsPayload | undefined>
   telemetry: ChatTelemetryMeta
 }
 
@@ -106,6 +126,7 @@ const hasChatImageContent = (payload: ChatCompletionsPayload): boolean =>
 const buildChatCompletionHeaders = async (
   payload: ChatCompletionsPayload,
   options?: CreateChatCompletionsOptions,
+  runtime: State = state,
 ): Promise<Record<string, string>> => {
   const enableVision = hasChatImageContent(payload)
   // Agent/user check: only the last message determines initiator
@@ -115,10 +136,12 @@ const buildChatCompletionHeaders = async (
     && ["assistant", "tool"].includes(lastMessage.role)
   const { initiator } = await resolveInitiatorWithSmartAgent(
     isAgentCall ? "agent" : "user",
+    undefined,
+    runtime,
   )
 
   const headers: Record<string, string> = {
-    ...copilotHeaders(state, options?.requestId, enableVision),
+    ...copilotHeaders(runtime, options?.requestId, enableVision),
     "x-initiator": initiator,
   }
   if (options?.sessionId || options?.subagentMarker) {
@@ -129,19 +152,28 @@ const buildChatCompletionHeaders = async (
     )
   }
   prepareForCompact(headers, options?.compactType)
-  await attachAutoSessionToken(headers, payload.model, "/chat/completions")
+  await attachAutoSessionToken(
+    headers,
+    payload.model,
+    "/chat/completions",
+    runtime,
+  )
   return headers
 }
 
 const prepareChatUpstreamPayload = (
   payload: ChatCompletionsPayload,
+  runtime: State = state,
 ): ChatCompletionsPayload => {
-  const reasoningEffort = resolveChatCompletionsReasoningEffort(payload)
+  const reasoningEffort = resolveChatCompletionsReasoningEffort(
+    payload,
+    runtime,
+  )
   const upstreamPayload =
     reasoningEffort === payload.reasoning_effort ?
       payload
     : { ...payload, reasoning_effort: reasoningEffort }
-  if (isCopilotGeminiModel(payload.model)) {
+  if (isCopilotGeminiModel(payload.model, runtime)) {
     applyCopilotContextCache(upstreamPayload, "gemini")
   }
   return upstreamPayload
@@ -152,18 +184,38 @@ const sendChatCompletionRequest = async ({
   headers,
   payload,
   clientSignal,
+  transportConfig,
+  retryAttachments,
   telemetry,
 }: SendChatRequestOptions): Promise<Response> => {
+  const send = (requestPayload: ChatCompletionsPayload) =>
+    sendCopilotRequest(url, {
+      headers,
+      payload: requestPayload,
+      clientSignal,
+      transportConfig,
+    })
   let response: Response
   try {
-    response = await sendCopilotRequest(url, {
-      headers,
-      payload,
-      clientSignal,
-      transportConfig: getUpstreamTransportConfig(),
-    })
+    let initialError: HTTPError | undefined
+    try {
+      response = await send(payload)
+    } catch (error) {
+      if (!(error instanceof HTTPError)) throw error
+      initialError = error
+      response = error.response
+    }
+    const retryPayload = await retryAttachments?.(response)
+    if (retryPayload) {
+      await response.body?.cancel().catch(() => {})
+      payload = retryPayload
+      response = await send(payload)
+    } else if (initialError) {
+      throw initialError
+    }
   } catch (error) {
     if (error instanceof HTTPError) {
+      await observeCopilotHttpQuota(error.response, payload.model)
       logCopilotRateLimits(error.response.headers)
       consola.error("Failed to create chat completions", error.response.status)
       trackResponseError({
@@ -182,17 +234,24 @@ const sendChatCompletionRequest = async ({
   }
   logCopilotRateLimits(response.headers)
 
-  return await ensureChatCompletionOkResponse({
-    url,
-    response,
-    payload,
-    headers,
-    start: telemetry.start,
-    requestId: telemetry.requestId,
-    modelCallId: telemetry.modelCallId,
-    telemetryContext: telemetry.telemetryContext,
-    clientSignal,
-  })
+  try {
+    return await ensureChatCompletionOkResponse({
+      url,
+      response,
+      payload,
+      headers,
+      start: telemetry.start,
+      requestId: telemetry.requestId,
+      modelCallId: telemetry.modelCallId,
+      telemetryContext: telemetry.telemetryContext,
+      clientSignal,
+    })
+  } catch (error) {
+    if (error instanceof HTTPError) {
+      await observeCopilotHttpQuota(error.response, payload.model)
+    }
+    throw error
+  }
 }
 
 const createChatCompletionStream = async function* (
@@ -263,23 +322,50 @@ export const createChatCompletions = async (
   payload: ChatCompletionsPayload,
   options?: CreateChatCompletionsOptions,
 ) => {
-  if (!state.copilotToken) throw new Error("Copilot token not found")
   const clientSignal = options?.clientSignal
+  // Attachment uploads can run while another account is being selected.
+  const runtime = { ...(await resolveCopilotRequestRuntime(clientSignal)) }
+  if (!runtime.copilotToken) throw new Error("Copilot token not found")
   clientSignal?.throwIfAborted()
 
-  const upstreamPayload = prepareChatUpstreamPayload(payload)
-  if (options?.applyResponsesBodyLimit) {
-    // Leave room for the client's compaction request without changing its history.
-    const limitMiB = options.compactType === COMPACT_REQUEST ? 5 : 4
-    if (Buffer.byteLength(JSON.stringify(upstreamPayload)) > limitMiB * MIB) {
-      throw new CopilotChatCompletionsContextLengthError(
-        `The GitHub Copilot Chat Completions request exceeds ${limitMiB} MiB. Compact the conversation or start a new one with fewer images.`,
-      )
-    }
+  const upstreamPayload = prepareChatUpstreamPayload(payload, runtime)
+  const enableVision = hasChatImageContent(upstreamPayload)
+  const baseUrl = copilotBaseUrl(runtime)
+  const transportConfig = getUpstreamTransportConfig()
+  const limitMiB = options?.compactType === COMPACT_REQUEST ? 5 : 4
+  const bodyLimitBytes = limitMiB * MIB
+  let originalBody: string | undefined
+  const getOriginalBody = () =>
+    (originalBody ??= JSON.stringify(upstreamPayload))
+  const prepareAttachments = () =>
+    prepareCopilotChatAttachments(upstreamPayload, {
+      baseUrl,
+      runtime,
+      timeoutMs: transportConfig.headersTimeoutMs,
+      clientSignal,
+    })
+  const prepared =
+    enableVision && getConfig().useCopilotChatImageUploads === true ?
+      await prepareAttachments()
+    : undefined
+  const body = prepared?.body ?? getOriginalBody()
+  if (
+    options?.applyResponsesBodyLimit
+    && Buffer.byteLength(body) > bodyLimitBytes
+  ) {
+    throw new CopilotChatCompletionsContextLengthError(
+      `The GitHub Copilot Chat Completions request exceeds ${limitMiB} MiB. Compact the conversation or start a new one with fewer images.`,
+    )
   }
+  const requestPayload =
+    prepared ? (JSON.parse(body) as ChatCompletionsPayload) : upstreamPayload
 
   const modelCallId = randomUUID()
-  const headers = await buildChatCompletionHeaders(payload, options)
+  const headers = await buildChatCompletionHeaders(
+    upstreamPayload,
+    options,
+    runtime,
+  )
   // Extract requestId from already-built headers (do NOT re-generate)
   const requestId = headers["x-request-id"]
   const start = Date.now()
@@ -287,11 +373,12 @@ export const createChatCompletions = async (
     requestId,
     model: payload.model,
     sessionId: options?.sessionId,
+    runtime,
   })
   trackRequestSent({ context: telemetryContext, modelCallId })
 
   consola.debug(`<-- model: ${payload.model}`)
-  const url = `${copilotBaseUrl(state)}/chat/completions`
+  const url = `${baseUrl}/chat/completions`
   setPluginRequestActualModel(payload.model)
 
   const telemetry: ChatTelemetryMeta = {
@@ -304,8 +391,29 @@ export const createChatCompletions = async (
   const okResponse = await sendChatCompletionRequest({
     url,
     headers,
-    payload: upstreamPayload,
+    payload: requestPayload,
     clientSignal,
+    transportConfig,
+    retryAttachments:
+      prepared ?
+        async (response) => {
+          if (
+            !(await discardRejectedCopilotChatAttachments(response, prepared))
+          ) {
+            return undefined
+          }
+          const retryBody =
+            (await prepareAttachments())?.body ?? getOriginalBody()
+          if (
+            retryBody === body
+            || (options?.applyResponsesBodyLimit
+              && Buffer.byteLength(retryBody) > bodyLimitBytes)
+          ) {
+            return undefined
+          }
+          return JSON.parse(retryBody) as ChatCompletionsPayload
+        }
+      : undefined,
     telemetry,
   })
 

@@ -6,8 +6,12 @@ import fs from "node:fs/promises"
 import os from "node:os"
 import { fileURLToPath } from "node:url"
 
-import { getRawProviderConfig, listEnabledProviders } from "./lib/config"
-import { PATHS } from "./lib/storage/paths"
+import { readSelectedGitHubToken } from "@copilot-api/runtime/auth/copilot-accounts"
+import {
+  getRawProviderConfig,
+  listEnabledProviders,
+} from "@copilot-api/runtime/config"
+import { PATHS } from "@copilot-api/runtime/storage/paths"
 
 interface DebugInfo {
   providers: {
@@ -60,22 +64,10 @@ function getRuntimeInfo() {
   }
 }
 
-async function checkFileExists(filePath: string): Promise<boolean> {
-  try {
-    const stats = await fs.stat(filePath)
-    if (!stats.isFile()) return false
-
-    const content = await fs.readFile(filePath, "utf8")
-    return content.trim().length > 0
-  } catch {
-    return false
-  }
-}
-
 async function getDebugInfo(): Promise<DebugInfo> {
-  const [version, tokenExists] = await Promise.all([
+  const [version, githubToken] = await Promise.all([
     getPackageVersion(),
-    checkFileExists(PATHS.GITHUB_TOKEN_PATH),
+    readSelectedGitHubToken().catch(() => null),
   ])
 
   return {
@@ -90,7 +82,7 @@ async function getDebugInfo(): Promise<DebugInfo> {
       CONFIG_PATH: PATHS.CONFIG_PATH,
       GITHUB_TOKEN_PATH: PATHS.GITHUB_TOKEN_PATH,
     },
-    tokenExists,
+    tokenExists: Boolean(githubToken),
   }
 }
 

@@ -1468,7 +1468,7 @@ describe("usage viewer request/model timing", () => {
       expect(sessionHeaders).toHaveLength(10)
       expect(sessionHeaders).toContain("Copilot AIU Cost")
       const eventsHtml = viewer.renderTokenUsageEventsTable({
-        items: [row, {}],
+        items: [row, {}, { ...row, safeguard_duration_ms: 500 }],
       })
       expect(eventsHtml).toContain("events-table")
       expect(eventsHtml).not.toContain("min-w-[1060px]")
@@ -1516,6 +1516,15 @@ describe("usage viewer request/model timing", () => {
       expect(win.document.body.textContent).not.toContain("Output speed")
       expect(win.document.body.textContent).toContain("Duration")
       expect(win.document.body.textContent).toContain("3.25 s")
+      const durationCells = win.document.querySelectorAll(
+        `tbody td:nth-child(${eventHeaders.indexOf("Duration") + 1})`,
+      )
+      expect(durationCells[0].textContent).toBe("3.25 s")
+      expect(durationCells[1].textContent).toBe("—")
+      expect(durationCells[2].textContent).toBe("2.75 s🛡 +500 ms")
+      expect(durationCells[2].querySelector("span")?.title).toBe(
+        "Main request 2.75 s\nSafeguard review 500 ms\nTotal 3.25 s",
+      )
       for (const value of [undefined, null, NaN, Infinity, -1, "100"]) {
         expect(viewer.formatLatency(value)).toBe("—")
         expect(viewer.formatOutputSpeed(value)).toBe("—")

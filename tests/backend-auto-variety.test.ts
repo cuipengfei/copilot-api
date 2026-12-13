@@ -5,8 +5,8 @@ import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { createVarietyCases } from "../.agents/skills/copilot-backend-tester/scripts/auto-variety-prompts.mjs"
-import { openProbeHistory } from "../src/lib/auto-probe-history"
-import { createProbeCondition } from "../src/lib/auto-probe-prompts"
+import { openProbeHistory } from "~/services/copilot/auto-probe-history"
+import { createProbeCondition } from "~/services/copilot/auto-probe-prompts"
 
 const varietyCases = await createVarietyCases()
 interface VarietySource {
@@ -37,7 +37,7 @@ const SNIPPET_ERROR_MESSAGE =
 const TASK_CONTEXT_FILES = [
   "src/lib/auth/request-auth.ts",
   "src/server.ts",
-  "src/lib/config/index.ts",
+  "packages/runtime/src/config/index.ts",
   "tests/request-auth.test.ts",
 ] as const
 
@@ -661,18 +661,16 @@ export const authTestMarker = "fixture-auth-test-marker-value"
   ): { srcDir: string; testsDir: string } => {
     const srcDir = path.join(root, "src")
     const testsDir = path.join(root, "tests")
+    const configDir = path.join(root, "packages", "runtime", "src", "config")
     fs.mkdirSync(path.join(srcDir, "lib", "auth"), { recursive: true })
-    fs.mkdirSync(path.join(srcDir, "lib", "config"), { recursive: true })
+    fs.mkdirSync(configDir, { recursive: true })
     fs.mkdirSync(testsDir, { recursive: true })
     fs.writeFileSync(
       path.join(srcDir, "lib", "auth", "request-auth.ts"),
       REQUEST_AUTH_FIXTURE,
     )
     fs.writeFileSync(path.join(srcDir, "server.ts"), SERVER_FIXTURE)
-    fs.writeFileSync(
-      path.join(srcDir, "lib", "config", "index.ts"),
-      CONFIG_FIXTURE,
-    )
+    fs.writeFileSync(path.join(configDir, "index.ts"), CONFIG_FIXTURE)
     if (options.withTestFile !== false) {
       fs.writeFileSync(
         path.join(testsDir, "request-auth.test.ts"),
@@ -732,7 +730,7 @@ export const authTestMarker = "fixture-auth-test-marker-value"
     const fixtureFiles = [
       path.join(srcDir, "lib", "auth", "request-auth.ts"),
       path.join(srcDir, "server.ts"),
-      path.join(srcDir, "lib", "config", "index.ts"),
+      path.join(tempDir, "packages", "runtime", "src", "config", "index.ts"),
       path.join(testsDir, "request-auth.test.ts"),
     ]
     const expectedFiles = fixtureFiles.map((file) =>

@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test"
 import {
   mapAnthropicEffortToResponses,
   resolveEffortForLog,
-} from "../src/lib/config"
+} from "@copilot-api/runtime/config"
 
 describe("mapAnthropicEffortToResponses", () => {
   test("maps max to xhigh", () => {

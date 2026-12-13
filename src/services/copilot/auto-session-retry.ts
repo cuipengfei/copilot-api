@@ -5,8 +5,8 @@ import {
   invalidateAutoSessionPairing,
   type AutoSessionSelection,
   type AutoSessionSource,
-} from "~/lib/auto-session"
-import { state } from "~/lib/state"
+} from "./auto-session"
+import { state, type State } from "@copilot-api/runtime/state"
 import {
   createHttpErrorWithCause,
   extractErrorMessage,
@@ -17,6 +17,7 @@ interface RequestContext {
   authorizationToken: string
   githubToken: string | undefined
   copilotToken: string | undefined
+  runtime: State
   selection?: AutoSessionSelection
 }
 
@@ -35,12 +36,12 @@ const getSelectionAuthToken = (
   headers: Record<string, string>,
   context: RequestContext,
 ): string => {
-  const { authorizationToken, githubToken, copilotToken } = context
+  const { authorizationToken, githubToken, copilotToken, runtime } = context
   if (
     authorizationToken !== ""
     && getAuthToken(headers) === authorizationToken
-    && githubToken === state.githubToken
-    && copilotToken === state.copilotToken
+    && githubToken === runtime.githubToken
+    && copilotToken === runtime.copilotToken
     && (authorizationToken === copilotToken
       || authorizationToken === githubToken)
   ) {
@@ -61,18 +62,21 @@ export const attachAutoSessionToken = async (
   headers: Record<string, string>,
   model: string,
   endpoint: string,
+  runtime: State = state,
 ): Promise<void> => {
   // Messages proxy uses GitHub auth; retain its Copilot association for this request only.
   const context: RequestContext = requests.get(headers) ?? {
     authorizationToken: getAuthToken(headers),
-    githubToken: state.githubToken,
-    copilotToken: state.copilotToken,
+    githubToken: runtime.githubToken,
+    copilotToken: runtime.copilotToken,
+    runtime,
   }
   requests.set(headers, context)
   const selection = await getAutoSessionForModel({
     model,
     endpoint,
     authToken: getSelectionAuthToken(headers, context),
+    runtime,
   })
   for (const name in headers) {
     if (name.toLowerCase() === "copilot-session-token") delete headers[name]
@@ -134,7 +138,7 @@ const advanceAutoSessionSelection = async ({
 }: AdvanceAutoSessionOptions): Promise<AutoSessionSelection | undefined> => {
   excludedSources.add(selection.source)
   if (getSelectionAuthToken(headers, context)) {
-    invalidateAutoSessionPairing(model, selection.sessionToken)
+    invalidateAutoSessionPairing(model, selection.sessionToken, context.runtime)
   }
   consola.info(
     `[auto-session] rejected model=${JSON.stringify(model)} endpoint=${JSON.stringify(endpoint)} source=${selection.source} expected_discount=${selection.expectedDiscount}% reason=http_${status}`,
@@ -145,6 +149,7 @@ const advanceAutoSessionSelection = async ({
     model,
     endpoint,
     authToken: getSelectionAuthToken(headers, context),
+    runtime: context.runtime,
     excludedSources,
     waitForDiscovery: false,
   })

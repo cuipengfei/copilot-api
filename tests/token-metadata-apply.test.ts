@@ -4,8 +4,11 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, afterEach, beforeEach, expect, test } from "bun:test"
 
-import { invalidateConfigCache, reloadConfig } from "~/lib/config/config-store"
-import { PATHS } from "~/lib/storage/paths"
+import {
+  invalidateConfigCache,
+  reloadConfig,
+} from "@copilot-api/runtime/config/config-store"
+import { PATHS } from "@copilot-api/runtime/storage/paths"
 import {
   getAutoSessionForModel,
   invalidateAutoSession,
@@ -13,14 +16,15 @@ import {
   prewarmAutoSession,
   stopProbeScheduler,
   whenProbeSchedulerIdle,
-} from "~/lib/auto-session"
-import { state } from "~/lib/state"
+} from "~/services/copilot/auto-session"
+import { initCopilotTokenExchangeHooks } from "~/services/copilot/token-rotation"
+import { state } from "@copilot-api/runtime/state"
 import {
+  applyCopilotTokenMetadata,
   applyCopilotTokenResponse,
   setupCopilotToken,
   stopCopilotRefreshLoop,
-} from "~/lib/auth/token"
-import { applyCopilotTokenMetadata } from "~/lib/token-metadata"
+} from "@copilot-api/runtime/auth/token"
 
 const BUSINESS_API_URL = "https://api.business.githubcopilot.com"
 const ENTERPRISE_API_URL = "https://api.enterprise.githubcopilot.com"
@@ -64,6 +68,7 @@ const responseDefaults = {
 }
 
 beforeEach(() => {
+  initCopilotTokenExchangeHooks()
   // 使用临时配置隔离用户目标清单，清理时恢复路径与配置缓存。
   tempConfigDir = mkdtempSync(join(tmpdir(), "token-metadata-apply-"))
   PATHS.CONFIG_PATH = join(tempConfigDir, "config.json")

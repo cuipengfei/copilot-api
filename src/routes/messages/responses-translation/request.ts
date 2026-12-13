@@ -14,12 +14,13 @@ import {
   type ResponsesToolSearchMode,
 } from "~/lib/cli/tool-search"
 import { HTTPError } from "~/lib/http/error"
+import { requestContext } from "~/lib/http/request-context"
 import {
   getExtraPromptForModel,
   getReasoningEffortForModel,
   mapAnthropicEffortToResponses,
   supportsAllTurnsReasoningContext,
-} from "~/lib/config"
+} from "@copilot-api/runtime/config"
 import { getPromptCacheKey } from "~/lib/utils"
 import {
   type ResponsesPayload,
@@ -91,7 +92,7 @@ const translateOutputFormatToResponses = (
     type: "json_schema",
     name: resolveJsonSchemaName(format.schema),
     schema: format.schema,
-    strict: false,
+    ...(!requestContext.getStore()?.safeguardsReview && { strict: false }),
     ...(description.length > 0 ? { description } : {}),
   }
 }
@@ -799,6 +800,12 @@ export const translateSystemPrompt = (
 ): string | null => {
   if (!system) {
     return null
+  }
+
+  if (requestContext.getStore()?.safeguardsReview) {
+    return typeof system === "string" ? system : (
+        system.map((block) => block.text).join(" ")
+      )
   }
 
   const extraPrompt = getExtraPromptForModel(model)

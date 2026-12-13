@@ -1,6 +1,6 @@
 import { Hono } from "hono"
 
-import { resolveMappedModel } from "~/lib/config"
+import { resolveMappedModel } from "@copilot-api/runtime/config"
 import { forwardError } from "~/lib/http/error"
 import { setPluginRequestModel } from "~/lib/http/request-events"
 import {

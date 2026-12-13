@@ -14,16 +14,16 @@ import path from "node:path"
 
 import { Hono } from "hono"
 
-import { invalidateAutoSession } from "~/lib/auto-session"
+import { invalidateAutoSession } from "~/services/copilot/auto-session"
 import { shutdownLoggerRuntime } from "~/lib/logger"
-import { state } from "~/lib/state"
+import { state } from "@copilot-api/runtime/state"
 import { closeUsageStore } from "~/lib/token-usage"
 import { traceIdMiddleware } from "~/lib/http/trace"
 import type {
   ChatCompletionResponse,
   ChatCompletionsPayload,
 } from "~/lib/types/chat-completions"
-import type { Model } from "~/lib/types/models"
+import type { Model } from "@copilot-api/core/types/models"
 import * as actualTelemetry from "~/services/telemetry/telemetry"
 
 const mockUndiciRequest = mock(() =>

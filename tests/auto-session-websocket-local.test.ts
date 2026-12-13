@@ -1,5 +1,5 @@
 import { afterAll, afterEach, expect, mock, spyOn, test } from "bun:test"
-import { createProbeCondition } from "../src/lib/auto-probe-prompts"
+import { createProbeCondition } from "~/services/copilot/auto-probe-prompts"
 import consola from "consola"
 import type { ServerWebSocket } from "bun"
 
@@ -10,9 +10,9 @@ import {
   registerFusionSelection,
   stopProbeScheduler,
   whenProbeSchedulerIdle,
-} from "../src/lib/auto-session"
+} from "~/services/copilot/auto-session"
 import * as logger from "../src/lib/logger"
-import { state } from "../src/lib/state"
+import { state } from "@copilot-api/runtime/state"
 import { createResponses } from "../src/services/copilot/create-responses"
 import {
   getResponsesTransportForModel,

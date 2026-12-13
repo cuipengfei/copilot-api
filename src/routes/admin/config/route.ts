@@ -1,17 +1,19 @@
 import { Hono } from "hono"
 import { z } from "zod"
 
-import { getModelMappings, setModelMappings } from "~/lib/config"
+import type { ModelMappingsConfig } from "@copilot-api/core/types/admin"
+import { getModelMappings, setModelMappings } from "@copilot-api/runtime/config"
 import {
   configEditorReply,
   readAppConfigDocument,
   validateAppConfigAtRevision,
   writeAppConfigDocument,
   type AppConfigSaveResult,
-} from "~/lib/config/config-document"
-import { reloadServerConfig } from "~/lib/config/config-reload"
+} from "@copilot-api/runtime/config/config-document"
+import { withConfigMutation } from "@copilot-api/runtime/config/config-mutation"
+import { reloadServerConfig } from "~/services/config-reload"
 import { forwardError } from "~/lib/http/error"
-import { PATHS } from "~/lib/storage/paths"
+import { PATHS } from "@copilot-api/runtime/storage/paths"
 
 export const configRoutes = new Hono()
 
@@ -21,11 +23,14 @@ const modelMappingsRequestSchema = z.object({
     z.union([z.string(), z.array(z.string()).min(1)]),
   ),
 })
+const reloadRequestSchema = z.object({
+  copilotAccountId: z.string().trim().min(1).optional(),
+})
 
 async function runAndReloadDocument(
   operation: () => void,
 ): Promise<AppConfigSaveResult> {
-  operation()
+  await withConfigMutation(operation)
   let applied = false
   let refreshError: string | undefined
   try {
@@ -43,8 +48,29 @@ async function runAndReloadDocument(
 }
 
 configRoutes.post("/reload", async (c) => {
+  let copilotAccountId: string | undefined
+  if (
+    c.req.header("content-type")?.includes("application/json")
+    && (await c.req.text()).trim()
+  ) {
+    const result = reloadRequestSchema.safeParse(
+      await c.req.json().catch(() => null),
+    )
+    if (!result.success) {
+      return c.json(
+        {
+          error: {
+            message: "Invalid config reload request.",
+            type: "invalid_request_error",
+          },
+        },
+        400,
+      )
+    }
+    copilotAccountId = result.data.copilotAccountId
+  }
   try {
-    await reloadServerConfig()
+    await reloadServerConfig(copilotAccountId)
     return c.json({ configPath: PATHS.CONFIG_PATH, reloaded: true })
   } catch (error) {
     return await forwardError(c, error)
@@ -52,10 +78,11 @@ configRoutes.post("/reload", async (c) => {
 })
 
 configRoutes.get("/model-mappings", (c) => {
-  return c.json({
+  const payload: ModelMappingsConfig = {
     configPath: PATHS.CONFIG_PATH,
     modelMappings: getModelMappings(),
-  })
+  }
+  return c.json(payload)
 })
 
 configRoutes.post("/model-mappings", async (c) => {
@@ -74,14 +101,15 @@ configRoutes.post("/model-mappings", async (c) => {
       )
     }
 
-    const updatedModelMappings = setModelMappings(
-      parseResult.data.modelMappings,
+    const updatedModelMappings = await withConfigMutation(() =>
+      setModelMappings(parseResult.data.modelMappings),
     )
 
-    return c.json({
+    const payload: ModelMappingsConfig = {
       configPath: PATHS.CONFIG_PATH,
       modelMappings: updatedModelMappings,
-    })
+    }
+    return c.json(payload)
   } catch (error) {
     return await forwardError(c, error)
   }

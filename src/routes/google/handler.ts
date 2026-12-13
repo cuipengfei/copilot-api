@@ -14,7 +14,7 @@ import {
   resolveProviderConfigForModel,
   type ModelConfig,
   type ResolvedProviderConfig,
-} from "~/lib/config"
+} from "@copilot-api/runtime/config"
 import {
   executeWithModelTargetFailover,
   UPSTREAM_MODEL_HEADER,
@@ -31,14 +31,14 @@ import {
   writeRawSSEIfConnected,
   writeSSEIfConnected,
 } from "~/lib/http/sse"
-import { resolveSubagentMarker } from "~/lib/http/subagent"
+import { resolveSubagentMarker } from "@copilot-api/runtime/http/subagent"
 import { createHandlerLogger, debugJson } from "~/lib/logger"
 import {
   resolveConfiguredProviderModelAlias,
   resolveProviderConfig,
 } from "~/lib/providers/provider-resolver"
 import { cloneForwardableResponseHeaders } from "~/lib/response-headers"
-import { state } from "~/lib/state"
+import { state } from "@copilot-api/runtime/state"
 import {
   createProviderTokenUsageRecorder,
   normalizeAnthropicUsage,
@@ -172,10 +172,9 @@ function toGoogleModelEntry(
   }
 }
 
-type ModelAliases = Pick<
-  ReturnType<typeof createAntigravityModelCatalog>,
-  "mediaAliases" | "variants"
->
+type ModelAliasCatalog = ReturnType<typeof createAntigravityModelCatalog>
+
+type ModelAliases = Pick<ModelAliasCatalog, "mediaAliases" | "variants">
 
 let modelAliasCatalog:
   | {
@@ -185,19 +184,48 @@ let modelAliasCatalog:
     }
   | undefined
 
-async function refreshModelAliasCatalog(c: Context) {
+let inFlightAliasCatalogRefresh:
+  | {
+      config: ReturnType<typeof getConfig>
+      copilotModels: typeof state.models
+      promise: Promise<ModelAliasCatalog>
+    }
+  | undefined
+
+function refreshModelAliasCatalog(c: Context): Promise<ModelAliasCatalog> {
   const config = getConfig()
   const copilotModels = state.models
-  const models = await googleHandlerDependencies.getAggregatedModels(
-    stripInternalRequestHeaders(c.req.raw.headers),
-    { includeImageModels: false },
-  )
-  const { entries, ...aliases } = createAntigravityModelCatalog(
-    models,
-    googleHandlerDependencies.getProviderConfig,
-  )
-  modelAliasCatalog = { config, copilotModels, aliases }
-  return { entries, ...aliases }
+  const pending = (async () => {
+    const models = await googleHandlerDependencies.getAggregatedModels(
+      stripInternalRequestHeaders(c.req.raw.headers),
+      { includeImageModels: false, includeUnlistedModelMappings: true },
+    )
+    const catalog = createAntigravityModelCatalog(
+      models,
+      googleHandlerDependencies.getProviderConfig,
+    )
+    if (getConfig() === config && state.models === copilotModels) {
+      modelAliasCatalog = {
+        config,
+        copilotModels,
+        aliases: {
+          mediaAliases: catalog.mediaAliases,
+          variants: catalog.variants,
+        },
+      }
+    }
+    return catalog
+  })()
+
+  const entry = { config, copilotModels, promise: pending }
+  inFlightAliasCatalogRefresh = entry
+  const clearInFlight = () => {
+    if (inFlightAliasCatalogRefresh === entry) {
+      inFlightAliasCatalogRefresh = undefined
+    }
+  }
+  pending.then(clearInFlight, clearInFlight)
+  return pending
 }
 
 export async function handleGoogleModelsList(c: Context): Promise<Response> {
@@ -209,14 +237,17 @@ export async function handleGoogleModelsList(c: Context): Promise<Response> {
 }
 
 async function getModelAliases(c: Context): Promise<ModelAliases> {
+  const config = getConfig()
+  const copilotModels = state.models
   const catalog = modelAliasCatalog
-  if (
-    catalog?.config === getConfig()
-    && catalog.copilotModels === state.models
-  ) {
+  if (catalog?.config === config && catalog.copilotModels === copilotModels) {
     return catalog.aliases
   }
-  return refreshModelAliasCatalog(c)
+  const inFlight = inFlightAliasCatalogRefresh
+  if (inFlight?.config === config && inFlight.copilotModels === copilotModels) {
+    return await inFlight.promise
+  }
+  return await refreshModelAliasCatalog(c)
 }
 
 function readSessionLabel(value: unknown): string | undefined {
@@ -740,8 +771,10 @@ async function handleNativeGoogleProviderPassthrough(
   }
 
   const recordUsage = createProviderTokenUsageRecorder({
+    baseUrl: providerConfig.baseUrl,
     endpoint: "generate_content",
     model,
+    modelsDevProviderId: providerConfig.modelsDevProviderId,
     pricing: modelConfig?.pricing,
     pricingCurrency: providerConfig.pricingCurrency,
     providerName: providerConfig.name,

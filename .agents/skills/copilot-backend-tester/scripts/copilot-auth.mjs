@@ -1,12 +1,12 @@
 // Shared authentication for copilot-backend-tester scripts.
-// Mirrors src/start.ts -> src/lib/auth/token.ts -> get-copilot-token.ts.
+// Mirrors src/start.ts -> packages/runtime/src/auth/token.ts -> get-copilot-token.ts.
 // Versions and constants are read from repo sources at runtime; nothing is
 // hardcoded, so upstream version bumps never require edits here.
 
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import { execSync } from "node:child_process"
-import { getClientVersions } from "../../../../src/lib/config/config-store.ts"
+import { getClientVersions } from "../../../../packages/runtime/src/config/config-store.ts"
 
 const REPO_ROOT = join(import.meta.dirname, "../../../..")
 
@@ -96,8 +96,8 @@ export async function copilotAuthInit(proxyUrl, options) {
   const expectedAccount = typeof options === "string" ? options : options?.expectedAccount
   const signal = typeof options === "string" ? undefined : options?.signal
   const { copilotChat: copilotVersion, vsCode: vscodeVersion } = getClientVersions()
-  const apiVersion = readSourceConst("API_VERSION", "src/lib/providers/api-config.ts")
-  const githubApiVersion = readSourceHeaderConst("x-github-api-version", "src/lib/providers/api-config.ts")
+  const apiVersion = readSourceConst("API_VERSION", "packages/runtime/src/providers/api-config.ts")
+  const githubApiVersion = readSourceHeaderConst("x-github-api-version", "packages/runtime/src/providers/api-config.ts")
 
   const githubToken = resolveGithubToken(proxyUrl)
 

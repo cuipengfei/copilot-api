@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 
-import { state } from "../src/lib/state"
+import { state } from "@copilot-api/runtime/state"
 import { createServer } from "../src/server"
 
 const server = createServer()

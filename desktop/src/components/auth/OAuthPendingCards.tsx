@@ -3,14 +3,13 @@ import type { AuthTranslateFn } from './auth-constants'
 interface DeviceCodePendingCardProps {
   copied: boolean
   deviceCode: { user_code: string; verification_uri: string } | null
-  mode: 'oauth-pending' | 'xai-pending'
+  mode: 'copilot-pending' | 'xai-pending'
   oauthCancelling: boolean
   oauthSaving: boolean
   onBack: () => void
   onCancel: () => void
   onCopyCode: () => void
   onOpenDeviceUrl: () => void
-  polling: boolean
   t: AuthTranslateFn
 }
 
@@ -24,7 +23,6 @@ export function DeviceCodePendingCard({
   onCancel,
   onCopyCode,
   onOpenDeviceUrl,
-  polling,
   t,
 }: DeviceCodePendingCardProps) {
   return (
@@ -66,22 +64,20 @@ export function DeviceCodePendingCard({
           </button>
         </>
       )}
-      {(polling || mode === 'xai-pending') && (
-        <p className="text-center text-[13px] text-ink-faint animate-pulse">
-          {mode === 'xai-pending' ?
-            t(oauthSaving ? 'auth.verifying' : 'auth.waitingXaiAuth')
-          : t('auth.waitingAuth')}
-        </p>
-      )}
-      {mode === 'xai-pending' && (
-        <button
-          onClick={onCancel}
-          disabled={oauthCancelling || oauthSaving}
-          className="rounded-lg border border-line bg-surface py-2.5 text-[13px] font-semibold text-ink-soft hover:bg-sunken disabled:opacity-50"
-        >
-          {t(oauthCancelling ? 'auth.cancelling' : 'auth.cancelCodexAuth')}
-        </button>
-      )}
+      <p className="text-center text-[13px] text-ink-faint animate-pulse">
+        {t(
+          oauthSaving ? 'auth.verifying'
+          : mode === 'xai-pending' ? 'auth.waitingXaiAuth'
+          : 'auth.waitingAuth',
+        )}
+      </p>
+      <button
+        onClick={onCancel}
+        disabled={oauthCancelling || oauthSaving}
+        className="rounded-lg border border-line bg-surface py-2.5 text-[13px] font-semibold text-ink-soft hover:bg-sunken disabled:opacity-50"
+      >
+        {t(oauthCancelling ? 'auth.cancelling' : 'auth.cancelCodexAuth')}
+      </button>
       <button
         onClick={onBack}
         disabled={oauthSaving || oauthCancelling}
@@ -95,25 +91,33 @@ export function DeviceCodePendingCard({
 
 interface CodexPendingCardProps {
   authUrl: string
+  callbackInput?: string
+  callbackSubmitting?: boolean
   copied: boolean
   oauthCancelling: boolean
   oauthSaving: boolean
   onBack: () => void
+  onCallbackInputChange?: (value: string) => void
   onCancel: () => void
   onCopyUrl: () => void
   onOpenUrl: () => void
+  onSubmitCallback?: () => void
   t: AuthTranslateFn
 }
 
 export function CodexPendingCard({
   authUrl,
+  callbackInput = '',
+  callbackSubmitting = false,
   copied,
   oauthCancelling,
   oauthSaving,
   onBack,
+  onCallbackInputChange,
   onCancel,
   onCopyUrl,
   onOpenUrl,
+  onSubmitCallback,
   t,
 }: CodexPendingCardProps) {
   return (
@@ -147,6 +151,33 @@ export function CodexPendingCard({
           >
             {copied ? t('auth.copied') : t('auth.copy')}
           </button>
+          {onSubmitCallback && onCallbackInputChange && (
+            <div className="flex flex-col gap-2 border-t border-line-soft pt-3">
+              <p className="text-[12px] leading-relaxed text-ink-faint">
+                {t('auth.codexRemoteCallbackHint')}
+              </p>
+              <input
+                type="text"
+                value={callbackInput}
+                onChange={(event) => onCallbackInputChange(event.target.value)}
+                placeholder={t('auth.codexRemoteCallbackPlaceholder')}
+                disabled={callbackSubmitting || oauthCancelling}
+                className="w-full rounded-lg border border-line bg-surface px-3 py-2 font-mono text-[12px] text-ink placeholder-ink-faint focus:outline-none focus:ring-2 focus:ring-accent/40 disabled:opacity-50"
+              />
+              <button
+                type="button"
+                onClick={onSubmitCallback}
+                disabled={
+                  callbackSubmitting || oauthCancelling || !callbackInput.trim()
+                }
+                className="w-full rounded-lg border border-line bg-sunken py-2 text-[13px] font-semibold text-ink hover:bg-surface disabled:opacity-50 transition-colors"
+              >
+                {callbackSubmitting ?
+                  t('auth.codexRemoteCallbackSubmitting')
+                : t('auth.codexRemoteCallbackSubmit')}
+              </button>
+            </div>
+          )}
         </>
       )}
       <button

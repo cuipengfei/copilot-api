@@ -1,7 +1,10 @@
 import type { Context } from "hono"
 
-import type { ModelConfig, ResolvedProviderConfig } from "~/lib/config"
-import { builtinProviderModelRegistry } from "~/lib/catalog/builtin-provider-models"
+import type {
+  ModelConfig,
+  ResolvedProviderConfig,
+} from "@copilot-api/runtime/config"
+import { builtinProviderModelRegistry } from "@copilot-api/runtime/catalog/builtin-provider-models"
 import { applyForwardableResponseHeaders } from "~/lib/response-headers"
 import type { ChatCompletionsPayload } from "~/lib/types/chat-completions"
 import type { ResponsesStream } from "~/lib/types/responses"

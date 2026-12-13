@@ -65,6 +65,12 @@ export interface TelemetryEnvelope {
 
 export type TelemetryMode = "agent" | "edit" | "ask" | "plan"
 
+export interface TelemetryIdentity {
+  tid: string
+  sku: string
+  endpoint: string
+}
+
 export interface TelemetryRequestContext {
   requestId: string
   model: string
@@ -89,6 +95,7 @@ export interface TelemetryRequestContext {
   gitHubRequestId?: string
   copilotServiceRequestId?: string
   gitHubCopilotRequestTe?: string
+  telemetryIdentity?: TelemetryIdentity
 }
 
 // Allowed property keys (non-sensitive data only)
@@ -112,4 +119,9 @@ export function parseTid(token: string): string | null {
 export function parseSku(token: string): string {
   const match = token.match(/(?:^|;)sku=([^;:]+)/)
   return match ? match[1] : ""
+}
+
+export function normalizeTelemetryEndpoint(endpoint?: string): string {
+  const base = endpoint ?? DEFAULT_TELEMETRY_ENDPOINT
+  return base.endsWith("/telemetry") ? base : `${base}/telemetry`
 }

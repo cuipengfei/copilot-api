@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 
-import { state } from "../src/lib/state"
+import { state } from "@copilot-api/runtime/state"
 
 const stopCopilotRefreshLoop = () => {
   const controller = (
@@ -39,24 +39,27 @@ describe("setupCopilotToken metadata", () => {
   })
 
   test("stores api route and telemetry metadata from token response", async () => {
-    await mock.module("~/services/github/get-copilot-token", () => ({
-      getCopilotToken: () => ({
-        token:
-          "tid=test-tracking;exp=1774015921;sku=copilot_for_business_seat_quota;proxy-ep=proxy.business.githubcopilot.com;st=dotcom;agent_mode=1;agent_mode_auto_approval=1;mcp=0;editor_preview_features=0;ssc=1;sn=1;8kp=1",
-        refresh_in: 3600,
-        tracking_id: "test-tracking",
-        telemetry: "disabled",
-        endpoints: {
-          api: "https://api.business.githubcopilot.com",
-          telemetry: "https://telemetry.business.githubcopilot.com",
-        },
-        organization_list: ["org-1"],
-        enterprise_list: [143351],
+    await mock.module(
+      "@copilot-api/runtime/auth/github/get-copilot-token",
+      () => ({
+        getCopilotToken: () => ({
+          token:
+            "tid=test-tracking;exp=1774015921;sku=copilot_for_business_seat_quota;proxy-ep=proxy.business.githubcopilot.com;st=dotcom;agent_mode=1;agent_mode_auto_approval=1;mcp=0;editor_preview_features=0;ssc=1;sn=1;8kp=1",
+          refresh_in: 3600,
+          tracking_id: "test-tracking",
+          telemetry: "disabled",
+          endpoints: {
+            api: "https://api.business.githubcopilot.com",
+            telemetry: "https://telemetry.business.githubcopilot.com",
+          },
+          organization_list: ["org-1"],
+          enterprise_list: [143351],
+        }),
       }),
-    }))
+    )
 
     const { setupCopilotToken, stopCopilotRefreshLoop: importedStop } =
-      await import("../src/lib/auth/token")
+      await import("@copilot-api/runtime/auth/token")
 
     await setupCopilotToken()
 

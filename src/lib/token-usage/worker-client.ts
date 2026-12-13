@@ -1,9 +1,10 @@
 import { Worker } from "node:worker_threads"
 
-import type { ApiKeyQuotaBucket } from "../types/api-key"
+import type { UpstreamQuotaTarget } from "@copilot-api/runtime/http/request-context-store"
+import type { ApiKeyQuotaBucket } from "@copilot-api/core/types/api-key"
 import type {
   PersistedTokenUsageEvent,
-  RequestTiming,
+  RequestTimingSnapshot,
   TokenUsageDailySummary,
   TokenUsageEventsPage,
   TokenUsagePageInput,
@@ -12,16 +13,50 @@ import type {
   TokenUsageSessionsPage,
   TokenUsageSummary,
   VideoUsageJob,
-} from "../types/token-usage"
+} from "@copilot-api/core/types/token-usage"
+import type { UpstreamQuotaCooldown } from "./quota-cooldowns-db"
+
+export interface CopilotChatAttachment {
+  hash: string
+  url: string
+}
 
 export interface UsageDatabaseOperations {
   writeTokenUsageEvent: (event: PersistedTokenUsageEvent) => Promise<boolean>
-  writeTokenUsageTiming: (
-    timing: Pick<
-      RequestTiming,
-      "id" | "firstTokenMs" | "durationMs" | "outcome"
-    >,
+  readCopilotChatAttachments: (
+    accountKey: string,
+    hashes: Array<string>,
+  ) => Promise<Array<CopilotChatAttachment>>
+  saveCopilotChatAttachments: (
+    accountKey: string,
+    attachments: Array<CopilotChatAttachment>,
   ) => Promise<void>
+  deleteCopilotChatAttachments: (
+    accountKey: string,
+    attachments: Array<CopilotChatAttachment>,
+  ) => Promise<void>
+  resolveOAuthSessionAccount: (
+    provider: string,
+    apiKeyId: string,
+    sessionId: string | undefined,
+    preferredAccountIds: Array<string>,
+    target: UpstreamQuotaTarget,
+    now: number,
+    persist?: boolean,
+  ) => Promise<{ accountId?: string; retryAt?: number }>
+  readUpstreamQuotaCooldowns: (
+    provider: string,
+    target: UpstreamQuotaTarget,
+    now: number,
+  ) => Promise<Array<UpstreamQuotaCooldown>>
+  writeUpstreamQuotaCooldown: (
+    provider: string,
+    credentialId: string,
+    target: UpstreamQuotaTarget,
+    retryAt: number,
+    now: number,
+  ) => Promise<void>
+  writeTokenUsageTiming: (timing: RequestTimingSnapshot) => Promise<void>
   getTokenUsageSummary: (
     period: TokenUsagePeriod,
     nowMs: number,
@@ -187,7 +222,7 @@ export class UsageWorker implements UsageWorkerClient {
       else pending?.reject(new Error(response.error))
       this.unrefWhenIdle()
     })
-    this.worker.on("error", (error) =>
+    this.worker.on("error", (error: unknown) =>
       this.fail(error instanceof Error ? error : new Error(String(error))),
     )
     this.worker.on("exit", (code) =>

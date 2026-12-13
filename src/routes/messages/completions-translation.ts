@@ -1,10 +1,10 @@
 import consola from "consola"
 
-import type { ToolContentSupportType } from "~/lib/config"
-import type { Model } from "~/lib/types/models"
+import type { ToolContentSupportType } from "@copilot-api/runtime/config"
+import type { Model } from "@copilot-api/core/types/models"
 
 import { getChatCompletionFailure } from "~/lib/http/chat-completions-stream"
-import { state } from "~/lib/state"
+import { getRequestCopilotRuntime } from "@copilot-api/runtime/providers/github-copilot-provider"
 import {
   type ChatCompletionResponse,
   type ChatCompletionsPayload,
@@ -121,7 +121,9 @@ export function translateToOpenAI(
   options: TranslateToOpenAIOptions = {},
 ): ChatCompletionsPayload {
   const modelId = payload.model
-  const model = state.models?.data.find((m) => m.id === modelId)
+  const model = getRequestCopilotRuntime().models?.data.find(
+    (m) => m.id === modelId,
+  )
   const thinkingBudget = getThinkingBudget(payload, model)
   const reasoningEffort = getReasoningEffort(payload, options)
   const responseFormat =

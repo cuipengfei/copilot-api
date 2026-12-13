@@ -6,7 +6,7 @@ import { mkdtempSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 
-import type { ResolvedProviderConfig } from "~/lib/config"
+import type { ResolvedProviderConfig } from "@copilot-api/runtime/config"
 import type { RequestContext } from "~/lib/http/request-context"
 import type { ChatCompletionChunk } from "~/lib/types/chat-completions"
 import type {
@@ -29,7 +29,7 @@ process.env.COPILOT_API_HOME = mkdtempSync(
 process.env.COPILOT_API_SQLITE_DB_PATH = ":memory:"
 
 const { createServer } = await import("~/server")
-const { state } = await import("~/lib/state")
+const { state } = await import("@copilot-api/runtime/state")
 const { requestContext } = await import("~/lib/http/request-context")
 const { GatewayPlugins } = await import("~/lib/plugins/gateway-plugins")
 const { messagesApiFlowDependencies } =
@@ -1063,7 +1063,7 @@ describe("Google Gemini /v1beta/models integration via Messages API", () => {
       invalidateConfigCache,
       readEditableConfigFromDisk,
       writeConfigToDisk,
-    } = await import("~/lib/config")
+    } = await import("@copilot-api/runtime/config")
     const previousConfig = readEditableConfigFromDisk()
     state.models = {
       object: "list",
@@ -1124,6 +1124,7 @@ describe("Google Gemini /v1beta/models integration via Messages API", () => {
         ...previousConfig.modelMappings,
         "team-sonnet": ["claude-sonnet-4.6", "claude-sonnet-4.5"],
       },
+      listedModelMappings: [],
       modelMappingStrategies: {
         ...previousConfig.modelMappingStrategies,
         "team-sonnet": "session-balanced",
@@ -1137,7 +1138,7 @@ describe("Google Gemini /v1beta/models integration via Messages API", () => {
       })
       expect(listResponse.status).toBe(200)
       const catalog = (await listResponse.json()) as GoogleModelsResponse
-      expect(catalog.models?.map(({ name }) => name)).toContain(
+      expect(catalog.models?.map(({ name }) => name)).not.toContain(
         "models/my-gemini-team-sonnet-high",
       )
 
@@ -3919,5 +3920,92 @@ describe("Google Gemini /v1beta/models integration via Messages API", () => {
     expect(errorRes.headers.get("x-ratelimit-remaining-requests")).toBe("0")
     expect(errorRes.headers.get("x-upstream-provider")).toBe("github-copilot")
     expect(errorRes.headers.get("x-upstream-model")).toBe("gemini-4-neon")
+  })
+
+  test("deduplicates concurrent model alias catalog refreshes and recovers after failure", async () => {
+    const app = createServer()
+    const alias = "codex/my-gemini-gpt-6.2-astra"
+    const started = Promise.withResolvers<void>()
+    const deferred =
+      Promise.withResolvers<
+        Awaited<
+          ReturnType<typeof googleHandlerDependencies.getAggregatedModels>
+        >
+      >()
+    let aggregateCalls = 0
+    googleHandlerDependencies.getAggregatedModels = mock(() => {
+      aggregateCalls += 1
+      if (aggregateCalls === 1) {
+        return Promise.reject(new Error("temporary upstream error"))
+      }
+      started.resolve()
+      return deferred.promise
+    })
+    googleHandlerDependencies.handleCompletionPayload = mock(() =>
+      Promise.resolve(
+        Response.json({
+          id: "msg_sf",
+          type: "message",
+          role: "assistant",
+          model: "codex/gpt-6.2-astra",
+          content: [{ type: "text", text: "ok" }],
+          stop_reason: "end_turn",
+          stop_sequence: null,
+          usage: { input_tokens: 2, output_tokens: 1 },
+        }),
+      ),
+    )
+
+    // Force catalog invalidation by assigning a fresh state.models reference.
+    const prevModels = state.models
+    state.models = { object: "list", data: [] }
+
+    try {
+      const requestInit = {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: [{ text: "hi" }] }],
+        }),
+      }
+
+      // First attempt fails and clears in-flight tracking so later callers retry.
+      const failed = await app.request(
+        `/v1beta/models/${alias}-high:generateContent`,
+        requestInit,
+      )
+      expect(failed.status).toBe(500)
+      expect(aggregateCalls).toBe(1)
+
+      // Concurrent requests share the same in-flight refresh.
+      const req1 = app.request(
+        `/v1beta/models/${alias}-high:generateContent`,
+        requestInit,
+      )
+      const req2 = app.request(
+        `/v1beta/models/${alias}-low:generateContent`,
+        requestInit,
+      )
+      await started.promise
+      expect(aggregateCalls).toBe(2)
+
+      deferred.resolve([
+        {
+          id: "codex/gpt-6.2-astra",
+          object: "model",
+          owned_by: "codex",
+          display_name: "GPT 6.2 Astra",
+          input_modalities: ["text", "image"],
+          reasoning_efforts: ["low", "high"],
+        },
+      ])
+
+      const [res1, res2] = await Promise.all([req1, req2])
+      expect(res1.status).toBe(200)
+      expect(res2.status).toBe(200)
+      expect(aggregateCalls).toBe(2)
+    } finally {
+      state.models = prevModels
+    }
   })
 })

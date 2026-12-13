@@ -6,10 +6,10 @@ import {
   prewarmAutoSession,
   stopProbeScheduler,
   whenProbeSchedulerIdle,
-} from "../src/lib/auto-session"
-import { getConfig } from "../src/lib/config/config-store"
-import { state } from "../src/lib/state"
-import type * as AutoSessionModule from "../src/lib/auto-session"
+} from "~/services/copilot/auto-session"
+import { getConfig } from "@copilot-api/runtime/config/config-store"
+import { state } from "@copilot-api/runtime/state"
+import type * as AutoSessionModule from "~/services/copilot/auto-session"
 
 const config = getConfig()
 const originalTargets = config.autoDiscovery
@@ -56,7 +56,7 @@ describe("configured Auto miss without credentials", () => {
 test("waitForDiscovery false returns a cold miss immediately but leaves real background acquisition running", async () => {
   // Static imports cannot provide a fresh scheduler after another test stops it.
   const mod = (await import(
-    `../src/lib/auto-session?miss=${Date.now()}-${Math.random()}`
+    `../src/services/copilot/auto-session?miss=${Date.now()}-${Math.random()}`
   )) as typeof AutoSessionModule
   state.copilotToken = "nonblocking-miss-auth"
   const response = Promise.withResolvers<Response>()

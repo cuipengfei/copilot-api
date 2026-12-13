@@ -4,19 +4,19 @@ import path from "node:path"
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 import { z } from "zod"
 
-import type { ProbeObservation } from "~/lib/auto-probe-history"
+import type { ProbeObservation } from "~/services/copilot/auto-probe-history"
 
 const config = {
   autoDiscovery: { models: ["wanted-a", "wanted-b", "wanted-a"] },
 }
-await mock.module("~/lib/config/config-store", () => ({
+await mock.module("@copilot-api/runtime/config/config-store", () => ({
   getConfig: () => config,
 }))
 // Load after installing the config boundary mock so tests never read user configuration.
 const { createProbeCondition, getWantedModels } =
-  await import("~/lib/auto-probe-prompts")
+  await import("~/services/copilot/auto-probe-prompts")
 const { openProbeHistory, getRankedProbeConditions } =
-  await import("~/lib/auto-probe-history")
+  await import("~/services/copilot/auto-probe-history")
 
 let root: string
 beforeEach(async () => {

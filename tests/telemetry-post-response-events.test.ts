@@ -14,8 +14,9 @@ import {
   invalidateConfigCache,
   mergeConfigWithDefaults,
   reloadConfig,
-} from "~/lib/config/config-store"
-import { PATHS } from "~/lib/storage/paths"
+} from "@copilot-api/runtime/config/config-store"
+import { PATHS } from "@copilot-api/runtime/storage/paths"
+import { state, type State } from "@copilot-api/runtime/state"
 
 let mockTelemetryEnabled: boolean | undefined = false
 
@@ -58,7 +59,7 @@ function getMockConfig(): {
 
 const actualMergeConfigWithDefaults = mergeConfigWithDefaults
 
-void mock.module("~/lib/config", () => ({
+void mock.module("@copilot-api/runtime/config", () => ({
   getConfig: getMockConfig,
   getExtraPromptForModel: (model: string): string =>
     getMockConfig().extraPrompts[model] ?? "",
@@ -70,14 +71,19 @@ void mock.module("~/lib/config", () => ({
   mergeConfigWithDefaults: actualMergeConfigWithDefaults,
 }))
 
+import { createMockRequestContext } from "../src/services/telemetry/mock-values"
 import type {
   TelemetryEnvelope,
   TelemetryRequestContext,
 } from "../src/services/telemetry/types"
+import { DEFAULT_TELEMETRY_ENDPOINT } from "../src/services/telemetry/types"
 import {
   initTelemetry,
   scheduleFeedbackEvents,
   schedulePostResponseEvents,
+  trackGhostTextShown,
+  trackPanelRequest,
+  trackRequestSent,
 } from "../src/services/telemetry/telemetry"
 
 type FetchCall = {
@@ -382,6 +388,108 @@ describe("schedulePostResponseEvents", () => {
 
     expect(timers).toHaveLength(0)
     expect(fetchCalls).toHaveLength(0)
+  })
+})
+
+describe("per-request telemetry identity", () => {
+  it("attributes immediate and deferred events to the runtime account", () => {
+    const runtime: State = {
+      ...state,
+      copilotToken: "tid=secondary-user;exp=9999999999;sku=team",
+      copilotTelemetryEndpoint: "https://telemetry.business.githubcopilot.com",
+    }
+    const secondary = {
+      ...createMockRequestContext({
+        requestId: "req-secondary",
+        model: "gpt-5.4",
+        runtime,
+      }),
+      sampled: true,
+    }
+    const secondaryEndpoint =
+      "https://telemetry.business.githubcopilot.com/telemetry"
+
+    runtime.copilotToken = "tid=rotated;sku=rotated"
+    runtime.copilotTelemetryEndpoint = "https://rotated.example"
+    trackRequestSent({ context: secondary })
+    trackPanelRequest(secondary)
+    trackGhostTextShown(secondary)
+    schedulePostResponseEvents(secondary)
+    scheduleFeedbackEvents(secondary)
+    expect(timers).toHaveLength(2)
+    expect(fetchCalls).toHaveLength(5)
+    timers[0].fn()
+    timers[1].fn()
+
+    expect(fetchCalls.every((call) => call.url === secondaryEndpoint)).toBe(
+      true,
+    )
+    const secondaryEnvelopes = envelopes()
+    expect(
+      secondaryEnvelopes.map((envelope) => envelope.data.baseData.name),
+    ).toEqual([
+      "copilot-chat/request.sent",
+      "copilot-chat/panel_request",
+      "copilot-chat/conversation.message",
+      "copilot-chat/conversation.message",
+      "copilot/ghostText.shown",
+      "copilot-chat/inlineConversation.message",
+      "copilot-chat/inline.done",
+      "copilot-chat/inlineConversation.accept",
+      "copilot/ghostText.accepted",
+      "copilot-chat/conversation.acceptedCopy",
+      "copilot-chat/vscode.editTelemetry.codeSuggested",
+      "copilot-chat/vscode.editTelemetry.codeAccepted",
+      "copilot-chat/panel.edit.feedback",
+      "copilot-chat/edit.hunk.action",
+    ])
+    for (const envelope of secondaryEnvelopes) {
+      expect(envelope.tags["ai.user.id"]).toBe("secondary-user")
+      expect(envelope.data.baseData.properties.sku).toBe("team")
+      expect(envelope.data.baseData.properties.copilot_trackingId).toBe(
+        "secondary-user",
+      )
+    }
+
+    fetchCalls = []
+    trackPanelRequest(context)
+
+    expect(fetchCalls).toHaveLength(3)
+    for (const call of fetchCalls) {
+      expect(call.url).toBe(DEFAULT_TELEMETRY_ENDPOINT)
+    }
+    for (const envelope of envelopes()) {
+      expect(envelope.tags["ai.user.id"]).toBe("test-user")
+      expect(envelope.data.baseData.properties.sku).toBe("pro")
+      expect(envelope.data.baseData.properties.copilot_trackingId).toBe(
+        "test-user",
+      )
+    }
+  })
+
+  it("does not borrow startup identity when the runtime token is missing", () => {
+    const runtime: State = {
+      ...state,
+      copilotToken: undefined,
+      copilotTelemetryEndpoint: "https://secondary.example/telemetry",
+    }
+    const context = {
+      ...createMockRequestContext({
+        requestId: "missing-token",
+        model: "gpt-5.4",
+        runtime,
+      }),
+      sampled: true,
+    }
+
+    trackRequestSent({ context })
+
+    expect(fetchCalls).toHaveLength(1)
+    expect(fetchCalls[0].url).toBe("https://secondary.example/telemetry")
+    const envelope = event("copilot-chat/request.sent")
+    expect(envelope.tags["ai.user.id"]).toBe("")
+    expect(envelope.data.baseData.properties.sku).toBe("")
+    expect(envelope.data.baseData.properties.copilot_trackingId).toBe("")
   })
 })
 

@@ -50,7 +50,7 @@ function getMockConfig(): {
   }
 }
 
-void mock.module("~/lib/config", () => ({
+void mock.module("@copilot-api/runtime/config", () => ({
   getConfig: getMockConfig,
   getExtraPromptForModel: (model: string): string =>
     getMockConfig().extraPrompts[model] ?? "",
@@ -62,7 +62,7 @@ void mock.module("~/lib/config", () => ({
   mergeConfigWithDefaults: getMockConfig,
 }))
 
-import { state } from "~/lib/state"
+import { state } from "@copilot-api/runtime/state"
 
 import type {
   TelemetryEnvelope,

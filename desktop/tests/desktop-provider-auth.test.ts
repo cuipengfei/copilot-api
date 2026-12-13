@@ -11,7 +11,7 @@ import {
   selectCodexAccountForDesktop,
   shouldStartInProviderMode,
 } from '../electron/provider-auth'
-import type { ProviderConfig } from '../../src/lib/config'
+import type { ProviderConfig } from '@copilot-api/runtime/config'
 
 describe('desktop provider auth', () => {
   test.each(['__default__', 'x-goog-api-key'] as const)(
@@ -701,7 +701,10 @@ describe('desktop xAI login', () => {
       mode: 'provider',
       providers: ['xai'],
     })
-    expect(persist).toHaveBeenCalledWith(credentials, { alias: 'Work' })
+    expect(persist).toHaveBeenCalledWith(credentials, {
+      alias: 'Work',
+      providerRevision: null,
+    })
     expect(onAuth).toHaveBeenCalled()
     expect(onSaving).toHaveBeenCalled()
   })

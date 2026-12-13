@@ -1,24 +1,20 @@
-import { isGitHubCopilotEnabled } from '../../src/lib/providers/github-copilot-provider'
+import { isGitHubCopilotEnabled } from '@copilot-api/runtime/providers/github-copilot-provider'
+import { listEnabledProviders } from '@copilot-api/runtime/config'
+import { withConfigMutation } from '@copilot-api/runtime/config/config-mutation'
 import {
-  getRawProviderConfig,
-  isSupportedProviderType,
-  listEnabledProviders,
-  normalizeProviderBaseUrl,
-  setProviderConfig,
-  type ProviderAuthType,
-  type ProviderConfig,
-  type ProviderType,
-} from '../../src/lib/config'
-import { loginCodex } from '../../src/lib/auth/oauth/codex'
-import { loginXai, type XaiAuthInfo } from '../../src/lib/auth/oauth/xai'
-import { persistXaiCredentials } from '../../src/lib/auth/xai-token'
-import { QUICK_PROVIDER_CONFIGS } from '../../src/lib/config/quick-providers'
+  configureProviderAuth,
+  type ProviderAuthDependencies,
+} from '@copilot-api/runtime/config/provider-auth'
+import { loginCodex } from '@copilot-api/runtime/auth/oauth/codex'
+import { loginXai, type XaiAuthInfo } from '@copilot-api/runtime/auth/oauth/xai'
+import { readProviderOAuthRevision } from '@copilot-api/runtime/auth/provider-oauth-revision'
+import { persistXaiCredentials } from '@copilot-api/runtime/auth/xai-token'
 import {
   getCodexAccounts,
   persistCodexCredentials,
   removeCodexAccount,
   selectCodexAccount,
-} from '../../src/lib/auth/token'
+} from '@copilot-api/runtime/auth/token'
 import type {
   AuthResult,
   AuthStatus,
@@ -28,12 +24,6 @@ import type {
 } from '../src/types/ipc'
 import { getGitHubUser, readToken } from './auth'
 
-const CUSTOM_PROVIDER_AUTH_TYPES = [
-  'x-api-key',
-  'x-goog-api-key',
-  'authorization',
-] as const
-
 interface AuthStatusDependencies {
   listEnabledProviders?: () => string[]
   isGitHubCopilotEnabled?: () => boolean
@@ -41,11 +31,7 @@ interface AuthStatusDependencies {
   verifyGitHubToken?: (token: string) => Promise<void>
 }
 
-interface ProviderConfigDependencies {
-  getEnabledProviders?: () => string[]
-  getRawProviderConfig?: (name: string) => ProviderConfig | null
-  setProviderConfig?: (name: string, provider: ProviderConfig) => ProviderConfig
-}
+type ProviderConfigDependencies = ProviderAuthDependencies
 
 export interface CodexDesktopLoginOptions {
   alias?: string
@@ -66,113 +52,6 @@ interface CodexDesktopAccountDependencies {
   getEnabledProviders?: () => string[]
   removeCodexAccount?: typeof removeCodexAccount
   selectCodexAccount?: typeof selectCodexAccount
-}
-
-function isCustomProviderAuthType(value: string): value is ProviderAuthType {
-  return CUSTOM_PROVIDER_AUTH_TYPES.includes(
-    value as (typeof CUSTOM_PROVIDER_AUTH_TYPES)[number],
-  )
-}
-
-function assertCustomProviderName(providerName: string): void {
-  if (!providerName) {
-    throw new Error('Provider name must be a non-empty string')
-  }
-
-  if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/u.test(providerName)) {
-    throw new Error(
-      'Provider name must start with a letter or number and contain only letters, numbers, underscores, or hyphens',
-    )
-  }
-
-  if (
-    providerName === 'copilot'
-    || providerName === 'github-copilot'
-    || providerName === 'codex'
-  ) {
-    throw new Error(
-      `Provider name '${providerName}' is reserved for a builtin provider`,
-    )
-  }
-}
-
-function resolveInputAuthType(
-  authType: string | undefined,
-): ProviderAuthType | undefined {
-  if (!authType || authType === '__default__') {
-    return undefined
-  }
-
-  if (isCustomProviderAuthType(authType)) {
-    return authType
-  }
-
-  throw new Error('No provider auth type selected')
-}
-
-function normalizeRequiredApiKeys(apiKey: string): string[] {
-  const keys: string[] = []
-  const seen = new Set<string>()
-  for (const line of apiKey.split(/\r?\n/u)) {
-    const trimmed = line.trim()
-    if (!trimmed || seen.has(trimmed)) continue
-    seen.add(trimmed)
-    keys.push(trimmed)
-  }
-  if (keys.length === 0) {
-    throw new Error('apiKey must be a non-empty string')
-  }
-  return keys
-}
-
-function normalizeRequiredBaseUrl(baseUrl: string): string {
-  const normalizedBaseUrl = normalizeProviderBaseUrl(baseUrl)
-  if (!normalizedBaseUrl) {
-    throw new Error('baseUrl must be a non-empty string')
-  }
-  return normalizedBaseUrl
-}
-
-function normalizeProviderType(type: string): ProviderType {
-  if (!isSupportedProviderType(type)) {
-    throw new Error('No provider type selected')
-  }
-  return type
-}
-
-function buildProviderConfig(
-  existingProviderConfig: ProviderConfig,
-  options: {
-    apiKeys: string[]
-    authType?: ProviderAuthType
-    baseUrl: string
-    pricingCurrency?: string
-    type: ProviderType
-    modelsDevProviderId?: string
-  },
-): ProviderConfig {
-  return {
-    type: options.type,
-    enabled: true,
-    baseUrl: options.baseUrl,
-    ...(options.modelsDevProviderId ?
-      { modelsDevProviderId: options.modelsDevProviderId }
-    : {}),
-    apiKey: options.apiKeys[0],
-    ...(options.apiKeys.length > 1 ? { apiKeys: options.apiKeys } : {}),
-    ...(existingProviderConfig.apiKeyStrategy ?
-      { apiKeyStrategy: existingProviderConfig.apiKeyStrategy }
-    : {}),
-    ...(options.authType ? { authType: options.authType } : {}),
-    pricingCurrency:
-      options.pricingCurrency ?? existingProviderConfig.pricingCurrency,
-    ...(existingProviderConfig.agentsModels !== undefined ?
-      { agentsModels: existingProviderConfig.agentsModels }
-    : {}),
-    ...(existingProviderConfig.models ?
-      { models: existingProviderConfig.models }
-    : {}),
-  }
 }
 
 function getStatusForEnabledProviders(providers: string[]): AuthStatus {
@@ -230,64 +109,11 @@ export function configureDesktopProvider(
   input: ProviderAuthInput,
   dependencies: ProviderConfigDependencies = {},
 ): AuthResult {
-  const readProviderConfig =
-    dependencies.getRawProviderConfig ?? getRawProviderConfig
-  const writeProviderConfig =
-    dependencies.setProviderConfig ?? setProviderConfig
-  const getEnabledProviders =
-    dependencies.getEnabledProviders ?? getEnabledDesktopProviders
-
-  if (input.provider === 'custom') {
-    const providerName = input.name.trim()
-    assertCustomProviderName(providerName)
-
-    const type = normalizeProviderType(input.type)
-    const authType = resolveInputAuthType(input.authType)
-    const existingProviderConfig = readProviderConfig(providerName) ?? {}
-
-    writeProviderConfig(
-      providerName,
-      buildProviderConfig(existingProviderConfig, {
-        apiKeys: normalizeRequiredApiKeys(input.apiKey),
-        authType,
-        baseUrl: normalizeRequiredBaseUrl(input.baseUrl),
-        modelsDevProviderId: input.modelsDevProviderId,
-        type,
-      }),
-    )
-
-    return {
-      success: true,
-      mode: 'provider',
-      providers: getEnabledProviders(),
-    }
-  }
-
-  const quickProviderConfig = QUICK_PROVIDER_CONFIGS[input.provider]
-  const type =
-    quickProviderConfig.editableType ?
-      normalizeProviderType(input.type ?? quickProviderConfig.type)
-    : quickProviderConfig.type
-  const baseUrl = normalizeRequiredBaseUrl(
-    input.baseUrl?.trim() || quickProviderConfig.baseUrl,
-  )
-  const existingProviderConfig = readProviderConfig(input.provider) ?? {}
-
-  writeProviderConfig(
-    input.provider,
-    buildProviderConfig(existingProviderConfig, {
-      apiKeys: normalizeRequiredApiKeys(input.apiKey),
-      baseUrl,
-      pricingCurrency: quickProviderConfig.pricingCurrency,
-      type,
-    }),
-  )
-
-  return {
-    success: true,
-    mode: 'provider',
-    providers: getEnabledProviders(),
-  }
+  return configureProviderAuth(input, {
+    ...dependencies,
+    getEnabledProviders:
+      dependencies.getEnabledProviders ?? getEnabledDesktopProviders,
+  })
 }
 
 export interface ConfigureProviderStatusDependencies
@@ -297,7 +123,7 @@ export async function configureProviderWithAuthStatus(
   input: ProviderAuthInput,
   dependencies: ConfigureProviderStatusDependencies = {},
 ): Promise<AuthStatus> {
-  configureDesktopProvider(input, dependencies)
+  await withConfigMutation(() => configureDesktopProvider(input, dependencies))
   return getDesktopAuthStatus(dependencies)
 }
 
@@ -312,6 +138,9 @@ export async function loginCodexForDesktop(
   const getEnabledProviders =
     dependencies.getEnabledProviders ?? getEnabledDesktopProviders
 
+  const providerRevision = await withConfigMutation(() =>
+    readProviderOAuthRevision('codex'),
+  )
   const credentials = await login({
     signal: options.signal,
     onAuth(info) {
@@ -328,6 +157,7 @@ export async function loginCodexForDesktop(
     activateAccount: true,
     alias: options.alias?.trim() || undefined,
     enableProvider: true,
+    providerRevision,
   })
 
   return {
@@ -360,6 +190,9 @@ export async function loginXaiForDesktop(
   } = {},
 ): Promise<AuthResult> {
   options.signal?.throwIfAborted()
+  const providerRevision = await withConfigMutation(() =>
+    readProviderOAuthRevision('xai'),
+  )
   const credentials = await (dependencies.loginXai ?? loginXai)({
     onAuth: (info) => options.onAuth?.(info),
     signal: options.signal,
@@ -368,7 +201,7 @@ export async function loginXaiForDesktop(
   options.onSaving?.()
   await (dependencies.persistXaiCredentials ?? persistXaiCredentials)(
     credentials,
-    { alias: options.alias?.trim() || undefined },
+    { alias: options.alias?.trim() || undefined, providerRevision },
   )
   return {
     success: true,

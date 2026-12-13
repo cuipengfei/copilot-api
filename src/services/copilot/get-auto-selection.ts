@@ -3,9 +3,9 @@ import consola from "consola"
 import {
   copilotBaseUrl,
   copilotModelsHeaders,
-} from "~/lib/providers/api-config"
+} from "@copilot-api/runtime/providers/api-config"
 import { HTTPError } from "~/lib/http/error"
-import { state } from "~/lib/state"
+import { state, type State } from "@copilot-api/runtime/state"
 
 export type AutoSelectionTier =
   "efficiency" | "balance" | "intelligence" | "fast"
@@ -18,6 +18,7 @@ export interface AutoSelectedModel {
 export interface AutoSelectionOptions {
   tier: AutoSelectionTier
   fusion?: true
+  runtime?: State
 }
 
 export interface AutoSelectionResponse {
@@ -30,16 +31,16 @@ export interface AutoSelectionResponse {
 
 export const getAutoSelection = async (
   prompt: string,
-  { tier, fusion }: AutoSelectionOptions,
+  { tier, fusion, runtime = state }: AutoSelectionOptions,
 ): Promise<AutoSelectionResponse> => {
   const headers = {
-    ...copilotModelsHeaders(state),
+    ...copilotModelsHeaders(runtime),
     // copilotModelsHeaders 会删除 content-type，POST JSON 需手动补回
     "content-type": "application/json",
   }
 
   // 最小超时：探测/刷新在网络无响应时不得让启动永久挂起（完整退避留后续工单）
-  const response = await fetch(`${copilotBaseUrl(state)}/auto`, {
+  const response = await fetch(`${copilotBaseUrl(runtime)}/auto`, {
     method: "POST",
     headers,
     body: JSON.stringify({

@@ -1,8 +1,8 @@
 // OpenAI Chat Completions API Types
 
-import type { CopilotUsage } from "./token-usage"
+import type { CopilotUsage } from "@copilot-api/core/types/token-usage"
 
-export type { CopilotUsage } from "./token-usage"
+export type { CopilotUsage } from "@copilot-api/core/types/token-usage"
 
 // Streaming types
 
@@ -211,6 +211,7 @@ export interface ImagePart {
   image_url: {
     url: string
     detail?: "low" | "high" | "auto"
+    media_type?: string
   }
   cache_control?: CacheControl
 }

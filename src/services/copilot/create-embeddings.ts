@@ -1,19 +1,31 @@
 import { setPluginRequestActualModel } from "~/lib/http/request-context"
-import { copilotHeaders, copilotBaseUrl } from "~/lib/providers/api-config"
+import {
+  copilotHeaders,
+  copilotBaseUrl,
+} from "@copilot-api/runtime/providers/api-config"
 import { HTTPError } from "~/lib/http/error"
-import { state } from "~/lib/state"
+import {
+  observeCopilotHttpQuota,
+  resolveCopilotRequestRuntime,
+} from "~/services/copilot/runtime"
+import { setRequestUpstreamQuotaTarget } from "~/lib/providers/upstream-quota-cooldown"
 
 export const createEmbeddings = async (payload: EmbeddingRequest) => {
-  if (!state.copilotToken) throw new Error("Copilot token not found")
+  setRequestUpstreamQuotaTarget(payload.model)
+  const runtime = await resolveCopilotRequestRuntime()
+  if (!runtime.copilotToken) throw new Error("Copilot token not found")
 
   setPluginRequestActualModel(payload.model, undefined, "embeddings")
-  const response = await fetch(`${copilotBaseUrl(state)}/embeddings`, {
+  const response = await fetch(`${copilotBaseUrl(runtime)}/embeddings`, {
     method: "POST",
-    headers: copilotHeaders(state),
+    headers: copilotHeaders(runtime),
     body: JSON.stringify(payload),
   })
 
-  if (!response.ok) throw new HTTPError("Failed to create embeddings", response)
+  if (!response.ok) {
+    await observeCopilotHttpQuota(response, payload.model)
+    throw new HTTPError("Failed to create embeddings", response)
+  }
 
   return (await response.json()) as EmbeddingResponse
 }

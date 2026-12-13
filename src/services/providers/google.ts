@@ -3,7 +3,7 @@ import consola from "consola"
 import {
   getUpstreamTransportConfig,
   type ResolvedProviderConfig,
-} from "~/lib/config"
+} from "@copilot-api/runtime/config"
 import type {
   GoogleGenerateContentPayload,
   GoogleGenerateContentRequest,
@@ -62,6 +62,7 @@ export async function forwardGoogleGenerateContent(
     {
       clientSignal: options.clientSignal,
       sessionId: options.sessionId,
+      quotaTarget: { model: upstreamModel },
     },
   )
 }

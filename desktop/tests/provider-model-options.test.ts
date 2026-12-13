@@ -1,10 +1,10 @@
 import { describe, expect, test } from 'bun:test'
-import { installModelsDevCatalog } from '../../src/lib/catalog/models-dev-cache'
+import { installModelsDevCatalog } from '@copilot-api/runtime/catalog/models-dev-cache'
 import {
   modelsDevReleaseModelsFixture,
   modelsDevProviderCatalogFixture,
-} from '../../tests/fixtures/models-dev-catalog'
-import { buildProviderModelOptions } from '../electron/provider-model-options'
+} from '@copilot-api/runtime/testing/models-dev-catalog'
+import { buildProviderModelOptions } from '@copilot-api/runtime/catalog/provider-model-options'
 import {
   mergeProviderModelOptions,
   parseModelSelection,
@@ -22,7 +22,12 @@ describe('provider model options', () => {
     expect(options['github-copilot']).toEqual(['gpt-image-2.5-flare'])
     expect(
       mergeProviderModelOptions(options, {
-        data: [{ id: 'gpt-6-luna' }, { id: 'claude-sonnet-5.5' }],
+        data: [
+          { id: 'gpt-6-luna' },
+          { id: 'claude-sonnet-5.5' },
+          { id: 'team-fast', is_model_mapping: true },
+          { id: 'github-copilot/team-review', is_model_mapping: true },
+        ],
       }),
     ).toEqual({
       'github-copilot': [
@@ -257,6 +262,7 @@ describe('provider model options', () => {
         data: [
           { id: 'codex/new' },
           { id: 'codex/new' },
+          { id: 'codex/team-review', is_model_mapping: true },
           { id: 'router/anthropic/claude' },
           { id: 'copilot-model' },
           { id: 'other/model' },

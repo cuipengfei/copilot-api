@@ -8,7 +8,7 @@ import {
   test,
 } from "bun:test"
 
-import * as configModule from "~/lib/config"
+import * as configModule from "@copilot-api/runtime/config"
 
 import type {
   AnthropicMessagesPayload,

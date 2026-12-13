@@ -1,9 +1,12 @@
-import type { ResolvedProviderConfig } from "~/lib/config"
-import { GITHUB_COPILOT_PROVIDER } from "~/lib/providers/github-copilot-provider"
+import type { ResolvedProviderConfig } from "@copilot-api/runtime/config"
+import { GITHUB_COPILOT_PROVIDER } from "@copilot-api/runtime/providers/github-copilot-provider"
 import { ImageJsonMetadataReader } from "~/lib/images/image-json-metadata"
 import { requestContext } from "~/lib/http/request-context"
-import { createProviderProxyResponse } from "~/services/providers/provider-proxy"
-import type { ImageTokenDetails, UsageTokens } from "~/lib/types/token-usage"
+import { createProviderProxyResponse } from "~/lib/http/proxy-response"
+import type {
+  ImageTokenDetails,
+  UsageTokens,
+} from "@copilot-api/core/types/token-usage"
 
 import { createTokenUsageRecorder } from "./index"
 import { xaiUsdTicksToCost } from "./pricing"
@@ -76,6 +79,8 @@ export function observeImagesResponse(
     endpoint:
       options.operation === "edits" ? "images_edits" : "images_generations",
     model: options.model,
+    baseUrl: provider.baseUrl,
+    modelsDevProviderId: provider.modelsDevProviderId,
     pricing: provider.models?.[options.model]?.pricing,
     pricingCurrency: provider.pricingCurrency,
     providerName: provider.name,

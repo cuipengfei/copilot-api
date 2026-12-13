@@ -10,22 +10,25 @@ import {
 } from "bun:test"
 
 import type { ChatCompletionsPayload } from "~/lib/types/chat-completions"
-import type { Model } from "~/lib/types/models"
+import type { Model } from "@copilot-api/core/types/models"
 import type { ResponsesPayload } from "~/lib/types/responses"
 
-import * as autoSession from "../src/lib/auto-session"
-import * as configModule from "../src/lib/config"
-import { COMPACT_REQUEST } from "../src/lib/http/compact"
-import { getAttachedPremiumInfo } from "../src/lib/logger"
-import { getAttachedResponseHeaders } from "../src/lib/response-headers"
-import { state } from "../src/lib/state"
-import { translateToOpenAI } from "../src/routes/messages/completions-translation"
-import { translateResponsesToChatCompletions } from "../src/routes/responses/responses-from-chat"
+import * as smartAgentModule from "~/lib/smart-agent"
+import { isCopilotGeminiModel } from "~/services/copilot/context-cache"
+import * as runtimeModule from "~/services/copilot/runtime"
+import * as autoSession from "~/services/copilot/auto-session"
+import * as configModule from "@copilot-api/runtime/config"
+import { COMPACT_REQUEST } from "@copilot-api/runtime/http/compact"
+import { getAttachedPremiumInfo } from "~/lib/logger"
+import { getAttachedResponseHeaders } from "~/lib/response-headers"
+import { state } from "@copilot-api/runtime/state"
+import { translateToOpenAI } from "~/routes/messages/completions-translation"
+import { translateResponsesToChatCompletions } from "~/routes/responses/responses-from-chat"
 import {
   CopilotChatCompletionsContextLengthError,
   createChatCompletions,
-} from "../src/services/copilot/create-chat-completions"
-import * as telemetryModule from "../src/services/telemetry/telemetry"
+} from "~/services/copilot/create-chat-completions"
+import * as telemetryModule from "~/services/telemetry/telemetry"
 
 /* eslint-disable @typescript-eslint/no-non-null-assertion */
 
@@ -97,6 +100,78 @@ describe("Interaction headers", () => {
 
   afterEach(() => {
     mock.restore()
+  })
+
+  test("forwards a pre-aborted client signal to runtime resolution", async () => {
+    const controller = new AbortController()
+    controller.abort()
+    const runtimeSpy = spyOn(runtimeModule, "resolveCopilotRequestRuntime")
+    const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(
+      createFetchMock() as unknown as typeof fetch,
+    )
+
+    const result = await createChatCompletions(
+      { messages: [{ role: "user", content: "hi" }], model: "gpt-test" },
+      { clientSignal: controller.signal },
+    ).catch((error: unknown) => error)
+    expect(result).toBe(controller.signal.reason)
+
+    expect(runtimeSpy).toHaveBeenCalledWith(controller.signal)
+    expect(fetchSpy).not.toHaveBeenCalled()
+  })
+
+  test("uses the resolved account for initiator, session, and telemetry", async () => {
+    const runtime = {
+      ...state,
+      forceAgent: true,
+      githubToken: "secondary-github-token",
+      copilotToken: "tid=abc123;exp=9999;sku=copilot_pro:fake",
+    }
+    spyOn(runtimeModule, "resolveCopilotRequestRuntime").mockResolvedValue(
+      runtime,
+    )
+    const initiatorSpy = spyOn(
+      smartAgentModule,
+      "resolveInitiatorWithSmartAgent",
+    ).mockImplementation((base, _now, selectedRuntime) =>
+      Promise.resolve({
+        initiator: selectedRuntime?.forceAgent ? "agent" : base,
+      }),
+    )
+    const telemetrySpy = spyOn(telemetryModule, "trackRequestSent")
+    spyOn(globalThis, "fetch").mockImplementation(
+      createFetchMock() as unknown as typeof fetch,
+    )
+
+    await createChatCompletions({
+      messages: [{ role: "user", content: "hi" }],
+      model: "gpt-test",
+    })
+
+    expect(initiatorSpy).toHaveBeenCalledWith(
+      "user",
+      undefined,
+      expect.objectContaining({
+        githubToken: runtime.githubToken,
+        forceAgent: true,
+      }),
+    )
+    const chatCall = fetchCalls.find((call) =>
+      call.url.includes("chat/completions"),
+    )
+    expect(chatCall?.headers["x-initiator"]).toBe("agent")
+    expect(new Headers(chatCall?.headers).get("authorization")).toBe(
+      `Bearer ${runtime.copilotToken}`,
+    )
+    expect(new Headers(chatCall?.headers).get("copilot-session-token")).toBe(
+      "test-session-token",
+    )
+    expect(
+      telemetrySpy.mock.calls[0]?.[0].context.telemetryIdentity,
+    ).toMatchObject({
+      tid: "abc123",
+      sku: "copilot_pro",
+    })
   })
 
   test("includes x-interaction-id from state.interactionId", async () => {
@@ -599,6 +674,47 @@ describe("default reasoning effort injection", () => {
   afterEach(() => {
     state.models = originalModels
     mock.restore()
+  })
+
+  test("detects Gemini using the selected runtime's models", () => {
+    const runtime = {
+      ...state,
+      models: {
+        object: "list",
+        data: [createModel("gemini-3-pro", undefined, "gemini")],
+      },
+    }
+
+    expect(isCopilotGeminiModel("gemini-3-pro")).toBe(false)
+    expect(isCopilotGeminiModel("gemini-3-pro", runtime)).toBe(true)
+    expect(isCopilotGeminiModel("metadata-gemini", runtime)).toBe(false)
+  })
+
+  test("applies Gemini cache markers using the resolved account's models", async () => {
+    installUpstreamFetch()
+    const runtime = {
+      ...state,
+      models: {
+        object: "list",
+        data: [createModel("gemini-3-pro", undefined, "gemini")],
+      },
+    }
+    spyOn(runtimeModule, "resolveCopilotRequestRuntime").mockResolvedValue(
+      runtime,
+    )
+
+    await createChatCompletions({
+      messages: [{ role: "user", content: "hi" }],
+      model: "gemini-3-pro",
+    })
+
+    expect(upstreamBodies[0].messages).toEqual([
+      {
+        role: "user",
+        content: "hi",
+        copilot_cache_control: { type: "ephemeral" },
+      },
+    ])
   })
 
   test("non-stream request without effort sends the configured model effort", async () => {

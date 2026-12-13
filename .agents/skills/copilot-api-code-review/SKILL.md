@@ -41,7 +41,7 @@ Before judging a change, gather the minimum relevant context:
 - For working-tree reviews, check `git status --short --untracked-files=all`, `git --no-pager diff`, `git --no-pager diff --cached`, and the contents of relevant untracked files. For committed changes, inspect the selected range and related commits as needed.
 - Local code context: changed files plus nearby callers, callees, tests, config, schema, and related modules.
 - Project docs: `AGENTS.md`, `README.md`, `docs/`, and `package.json` scripts.
-- Protocol contract types under `src/lib/types/` (OpenAI Chat Completions, OpenAI Responses, Anthropic Messages) whenever a change touches request/response translation; verify every claimed field against these types instead of assuming it exists.
+- Protocol contract types under `packages/core/src/types/` (OpenAI Chat Completions, OpenAI Responses, Anthropic Messages) whenever a change touches request/response translation; verify every claimed field against these types instead of assuming it exists.
 
 If a context file does not exist, continue. Missing optional docs should not block the review.
 
@@ -82,21 +82,21 @@ Use the checks relevant to the change and assign severity based on verified impa
    - Meets requirements; no obvious logic gaps.
    - Edge cases and failure paths handled (null/empty, retries, timeouts, partial failures).
 2. **Protocol & Translation Fidelity**
-   - Translation between OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages matches the contract types under `src/lib/types/`; no invented or mistyped fields.
+   - Translation between OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages matches the contract types under `packages/core/src/types/`; no invented or mistyped fields.
    - Request/response/entity/DTO fields are modeled from the actual source types; no `any`, no guessed optional fields.
    - Both directions of a translation change are checked (request in, response out), including non-stream vs stream parity.
 3. **Streaming & Realtime**
    - SSE and websocket paths (`src/services/responses-websocket*.ts`, `fetch-event-stream` usage) keep correct event ordering, emit completion/termination events, propagate mid-stream errors, and handle client abort/cancellation without leaked or unterminated streams.
-   - Rate-limit and token-usage accounting (`src/lib/providers/copilot-rate-limit.ts`, `src/lib/providers/codex-rate-limit.ts`, `src/lib/token-usage/`) stays correct when a stream aborts partway.
+   - Rate-limit and token-usage accounting (`packages/runtime/src/providers/copilot-rate-limit.ts`, `src/lib/providers/codex-rate-limit.ts`, `src/lib/token-usage/`) stays correct when a stream aborts partway.
    - Async generators (`async function*`) and deferred stream callbacks must capture `requestContext` fields (`sessionId`, `sessionAffinity`, `traceId`, `initiator`) when the stream is created rather than reading `requestContext.getStore()` during iteration, which can run outside `requestContext.run()`.
 4. **Auth, Credentials & Tokens**
-   - Check authentication, authorization, token refresh and expiry, redaction, and atomic persistence in `src/auth.ts`, `src/lib/auth/`, and `src/services/github/` as applicable.
+   - Check authentication, authorization, token refresh and expiry, redaction, and atomic persistence in `src/auth.ts`, `src/lib/auth/`, and `packages/runtime/src/auth/` as applicable.
    - No tokens, secrets, or PII in logs, error messages, telemetry, client code, or committed config.
 5. **Proxy, TLS & Networking**
-   - Check `src/lib/http/proxy.ts`, `src/lib/http/tls.ts`, and `src/lib/http/electron-fetch.ts` for compatibility with corporate proxies and `NODE_USE_SYSTEM_CA`.
+   - Check `src/lib/http/proxy.ts`, `src/lib/http/tls.ts`, and `packages/runtime/src/http/electron-fetch.ts` for compatibility with corporate proxies and `NODE_USE_SYSTEM_CA`.
    - Check that request timeouts and cancellation use the established dispatcher (`src/lib/http/timeout-dispatcher.ts`) where applicable.
 6. **Config & State Compatibility**
-   - Check backward compatibility, safe migrations, and defaults for existing installs in `src/lib/config/`, `src/lib/storage/sqlite.ts`, and `src/lib/storage/atomic-file.ts`.
+   - Check backward compatibility, safe migrations, and defaults for existing installs in `packages/runtime/src/config/`, `src/lib/storage/sqlite.ts`, and `packages/runtime/src/storage/atomic-file.ts`.
    - Public route and API contract changes under `src/routes/` are backward compatible or carry an explicit migration note.
 7. **Reliability**
    - No obvious races, resource leaks, unbounded loops, or brittle dependencies.
@@ -110,7 +110,7 @@ Use the checks relevant to the change and assign severity based on verified impa
    - Verify at least 85% unit test coverage on changed code and include relevant request translation, provider, auth, config, and streaming edge cases.
    - Tests are deterministic; no flaky timing or network assumptions.
 10. **Cross-Surface Impact**
-    - The Electron desktop app under `desktop/` is isolated with its own package files; shared changes must not break `bun run build:desktop` or the desktop typecheck.
+    - The Electron desktop app under `desktop/` is a workspace managed by the root `bun.lock` with isolated linking and its own ESLint/TypeScript configs; changes shared through `@copilot-api/core` or `@copilot-api/runtime` must not break `bun run build:desktop` or the desktop typecheck.
     - `plugin/` scripts are excluded from the root ESLint config and `pages/` holds static assets; do not apply root src assumptions to them.
 11. **Observability**
     - Useful logs for critical behavior via the existing logger (`src/lib/logger.ts`); logs are actionable, not noisy, and contain no sensitive data.
@@ -127,7 +127,7 @@ Use the checks relevant to the change and assign severity based on verified impa
 For documentation-only changes, inspect the diff and verify referenced paths and commands. For code changes, use the checks in `AGENTS.md` for the affected packages. Redirect test output to a temporary log and record commands, results, coverage, and any verification limits in `Test Notes`.
 
 - Run the affected packages' lint and typecheck commands. Use `bun run lint:all` (or `bun run lint --fix <changed files>` to format) and `bun run typecheck:all` for gateway and desktop checks together.
-- Use `bun run test tests/<file>.test.ts` for targeted runs, `bun run test:changed` for uncommitted changes, or `bun run test:full` for the full gateway, desktop, and plugin suite. All test scripts run through `bun run test:isolated-env` because the test preload rejects unisolated direct test runs. Select explicit test files when change detection finds no tests, or when tests read changed files at runtime or launch them as subprocesses.
+- Use `bun run test tests/<file>.test.ts` for targeted runs, `bun run test:changed` for uncommitted changes, or `bun run test:full` for the full gateway, desktop, and plugin suite. Changes in `packages/` make `bun run test:changed` run the full suite because changed-test selection can miss workspace imports. All test scripts run through `bun run test:isolated-env` because the test preload rejects unisolated direct test runs. Select explicit test files when change detection finds no tests, or when tests read changed files at runtime or launch them as subprocesses.
 - Use `bun run test:isolated-env test --isolate --coverage <test-files>` to measure unit test coverage. Inspect coverage for the changed executable lines to verify the 85% requirement.
 - Use `bun run build` to verify the gateway build. Add `bun run build:desktop` when desktop or shared changes affect its server bundle.
 

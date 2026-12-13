@@ -85,10 +85,15 @@ describe("Messages compaction replay for native Responses", () => {
     { input: "hello" },
     { input: [] as Array<ResponseInputItem> },
   ])("keeps input without checkpoints: %j", ({ input }) => {
-    const payload: ResponsesPayload = { model: "gpt-test", input }
+    const normalizedInput =
+      input === undefined || typeof input === "string" ? input : [...input]
+    const payload: ResponsesPayload = {
+      model: "gpt-test",
+      input: normalizedInput,
+    }
 
     replayMessagesCompactionForResponses(payload)
 
-    expect(payload.input).toEqual(input)
+    expect(payload.input).toEqual(normalizedInput)
   })
 })

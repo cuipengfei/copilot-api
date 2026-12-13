@@ -1,6 +1,6 @@
 import type { ResponsesPayload } from "~/lib/types/responses"
 
-import { isResponsesApiWebSearchEnabled } from "~/lib/config"
+import { isResponsesApiWebSearchEnabled } from "@copilot-api/runtime/config"
 import { createHandlerLogger } from "~/lib/logger"
 
 const logger = createHandlerLogger("responses-handler")

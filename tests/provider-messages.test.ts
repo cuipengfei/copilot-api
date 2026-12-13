@@ -10,14 +10,14 @@ import {
 import type { ReadableStreamDefaultReader as WebStreamReader } from "node:stream/web"
 import { Hono } from "hono"
 
-import type { ResolvedProviderConfig } from "~/lib/config"
+import type { ResolvedProviderConfig } from "@copilot-api/runtime/config"
 import type { AnthropicMessagesPayload } from "~/lib/types/anthropic"
 import type { ChatCompletionResponse } from "~/lib/types/chat-completions"
 import type { ResponsesPayload, ResponsesResult } from "~/lib/types/responses"
 import { UpstreamStreamInactivityTimeoutError } from "~/lib/http/error"
 import type { CopilotUsageTokens, UsageTokens } from "~/lib/token-usage"
 
-const actualConfigModule = await import("~/lib/config")
+const actualConfigModule = await import("@copilot-api/runtime/config")
 const actualTokenUsageModule = await import("~/lib/token-usage")
 
 let providerConfig: ResolvedProviderConfig | null = null
@@ -34,13 +34,15 @@ const providerTokenUsageRecorder = (
 }
 let restoreTokenUsageRecorder = () => {}
 
-await mock.module("~/lib/config", () => ({
+await mock.module("@copilot-api/runtime/config", () => ({
   ...actualConfigModule,
   getProviderConfig: () => providerConfig,
 }))
 
+// Load routes after the config mock; static imports would initialize them first.
 const { providerMessageRoutes } =
   await import("~/routes/provider/messages/route")
+const { messageRoutes } = await import("~/routes/messages/route")
 
 const { providerMessagesHandlerDependencies } =
   await import("~/routes/provider/messages/handler")
@@ -217,6 +219,243 @@ afterEach(() => {
 })
 
 describe("provider Messages Anthropic forwarding", () => {
+  test("passes the safeguard pair to Anthropic's own endpoint", async () => {
+    const beta = "dangerous-tool-use-2026-09-03"
+    const safeguards = [
+      { type: "dangerous_tool_use" },
+      { type: "future_safeguard" },
+      { type: "dangerous_tool_use" },
+    ]
+    const safeguard_results = [
+      {
+        type: "dangerous_tool_use",
+        status: { type: "available", tool_uses: {} },
+      },
+    ]
+    providerConfig = {
+      ...createProviderConfig(),
+      baseUrl: "https://api.anthropic.com",
+    }
+    upstreamResponseFactory = () =>
+      Response.json({ ...createThinkingResponse(), safeguard_results })
+    const response = await createApp().request("/openrouter/v1/messages", {
+      method: "POST",
+      headers: { "content-type": "application/json", "anthropic-beta": beta },
+      body: JSON.stringify(createMessagesPayload({ safeguards })),
+    })
+
+    expect(response.status).toBe(200)
+    expect(await response.json()).toHaveProperty(
+      "safeguard_results",
+      safeguard_results,
+    )
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const [, init] = fetchMock.mock.calls[0]
+    expect(new Headers(init?.headers).get("anthropic-beta")).toBe(beta)
+    expect(init?.body).toContain(JSON.stringify(safeguards))
+  })
+
+  test.each([
+    { name: "unknown", safeguards: [{ type: "future_safeguard" }] },
+    {
+      name: "duplicate",
+      safeguards: [
+        { type: "dangerous_tool_use" },
+        { type: "dangerous_tool_use" },
+      ],
+    },
+  ])(
+    "omits $name safeguards when forwarding to non-native upstreams",
+    async ({ safeguards }) => {
+      const app = createApp()
+      app.route("/v1/messages", messageRoutes)
+      for (const [path, model] of [
+        ["/v1/messages", "openrouter/claude-sonnet-4"],
+        ["/openrouter/v1/messages", "claude-sonnet-4"],
+      ]) {
+        const response = await app.request(path, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "anthropic-beta": "dangerous-tool-use-2026-09-03",
+          },
+          body: JSON.stringify(createMessagesPayload({ model, safeguards })),
+        })
+        expect(response.status).toBe(200)
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      for (const [, init] of fetchMock.mock.calls) {
+        expect(init?.body).not.toContain("safeguards")
+        expect(new Headers(init?.headers).get("anthropic-beta")).toBeNull()
+      }
+    },
+  )
+
+  test.each([
+    { path: "/v1/messages", mode: "override" },
+    { path: "/openrouter/v1/messages", mode: "override" },
+    { path: "/openrouter/v1/messages", mode: "small" },
+    { path: "/v1/messages", mode: "fallback" },
+  ])(
+    "routes the $mode safeguards reviewer for $path",
+    async ({ path, mode }) => {
+      const beta = "dangerous-tool-use-2026-09-03"
+      const extraBeta = "interleaved-thinking-2025-05-14"
+      const tool = {
+        id: "toolu_read",
+        type: "tool_use",
+        name: "Read",
+        input: { file_path: "src/main.ts" },
+      }
+      const reviewText = JSON.stringify({
+        verdicts: [{ id: tool.id, outcome: "not_flagged" }],
+      })
+      const config = actualConfigModule.getConfig()
+      const model = spyOn(actualConfigModule, "getConfig").mockReturnValue({
+        ...config,
+        claudeSafeguardsModel:
+          mode === "override" ? "review-provider/org/reviewer" : undefined,
+        modelMappings: {
+          ...config.modelMappings,
+          "review-provider/org/reviewer": "openrouter/mapped-reviewer",
+        },
+      })
+      const small = spyOn(
+        actualConfigModule,
+        "getSmallModelForProvider",
+      ).mockImplementation((provider) =>
+        provider === "openrouter" ? "org/reviewer" : undefined,
+      )
+      const mapping = spyOn(
+        actualConfigModule,
+        "resolveMappedModelTargets",
+      ).mockImplementation((id) =>
+        id === "virtual-team" ?
+          ["first-provider/main", "openrouter/claude-sonnet-4"]
+        : [id],
+      )
+      const resolver = spyOn(
+        providerMessagesHandlerDependencies,
+        "resolveProviderConfig",
+      ).mockImplementation((provider) =>
+        Promise.resolve(
+          provider === "review-provider" ?
+            {
+              ...createProviderConfig(provider),
+              baseUrl: "https://reviewer.example/api",
+            }
+          : provider === "first-provider" ?
+            {
+              ...createProviderConfig(provider),
+              baseUrl: "https://first.example/api",
+            }
+          : providerConfig,
+        ),
+      )
+      if (mode === "fallback") {
+        fetchMock.mockResolvedValueOnce(new Response(null, { status: 503 }))
+      }
+      fetchMock
+        .mockResolvedValueOnce(
+          Response.json({
+            ...createThinkingResponse(),
+            content: [tool],
+            stop_reason: "tool_use",
+          }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            ...createThinkingResponse(),
+            model: "org/reviewer",
+            content: [{ type: "text", text: reviewText }],
+          }),
+        )
+      const app = createApp()
+      app.route("/v1/messages", messageRoutes)
+      try {
+        const response = await app.request(path, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "anthropic-beta": [beta, extraBeta].join(","),
+          },
+          body: JSON.stringify(
+            createMessagesPayload({
+              model:
+                mode === "fallback" ? "virtual-team"
+                : path === "/v1/messages" ? "openrouter/claude-sonnet-4"
+                : "claude-sonnet-4",
+              safeguards: [
+                {
+                  type: "dangerous_tool_use",
+                  classifier_context: {
+                    v: 1,
+                    permission_mode: "auto",
+                    live_cwd: "/work",
+                    rules: { allow: [], ask: [], deny: [] },
+                    trusted_directories: {
+                      primary: { path: "/work", resolved: ["/work"] },
+                      additional: [],
+                      network: [],
+                      block_reads_outside_working_directories: false,
+                    },
+                  },
+                },
+              ],
+            }),
+          ),
+        })
+        expect(response.status).toBe(200)
+        expect(await response.json()).toHaveProperty("safeguard_results", [
+          {
+            type: "dangerous_tool_use",
+            status: {
+              type: "available",
+              tool_uses: {
+                [tool.id]: { type: "evaluated", outcome: "not_flagged" },
+              },
+            },
+          },
+        ])
+        const first = mode === "fallback" ? 1 : 0
+        expect(fetchMock).toHaveBeenCalledTimes(first + 2)
+        if (first) {
+          expect(fetchMock.mock.calls[0][0]).toBe(
+            "https://first.example/api/v1/messages",
+          )
+        }
+        const [mainUrl, main] = fetchMock.mock.calls[first]
+        const [reviewUrl, review] = fetchMock.mock.calls[first + 1]
+        expect(mainUrl).toBe("https://openrouter.example/api/v1/messages")
+        expect(reviewUrl).toBe(
+          mode === "override" ?
+            "https://reviewer.example/api/v1/messages"
+          : mainUrl,
+        )
+        if (mode === "override") expect(small).not.toHaveBeenCalled()
+        else expect(small.mock.calls).toEqual([["openrouter"]])
+        expect(main?.body).not.toContain("safeguards")
+        expect(new Headers(main?.headers).get("anthropic-beta")).toBe(extraBeta)
+        expect(JSON.parse(review?.body as string)).toMatchObject({
+          model: "org/reviewer",
+          output_config: {
+            effort: "low",
+            format: {
+              type: "json_schema",
+              schema: { title: "safeguards_verdicts" },
+            },
+          },
+        })
+        expect(new Headers(review?.headers).get("anthropic-beta")).toBeNull()
+      } finally {
+        mapping.mockRestore()
+        small.mockRestore()
+        resolver.mockRestore()
+        model.mockRestore()
+      }
+    },
+  )
+
   test.each(["anthropic", "openai-compatible", "openai-responses"] as const)(
     "forces low effort for Claude without tools through a %s provider",
     async (type) => {

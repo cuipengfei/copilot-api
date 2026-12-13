@@ -3,9 +3,12 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-import { invalidateConfigCache, reloadConfig } from "~/lib/config/config-store"
-import { COPILOT_VERSION } from "~/lib/providers/api-config"
-import { PATHS } from "~/lib/storage/paths"
+import {
+  invalidateConfigCache,
+  reloadConfig,
+} from "@copilot-api/runtime/config/config-store"
+import { COPILOT_VERSION } from "@copilot-api/runtime/providers/api-config"
+import { PATHS } from "@copilot-api/runtime/storage/paths"
 import { getCommonProperties } from "../src/services/telemetry/identity"
 
 describe("telemetry identity", () => {

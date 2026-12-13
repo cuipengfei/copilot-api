@@ -22,7 +22,7 @@ Run from `desktop/` (or `bun run --cwd desktop <script>` from root):
 ## Conventions
 
 - **IPC**: Keep main handlers (`electron/ipc/*.ts`, or `electron/main.ts` for `update:*`), `electron/preload.ts` (`electronAPI`, returning `ipcRenderer.off` cleanups), and `src/types/ipc.ts` in sync.
-- **Imports & TS**: `~/*` maps to `../src/*` in `main`/`preload` only; renderer imports only dependency-free files from `../src/...`. Update `tsconfig.node.json` / `tsconfig.web.json` `include` lists when adding cross-package or test-imported files.
+- **Imports & TS**: `desktop/` is a Bun workspace member sharing the root `bun.lock` (`bunfig.toml` `linker = "isolated"`). Never import root `../src/...` or `~/*` from anywhere in `desktop/`: renderer (`src/`) and `shared/` import browser-safe shared code from `@copilot-api/core/*`, and `electron/` / `tests/` import shared Node modules from `@copilot-api/runtime/*` or `@copilot-api/core/*`. `tsconfig.node.json` and `tsconfig.web.json` cover desktop-only directories with globs.
 - **Settings & Reload**: Persist desktop settings via `runSettingsTransaction` (`electron/settings-transaction.ts`) and reload running servers via `saveAndRefreshConfig`.
 - **Theme & i18n**: Use the semantic tokens in `src/index.css` (`.dark` class) and keep `src/locales/en.ts` and `zh.ts` in parity (`useLanguage().t` in renderer, `tMain` in main).
 - **Platform & Packaging**: Keep `koffi` lazy-loaded (`electron/windows-environment.ts`) and unpacked (`asarUnpack`); resolve packaged files via `app.isPackaged ? process.resourcesPath : ...` matching `build.extraResources`.

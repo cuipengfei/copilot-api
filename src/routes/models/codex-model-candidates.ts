@@ -3,13 +3,13 @@ import {
   type CodexReasoningEffort,
   type ProviderType,
   type ResolvedProviderConfig,
-} from "~/lib/config"
+} from "@copilot-api/runtime/config"
 import { createHandlerLogger } from "~/lib/logger"
 import { toClientModelId } from "~/lib/catalog/models"
-import { isProviderModelVisible } from "~/lib/catalog/provider-model-catalog"
-import { getProviderAgentModels } from "~/lib/config/provider-management"
+import { isProviderModelVisible } from "@copilot-api/runtime/catalog/provider-model-catalog"
+import { getProviderAgentModels } from "@copilot-api/runtime/config/provider-management"
 import { resolveProviderConfig } from "~/lib/providers/provider-resolver"
-import type { Model } from "~/lib/types/models"
+import type { Model } from "@copilot-api/core/types/models"
 import type { SyntheticCodexModelCandidate } from "~/lib/types/codex-models"
 import {
   deduplicateModels,
@@ -121,7 +121,9 @@ async function getProviderCodexCandidates(
   if (provider === "codex") return []
 
   try {
-    const providerConfig = await resolveProviderConfig(provider)
+    const providerConfig = await resolveProviderConfig(provider, undefined, {
+      skipOAuthSession: true,
+    })
     if (!providerConfig || providerConfig.name === "codex") return []
 
     const providerModels = await getProviderModelRecords(

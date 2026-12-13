@@ -5,13 +5,13 @@ import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test"
 import {
   createProbeCondition,
   parseAutoDiscoveryModels,
-} from "../src/lib/auto-probe-prompts"
+} from "~/services/copilot/auto-probe-prompts"
 import consola from "consola"
 
-import { getConfig } from "../src/lib/config/config-store"
-import { state } from "../src/lib/state"
-import type { Model } from "../src/lib/types/models"
-import type * as AutoSession from "../src/lib/auto-session"
+import { getConfig } from "@copilot-api/runtime/config/config-store"
+import { state } from "@copilot-api/runtime/state"
+import type { Model } from "@copilot-api/core/types/models"
+import type * as AutoSession from "~/services/copilot/auto-session"
 
 test("omitted and empty Auto targets add no models", () => {
   expect(parseAutoDiscoveryModels(undefined)).toEqual([])
@@ -50,7 +50,7 @@ const originalDiscovery = getConfig().autoDiscovery
 const loadModule = async (): Promise<AutoSessionModule> => {
   // A fresh module instance is required to isolate its pairing and scheduler state.
   const module = (await import(
-    `../src/lib/auto-session?targets=${Date.now()}-${Math.random()}`
+    `../src/services/copilot/auto-session?targets=${Date.now()}-${Math.random()}`
   )) as AutoSessionModule
   modules.push(module)
   return module

@@ -4,8 +4,8 @@ import consola from "consola"
 
 import type { ResponsesPayload } from "~/lib/types/responses"
 
-import { logCopilotRateLimits } from "~/lib/providers/copilot-rate-limit"
-import { state } from "~/lib/state"
+import { logCopilotRateLimits } from "@copilot-api/runtime/providers/copilot-rate-limit"
+import { state } from "@copilot-api/runtime/state"
 import {
   isReasoningItem,
   normalizeResponsesInputForReplay,
@@ -24,6 +24,7 @@ import {
 export interface ResponsesHttpSendOptions extends CopilotHttpRequestOptions {
   payload: ResponsesPayload
   reasoningReplayIdentity?: string
+  allowReasoningReplay?: boolean
 }
 
 const REPLAY_CACHE_LIMIT = 1024
@@ -119,6 +120,7 @@ export const sendResponsesRequestWithReasoningReplay = async (
     clientSignal,
     transportConfig,
     reasoningReplayIdentity,
+    allowReasoningReplay = true,
   }: ResponsesHttpSendOptions,
 ): Promise<Response> => {
   const requestOptions: CopilotHttpRequestOptions = {
@@ -127,13 +129,13 @@ export const sendResponsesRequestWithReasoningReplay = async (
     clientSignal,
     transportConfig,
   }
-  const replayCacheKey = getReasoningReplayCacheKey(
-    url,
-    requestOptions,
-    reasoningReplayIdentity,
-  )
+  const replayCacheKey =
+    allowReasoningReplay ?
+      getReasoningReplayCacheKey(url, requestOptions, reasoningReplayIdentity)
+    : undefined
   const replayLearned =
-    replayCacheKey !== undefined
+    allowReasoningReplay
+    && replayCacheKey !== undefined
     && state.responsesReplayLearned.has(replayCacheKey)
 
   if (replayLearned && hasStrippableReasoningItem(payload)) {
@@ -145,7 +147,8 @@ export const sendResponsesRequestWithReasoningReplay = async (
   logCopilotRateLimits(response.headers)
 
   if (
-    !response.ok
+    allowReasoningReplay
+    && !response.ok
     && (await prepareReasoningReplayRetry(
       url,
       response,

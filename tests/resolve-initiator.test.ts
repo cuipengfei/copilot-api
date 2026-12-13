@@ -1,6 +1,14 @@
-import { test, expect, mock, beforeEach, afterEach, describe } from "bun:test"
+import {
+  test,
+  expect,
+  mock,
+  spyOn,
+  beforeEach,
+  afterEach,
+  describe,
+} from "bun:test"
 
-import { state } from "../src/lib/state"
+import { state } from "@copilot-api/runtime/state"
 
 const midMonth = new Date("2026-02-15T00:00:00.000Z")
 const earlyMonth = new Date("2026-02-02T00:00:00.000Z")
@@ -8,8 +16,10 @@ const earlyMonth = new Date("2026-02-02T00:00:00.000Z")
 // Save original state
 let originalForceAgent: boolean
 let originalGithubToken: string | undefined
+let originalFetch: typeof globalThis.fetch
 
 beforeEach(() => {
+  originalFetch = globalThis.fetch
   originalForceAgent = state.forceAgent
   originalGithubToken = state.githubToken
   state.forceAgent = false
@@ -19,6 +29,7 @@ beforeEach(() => {
 afterEach(() => {
   state.forceAgent = originalForceAgent
   state.githubToken = originalGithubToken
+  globalThis.fetch = originalFetch
 })
 
 describe("resolveInitiatorWithSmartAgent", () => {
@@ -101,10 +112,9 @@ describe("resolveInitiatorWithSmartAgent", () => {
 
     // Mock fetch: API failure
     const fetchMock = mock(() =>
-      Promise.resolve({
-        ok: false,
-        status: 500,
-      }),
+      Promise.resolve(
+        Response.json({ error: "upstream error" }, { status: 500 }),
+      ),
     )
     // @ts-expect-error - Mock fetch
     globalThis.fetch = fetchMock
@@ -188,5 +198,204 @@ describe("resolveInitiatorWithSmartAgent", () => {
     // Second call should also fetch (on budget is NOT cached)
     await resolveInitiatorWithSmartAgent("user", earlyMonth)
     expect(callCount).toBe(2)
+  })
+
+  test("uses and caches the secondary account token without changing startup state", async () => {
+    state.forceAgent = true
+    const secondary = { ...state, githubToken: "secondary-token" }
+    const { resolveInitiatorWithSmartAgent, clearSmartAgentCache } =
+      await import("../src/lib/smart-agent")
+    clearSmartAgentCache()
+
+    const tokens: Array<string | undefined> = []
+    const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(((
+      _input: string | Request | URL,
+      init?: RequestInit,
+    ) => {
+      const token = new Headers(init?.headers)
+        .get("authorization")
+        ?.split(" ")
+        .at(-1)
+      tokens.push(token)
+      return Promise.resolve(
+        Response.json({
+          quota_reset_date: "2026-02-28",
+          quota_snapshots: {
+            premium_interactions: {
+              entitlement: 280,
+              remaining: token === "secondary-token" ? 100 : 200,
+            },
+          },
+        }),
+      )
+    }) as typeof fetch)
+
+    try {
+      expect(
+        (await resolveInitiatorWithSmartAgent("user", midMonth)).initiator,
+      ).toBe("user")
+      expect(
+        (await resolveInitiatorWithSmartAgent("user", midMonth, secondary))
+          .initiator,
+      ).toBe("agent")
+      expect(
+        (await resolveInitiatorWithSmartAgent("user", midMonth, secondary))
+          .initiator,
+      ).toBe("agent")
+      expect(tokens).toEqual(["test-github-token", "secondary-token"])
+      expect(state.smartAgentDecision).toBeNull()
+
+      clearSmartAgentCache()
+      expect(
+        (await resolveInitiatorWithSmartAgent("user", midMonth, secondary))
+          .initiator,
+      ).toBe("agent")
+      expect(tokens).toEqual([
+        "test-github-token",
+        "secondary-token",
+        "secondary-token",
+      ])
+    } finally {
+      fetchSpy.mockRestore()
+      clearSmartAgentCache()
+    }
+  })
+
+  test("keeps hysteresis isolated between account tokens", async () => {
+    state.forceAgent = true
+    const secondary = { ...state, githubToken: "secondary-token" }
+    const { resolveInitiatorWithSmartAgent, clearSmartAgentCache } =
+      await import("../src/lib/smart-agent")
+    clearSmartAgentCache()
+
+    let secondaryRemaining = 125
+    const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(((
+      _input: string | Request | URL,
+      init?: RequestInit,
+    ) => {
+      const token = new Headers(init?.headers)
+        .get("authorization")
+        ?.split(" ")
+        .at(-1)
+      return Promise.resolve(
+        Response.json({
+          quota_reset_date: "2026-04-30",
+          quota_snapshots: {
+            premium_interactions: {
+              entitlement: 300,
+              remaining: token === "secondary-token" ? secondaryRemaining : 100,
+            },
+          },
+        }),
+      )
+    }) as typeof fetch)
+
+    try {
+      const one = new Date("2026-04-18T01:00:00Z")
+      const two = new Date("2026-04-18T02:00:00Z")
+      expect(
+        (await resolveInitiatorWithSmartAgent("user", one)).initiator,
+      ).toBe("agent")
+      const startupDecision = state.smartAgentDecision
+      expect(
+        (await resolveInitiatorWithSmartAgent("user", two, secondary))
+          .initiator,
+      ).toBe("user")
+      secondaryRemaining = 100
+      expect(
+        (await resolveInitiatorWithSmartAgent("user", two, secondary))
+          .initiator,
+      ).toBe("agent")
+      secondaryRemaining = 125
+      const result = await resolveInitiatorWithSmartAgent(
+        "user",
+        new Date("2026-04-18T02:04:00Z"),
+        secondary,
+      )
+      expect(result.initiator).toBe("agent")
+      expect(result.decision?.reason).toBe("hysteresis")
+      expect(state.smartAgentDecision).toBe(startupDecision)
+    } finally {
+      fetchSpy.mockRestore()
+      clearSmartAgentCache()
+    }
+  })
+
+  test("does not transfer cached startup protection when the startup token changes", async () => {
+    state.forceAgent = true
+    const { resolveInitiatorWithSmartAgent, clearSmartAgentCache } =
+      await import("../src/lib/smart-agent")
+    clearSmartAgentCache()
+
+    const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(((
+      _input: string | Request | URL,
+      init?: RequestInit,
+    ) => {
+      const token = new Headers(init?.headers)
+        .get("authorization")
+        ?.split(" ")
+        .at(-1)
+      return Promise.resolve(
+        Response.json({
+          quota_reset_date: "2026-04-30",
+          quota_snapshots: {
+            premium_interactions: {
+              entitlement: 300,
+              remaining: token === "test-github-token" ? 100 : 125,
+            },
+          },
+        }),
+      )
+    }) as typeof fetch)
+
+    try {
+      const now = new Date("2026-04-18T01:00:00Z")
+      expect(
+        (await resolveInitiatorWithSmartAgent("user", now)).initiator,
+      ).toBe("agent")
+      state.githubToken = "other-token"
+      expect(
+        (await resolveInitiatorWithSmartAgent("user", now)).initiator,
+      ).toBe("user")
+      expect(state.smartAgentDecision).toBeNull()
+      expect(fetchSpy).toHaveBeenCalledTimes(2)
+    } finally {
+      fetchSpy.mockRestore()
+      clearSmartAgentCache()
+    }
+  })
+
+  test("uses the supplied runtime forceAgent setting", async () => {
+    state.forceAgent = false
+    const secondary = {
+      ...state,
+      forceAgent: true,
+      githubToken: "secondary-token",
+    }
+    const { resolveInitiatorWithSmartAgent, clearSmartAgentCache } =
+      await import("../src/lib/smart-agent")
+    clearSmartAgentCache()
+
+    const fetchSpy = spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json({
+        quota_snapshots: {
+          premium_interactions: { entitlement: 280, remaining: 100 },
+        },
+      }),
+    )
+
+    try {
+      expect(
+        (await resolveInitiatorWithSmartAgent("user", midMonth)).initiator,
+      ).toBe("user")
+      expect(
+        (await resolveInitiatorWithSmartAgent("user", midMonth, secondary))
+          .initiator,
+      ).toBe("agent")
+      expect(fetchSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      fetchSpy.mockRestore()
+      clearSmartAgentCache()
+    }
   })
 })

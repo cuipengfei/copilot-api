@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeEach, expect, test } from "bun:test"
 
-import { createProbeCondition } from "~/lib/auto-probe-prompts"
+import { createProbeCondition } from "~/services/copilot/auto-probe-prompts"
 import {
   getAutoSessionForModel,
   invalidateAutoSession,
@@ -8,9 +8,9 @@ import {
   registerAutoSelection,
   stopProbeScheduler,
   whenProbeSchedulerIdle,
-} from "~/lib/auto-session"
-import { getConfig } from "~/lib/config/config-store"
-import { state } from "~/lib/state"
+} from "~/services/copilot/auto-session"
+import { getConfig } from "@copilot-api/runtime/config/config-store"
+import { state } from "@copilot-api/runtime/state"
 import { createResponses } from "~/services/copilot/create-responses"
 import { getAutoSelection } from "~/services/copilot/get-auto-selection"
 

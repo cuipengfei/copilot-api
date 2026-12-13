@@ -8,20 +8,21 @@ import {
   test,
 } from "bun:test"
 import { Hono } from "hono"
-import { modelsDevCatalogFixture } from "./fixtures/models-dev-catalog"
+import { modelsDevCatalogFixture } from "@copilot-api/runtime/testing/models-dev-catalog"
 
 import {
   resolveProviderAuthType,
   resolveProviderConfigForModel,
   type ResolvedProviderConfig,
-} from "~/lib/config"
+} from "@copilot-api/runtime/config"
 import { forwardError } from "~/lib/http/error"
 import {
   getModelsDevProviderOptions,
   installModelsDevCatalog,
-} from "~/lib/catalog/models-dev-cache"
-import { QUICK_PROVIDER_CONFIGS } from "~/lib/config/quick-providers"
+} from "@copilot-api/runtime/catalog/models-dev-cache"
+import { QUICK_PROVIDER_CONFIGS } from "@copilot-api/runtime/config/quick-providers"
 import { requestContext } from "~/lib/http/request-context"
+import * as gatewayLogger from "~/lib/logger"
 import * as tokenUsage from "~/lib/token-usage"
 import type {
   AnthropicMessagesPayload,
@@ -530,6 +531,29 @@ describe("OpenCode Go Google forwarding", () => {
 })
 
 describe("Google Messages routes", () => {
+  test("omits safeguards from Messages request logs and the Google body", async () => {
+    const debug = spyOn(gatewayLogger, "debugJson")
+    try {
+      const response = await send({
+        safeguards: [{ type: "dangerous_tool_use" }],
+      })
+      expect(response.status).toBe(200)
+      expect(fetchMock.mock.calls[0][1]?.body).not.toContain('"safeguards"')
+      const requestLog = debug.mock.calls.find(
+        ([, label]) => label === "provider.messages.google.original_request",
+      )
+      expect(requestLog?.[2]).toMatchObject({
+        model: "gemini-3.8-flash",
+        messages: [{ role: "user", content: "hello" }],
+      })
+      for (const [, , value] of debug.mock.calls) {
+        expect(JSON.stringify(value)).not.toContain('"safeguards"')
+      }
+    } finally {
+      debug.mockRestore()
+    }
+  })
+
   test("forwards a prefixed Messages request with model defaults and records all usage", async () => {
     provider.models = {
       "gemini-3.8-flash": {

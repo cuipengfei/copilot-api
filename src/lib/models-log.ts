@@ -1,4 +1,4 @@
-import type { Model } from "~/lib/types/models"
+import type { Model } from "@copilot-api/core/types/models"
 
 const ANSI_BOLD_YELLOW = "\x1b[1;33m"
 const ANSI_RESET = "\x1b[0m"

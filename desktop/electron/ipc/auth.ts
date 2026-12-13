@@ -1,20 +1,28 @@
 import { ipcMain } from 'electron'
 
-import { CodexOAuthError } from '../../../src/lib/auth/oauth/codex'
+import {
+  getCopilotAccounts,
+  removeCopilotAccount,
+  saveCopilotAccount,
+  selectCopilotAccount,
+} from '@copilot-api/runtime/auth/copilot-accounts'
+import { CodexOAuthError } from '@copilot-api/runtime/auth/oauth/codex'
+import { readProviderOAuthRevision } from '@copilot-api/runtime/auth/provider-oauth-revision'
 import {
   XaiOAuthError,
   type XaiAuthInfo,
-} from '../../../src/lib/auth/oauth/xai'
+} from '@copilot-api/runtime/auth/oauth/xai'
 import {
   getXaiAccounts,
   removeXaiAccount,
   selectXaiAccount,
-} from '../../../src/lib/auth/xai-token'
-import { loadModelsDevProviderOptions } from '../../../src/lib/catalog/models-dev-cache'
+} from '@copilot-api/runtime/auth/xai-token'
+import { loadModelsDevProviderOptions } from '@copilot-api/runtime/catalog/models-dev-cache'
+import { withConfigMutation } from '@copilot-api/runtime/config/config-mutation'
 import {
   removeConfiguredApiKey,
   upsertConfiguredApiKey,
-} from '../../../src/lib/config/config-store'
+} from '@copilot-api/runtime/config/config-store'
 import {
   clearToken,
   getCopilotAccountType,
@@ -50,6 +58,8 @@ import { readSettings, writeSettings } from '../settings-store'
 import type {
   AuthResult,
   CodexLoginInput,
+  CopilotDeviceCodeInfo,
+  CopilotLoginInput,
   GatewayApiKeyConfig,
   ProviderAuthInput,
   ServerKeysConfigUpdate,
@@ -63,6 +73,7 @@ export function registerAuthIpcHandlers({
   onMainWindowClosed,
   saveAndRefreshConfig,
   saveCredentialsAndRefresh,
+  switchCopilotAccount,
 }: IpcHandlerContext): void {
   const sendToMainWindow = (channel: string, ...args: unknown[]): void => {
     const win = getMainWindow()
@@ -106,18 +117,95 @@ export function registerAuthIpcHandlers({
   })
   ipcMain.handle('auth:get-device-code', () => startDeviceFlow())
 
+  ipcMain.handle('auth:get-copilot-accounts', () => getCopilotAccounts())
+  ipcMain.handle(
+    'auth:switch-copilot-account',
+    async (_event, accountId: string): Promise<AuthResult> => {
+      try {
+        if (typeof accountId !== 'string' || !accountId.trim())
+          throw new Error('Select a GitHub Copilot account')
+        await switchCopilotAccount(accountId, () =>
+          selectCopilotAccount(accountId),
+        )
+        return { success: true, mode: 'copilot' }
+      } catch (error) {
+        return { success: false, error: (error as Error).message }
+      }
+    },
+  )
+  ipcMain.handle(
+    'auth:remove-copilot-account',
+    async (_event, accountId: string): Promise<AuthResult> => {
+      try {
+        await removeCopilotAccount(accountId)
+        return { success: true, mode: 'copilot' }
+      } catch (error) {
+        return { success: false, error: (error as Error).message }
+      }
+    },
+  )
+
+  const saveCopilotCredentials = async (
+    token: string,
+    input: Parameters<typeof saveCopilotAccount>[1] = {},
+  ): Promise<AuthResult> => {
+    const providerRevision =
+      input.providerRevision === undefined ?
+        readProviderOAuthRevision('github-copilot')
+      : input.providerRevision
+    const account = await saveCopilotAccount(token, {
+      ...input,
+      providerRevision,
+    })
+    if (account.active) {
+      await saveCredentialsAndRefresh(() => Promise.resolve())
+      const settings = await readSettings()
+      await writeSettings({ ...settings, accountType: account.accountType })
+    }
+    return { success: true, mode: account.active ? 'copilot' : 'none' }
+  }
+
+  const copilotLogin = createOAuthLoginFlow<
+    CopilotLoginInput,
+    CopilotDeviceCodeInfo
+  >({
+    login: async (input, { signal, onAuth, onSaving }) => {
+      if (input.alias !== undefined && typeof input.alias !== 'string')
+        throw new Error('The account alias must be a string')
+      const providerRevision = await withConfigMutation(() =>
+        readProviderOAuthRevision('github-copilot'),
+      )
+      const code = await getDeviceCode(signal)
+      signal.throwIfAborted()
+      onAuth({
+        user_code: code.user_code,
+        verification_uri: code.verification_uri,
+      })
+      const token = await pollAccessToken(code, undefined, { signal })
+      signal.throwIfAborted()
+      onSaving()
+      return await saveCopilotCredentials(token, {
+        alias: input.alias,
+        signal,
+        providerRevision,
+      })
+    },
+    onAuth: (info) => sendToMainWindow('auth:copilot-code', info),
+    onSaving: () => sendToMainWindow('auth:copilot-saving'),
+    inProgressError: () => tMain('auth.copilotLoginInProgress'),
+    formatError: (error) =>
+      Promise.resolve(error instanceof Error ? error.message : String(error)),
+  })
+  ipcMain.handle(
+    'auth:start-copilot-login',
+    (_event, input: CopilotLoginInput = {}) => copilotLogin.start(input),
+  )
+  ipcMain.handle('auth:cancel-copilot-login', () => copilotLogin.cancel())
+
   // Auth: Save token directly
   ipcMain.handle('auth:save-token', async (_event, token: string) => {
     try {
-      const [, accountType] = await Promise.all([
-        getGitHubUser(token),
-        getCopilotAccountType(token),
-      ])
-      await saveCredentialsAndRefresh(() => saveToken(token))
-      // Detect and persist the account type automatically
-      const settings = await readSettings()
-      await writeSettings({ ...settings, accountType })
-      return { success: true, mode: 'copilot' }
+      return await saveCopilotCredentials(token)
     } catch (err) {
       return { success: false, error: (err as Error).message }
     }
@@ -255,6 +343,7 @@ export function registerAuthIpcHandlers({
   )
   ipcMain.handle('auth:cancel-xai-login', () => xaiLogin.cancel())
   onMainWindowClosed(() => {
+    copilotLogin.cancel()
     codexLogin.cancel()
     xaiLogin.cancel()
   })
@@ -268,12 +357,16 @@ export function registerAuthIpcHandlers({
   ipcMain.handle(
     'auth:save-managed-api-key',
     async (_event, key: GatewayApiKeyConfig) => {
-      await saveAndRefreshConfig(() => upsertConfiguredApiKey(key))
+      await saveAndRefreshConfig(() =>
+        withConfigMutation(() => upsertConfiguredApiKey(key)),
+      )
       return readManagedApiKeys()
     },
   )
   ipcMain.handle('auth:remove-managed-api-key', async (_event, id: string) => {
-    await saveAndRefreshConfig(() => removeConfiguredApiKey(id))
+    await saveAndRefreshConfig(() =>
+      withConfigMutation(() => removeConfiguredApiKey(id)),
+    )
     return readManagedApiKeys()
   })
   ipcMain.handle('auth:get-api-key-quota-usage', async () => {
@@ -289,7 +382,9 @@ export function registerAuthIpcHandlers({
   ipcMain.handle(
     'auth:save-server-keys',
     async (_event, keys: ServerKeysConfigUpdate) => {
-      await saveAndRefreshConfig(() => writeServerKeysConfig(keys))
+      await saveAndRefreshConfig(() =>
+        withConfigMutation(() => writeServerKeysConfig(keys)),
+      )
       return await readServerKeysConfig()
     },
   )

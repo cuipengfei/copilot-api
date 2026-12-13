@@ -4,7 +4,7 @@ import type { ReadableStreamDefaultReader as WebStreamReader } from "node:stream
 import {
   defaultUpstreamTransportConfig,
   normalizeUpstreamTransportConfig,
-} from "~/lib/config"
+} from "@copilot-api/runtime/config"
 import {
   UpstreamHeadersTimeoutError,
   UpstreamStreamInactivityTimeoutError,

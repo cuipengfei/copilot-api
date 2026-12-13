@@ -1,9 +1,9 @@
 import consola from "consola"
 import { type ServerSentEventMessage } from "fetch-event-stream"
-import { getConfig } from "~/lib/config"
-import { getClientVersions } from "~/lib/config/config-store"
+import { getConfig } from "@copilot-api/runtime/config"
+import { getClientVersions } from "@copilot-api/runtime/config/config-store"
 import { readResponsesStreamEvent } from "~/lib/http/responses-stream-event"
-import { state } from "~/lib/state"
+import { state } from "@copilot-api/runtime/state"
 
 import { getCommonProperties } from "./identity"
 import {
@@ -38,9 +38,11 @@ import {
   TELEMETRY_IKEY,
   TELEMETRY_SDK_VERSION,
   TELEMETRY_SAMPLE_RATE,
+  normalizeTelemetryEndpoint,
   parseSku,
   parseTid,
   type TelemetryEnvelope,
+  type TelemetryIdentity,
   type TelemetryRequestContext,
 } from "./types"
 
@@ -58,6 +60,7 @@ function createEnvelope(
   eventName: string,
   properties: Record<string, string>,
   measurements?: Record<string, number>,
+  identity?: TelemetryIdentity,
 ): TelemetryEnvelope {
   return {
     ver: 1,
@@ -67,7 +70,7 @@ function createEnvelope(
     sampleRate: 100,
     tags: {
       "ai.cloud.roleInstance": "REDACTED",
-      "ai.user.id": _tid ?? "",
+      "ai.user.id": identity?.tid ?? _tid ?? "",
       "ai.session.id": state.vsCodeSessionId ?? "",
       "ai.internal.sdkVersion": TELEMETRY_SDK_VERSION,
     },
@@ -82,8 +85,8 @@ function createEnvelope(
             vsCodeSessionId: state.vsCodeSessionId,
             macMachineId: state.macMachineId,
             vsCodeDeviceId: state.vsCodeDeviceId,
-            sku: _sku,
-            copilotTrackingId: _tid ?? "",
+            sku: identity?.sku ?? _sku,
+            copilotTrackingId: identity?.tid ?? _tid ?? "",
           }),
           unique_id: crypto.randomUUID(),
           ...properties,
@@ -170,10 +173,7 @@ export function initTelemetry(copilotToken: string, endpoint?: string): void {
   if (tid !== _tid) clearTelemetryConversations()
   _tid = tid
   _sku = parseSku(copilotToken)
-  const base = endpoint ?? DEFAULT_TELEMETRY_ENDPOINT
-  const normalizedEndpoint =
-    base.endsWith("/telemetry") ? base : `${base}/telemetry`
-  _endpoint = normalizedEndpoint
+  _endpoint = normalizeTelemetryEndpoint(endpoint)
   acceptedCounts.clear()
 }
 
@@ -182,13 +182,22 @@ function trackEventWithOptions(options: {
   properties: Record<string, string>
   measurements?: Record<string, number>
   sampled: boolean
+  identity?: TelemetryIdentity
 }): void {
   if (getConfig().telemetry !== true || !options.sampled) return
 
   sendTelemetryEnvelope(
-    { endpoint: _endpoint, headers: buildTelemetryHeaders() },
+    {
+      endpoint: options.identity?.endpoint ?? _endpoint,
+      headers: buildTelemetryHeaders(),
+    },
     options.eventName,
-    createEnvelope(options.eventName, options.properties, options.measurements),
+    createEnvelope(
+      options.eventName,
+      options.properties,
+      options.measurements,
+      options.identity,
+    ),
   )
 }
 
@@ -245,6 +254,7 @@ function trackContextEvent(
       timeSinceIssuedMs: Date.now() - context.issuedAt,
     },
     sampled: context.sampled,
+    identity: context.telemetryIdentity,
   })
 }
 

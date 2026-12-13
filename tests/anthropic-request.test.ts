@@ -6,11 +6,11 @@ import type {
   AnthropicMessagesPayload,
   AnthropicTextBlock,
 } from "~/lib/types/anthropic"
-import type { Model } from "~/lib/types/models"
+import type { Model } from "@copilot-api/core/types/models"
 
-import { COMPACT_REQUEST } from "~/lib/http/compact"
+import { COMPACT_REQUEST } from "@copilot-api/runtime/http/compact"
 import { requestContext } from "~/lib/http/request-context"
-import { state } from "~/lib/state"
+import { state } from "@copilot-api/runtime/state"
 import {
   RICH_TOOL_RESULT_MOVED_TEXT,
   translateToOpenAI,
@@ -1194,6 +1194,20 @@ describe("Anthropic output_config.format translation to OpenAI Chat Completions"
         schema,
       },
     })
+
+    const review = requestContext.run(
+      {
+        traceId: "review",
+        startTime: Date.now(),
+        userAgent: "test",
+        sessionAffinity: undefined,
+        parentSessionId: undefined,
+        safeguardsReview: true,
+      },
+      () => translateToOpenAI(payload, { forwardStructuredOutput: true }),
+    )
+    expect(review.response_format).toEqual(translated.response_format)
+    expect(review.response_format).not.toHaveProperty("json_schema.strict")
 
     const fallbackNameTranslated = translateToOpenAI(
       {

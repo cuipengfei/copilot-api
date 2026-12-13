@@ -1,8 +1,8 @@
 import consola from "consola"
 
 import type { AnthropicMessagesPayload } from "~/lib/types/anthropic"
-import type { CompactType } from "~/lib/http/compact"
-import type { SubagentMarker } from "~/lib/http/subagent"
+import type { CompactType } from "@copilot-api/runtime/http/compact"
+import type { SubagentMarker } from "@copilot-api/runtime/http/subagent"
 
 import {
   copilotHeaders,
@@ -10,15 +10,15 @@ import {
   prepareForCompact,
   prepareInteractionHeaders,
   prepareMessageProxyHeaders,
-} from "~/lib/providers/api-config"
+} from "@copilot-api/runtime/providers/api-config"
 import {
   getReasoningEffortForModel,
   getUpstreamTransportConfig,
-} from "~/lib/config"
+} from "@copilot-api/runtime/config"
 import { HTTPError } from "~/lib/http/error"
 import { requestContext } from "~/lib/http/request-context"
 import { resolveInitiatorWithSmartAgent } from "~/lib/smart-agent"
-import { state } from "~/lib/state"
+import { state, type State } from "@copilot-api/runtime/state"
 import { attachAutoSessionToken } from "~/services/copilot/auto-session-retry"
 import {
   createHttpErrorWithCause,
@@ -270,6 +270,7 @@ export const buildEnhancedPayload = (
 const resolveMessagesInitiator = (
   payload: AnthropicMessagesPayload,
   explicitInitiator: CreateMessagesOptions["initiator"],
+  runtime: State = state,
 ) => {
   const lastMessage = payload.messages.at(-1)
   const isInitiateRequest =
@@ -278,19 +279,21 @@ const resolveMessagesInitiator = (
       || lastMessage.content.some((block) => block.type !== "tool_result"))
   const defaultInitiator =
     explicitInitiator ?? (isInitiateRequest ? "user" : "agent")
-  return resolveInitiatorWithSmartAgent(defaultInitiator)
+  return resolveInitiatorWithSmartAgent(defaultInitiator, undefined, runtime)
 }
 
 export const buildMessagesHeaders = async (
   payload: AnthropicMessagesPayload,
   options: CreateMessagesOptions,
+  runtime: State = state,
 ): Promise<Record<string, string>> => {
   const enableVision = hasImageContent(payload)
   const { initiator } = await resolveMessagesInitiator(
     payload,
     options.initiator,
+    runtime,
   )
-  const headers = copilotHeaders(state, options.requestId, enableVision)
+  const headers = copilotHeaders(runtime, options.requestId, enableVision)
   // Claude proxy identity comes from the native Claude request context only;
   // metadata or a legacy subagent marker never trigger it.
   const useMessageProxy =
@@ -298,7 +301,7 @@ export const buildMessagesHeaders = async (
   if (useMessageProxy) {
     headers["anthropic-version"] =
       options.anthropicVersionHeader ?? "2023-06-01"
-    prepareMessageProxyHeaders(headers, state)
+    prepareMessageProxyHeaders(headers, runtime)
     if (enableVision) headers["copilot-vision-request"] = "true"
   }
   headers["x-initiator"] = initiator
@@ -311,7 +314,7 @@ export const buildMessagesHeaders = async (
   prepareForCompact(headers, options.compactType)
 
   // 模型命中 Auto 配对且端点适用时附加 Copilot-Session-Token
-  await attachAutoSessionToken(headers, payload.model, "/v1/messages")
+  await attachAutoSessionToken(headers, payload.model, "/v1/messages", runtime)
 
   return headers
 }
@@ -331,8 +334,9 @@ export const shouldDisableThinkingForToolChoice = (
 export const prepareMessagesRequest = (
   payload: AnthropicMessagesPayload,
   anthropicBetaHeader: string | undefined,
+  runtime: State = state,
 ): PreparedMessagesRequest => {
-  const selectedModel = state.models?.data.find((m) => m.id === payload.model)
+  const selectedModel = runtime.models?.data.find((m) => m.id === payload.model)
   const supportsAdaptive =
     selectedModel?.capabilities.supports.adaptive_thinking ?? false
   const adaptiveThinkingEnabled =

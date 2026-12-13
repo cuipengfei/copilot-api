@@ -1,8 +1,12 @@
-import type { ProviderApiKeyStrategy } from '../../../src/lib/types/config'
+import type {
+  ProviderAccountStrategy,
+  ProviderApiKeyStrategy,
+} from '@copilot-api/core/types/config'
 import type {
   ProviderManagementConfig,
   ProviderManagementUpdate,
 } from '../types/ipc'
+import type { ProviderPricingDraft } from './provider-pricing-editor'
 
 export type ModelSelectionMode = 'auto' | 'selected' | 'none'
 export interface ProviderDraft {
@@ -10,6 +14,8 @@ export interface ProviderDraft {
   type: string
   enabled: boolean
   apiKeyStrategy?: ProviderApiKeyStrategy
+  accountStrategy?: ProviderAccountStrategy
+  removable?: boolean
   mode: ModelSelectionMode
   models: string
 }
@@ -22,6 +28,8 @@ export function createProviderDrafts(
     type: provider.type,
     enabled: provider.enabled,
     apiKeyStrategy: provider.apiKeyStrategy,
+    accountStrategy: provider.accountStrategy,
+    removable: provider.removable,
     mode:
       provider.agentsModels === undefined ? 'auto'
       : provider.agentsModels.length ? 'selected'
@@ -33,6 +41,7 @@ export function createProviderDrafts(
 export function buildProviderManagementUpdate(
   drafts: ProviderDraft[],
   original: ProviderManagementConfig,
+  pricingDrafts: Record<string, ProviderPricingDraft> = {},
 ): ProviderManagementUpdate {
   const providers: NonNullable<ProviderManagementUpdate['providers']> = {}
   for (const draft of drafts) {
@@ -65,14 +74,30 @@ export function buildProviderManagementUpdate(
       update.apiKeyStrategy = draft.apiKeyStrategy
     }
     if (
+      draft.accountStrategy !== undefined
+      && draft.accountStrategy !== previous.accountStrategy
+    ) {
+      update.accountStrategy = draft.accountStrategy
+    }
+    if (
       JSON.stringify(agentsModels)
       !== JSON.stringify(previous.agentsModels ?? null)
     ) {
       update.agentsModels = agentsModels
     }
+    const pricingDraft = pricingDrafts[draft.name]
+    if (pricingDraft) {
+      if (pricingDraft.pricingCurrency !== undefined) {
+        update.pricingCurrency = pricingDraft.pricingCurrency
+      }
+      if (Object.keys(pricingDraft.modelPricing).length > 0) {
+        update.modelPricing = { ...pricingDraft.modelPricing }
+      }
+    }
     if (Object.keys(update).length > 0) providers[draft.name] = update
   }
   return {
+    ...(original.revision ? { revision: original.revision } : {}),
     ...(Object.keys(providers).length > 0 ? { providers } : {}),
   }
 }

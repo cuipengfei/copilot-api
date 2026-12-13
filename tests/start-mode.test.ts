@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test"
 import consola from "consola"
 
-import * as credentialStore from "~/lib/auth/credential-store"
-import * as config from "~/lib/config"
-import { getConfig } from "~/lib/config/config-store"
-import * as copilotProvider from "~/lib/providers/github-copilot-provider"
-import { PATHS } from "~/lib/storage/paths"
-import { state } from "~/lib/state"
+import * as copilotAccounts from "@copilot-api/runtime/auth/copilot-accounts"
+import * as credentialStore from "@copilot-api/runtime/auth/credential-store"
+import * as config from "@copilot-api/runtime/config"
+import { getConfig } from "@copilot-api/runtime/config/config-store"
+import * as copilotProvider from "@copilot-api/runtime/providers/github-copilot-provider"
+import { PATHS } from "@copilot-api/runtime/storage/paths"
+import { state } from "@copilot-api/runtime/state"
 
 const originalState = { ...state }
 const originalAuth = getConfig().auth
@@ -20,28 +21,42 @@ let authenticatedToken: string | undefined
 let exposed = false
 
 await mock.module("~/auth", () => ({ runProviderSetup: () => setupAction() }))
-await mock.module("~/lib/providers/copilot-runtime", () => ({
-  setupCopilotRuntime: (token: string) => {
+// Static imports cannot enforce this test's real-module-before-mock order.
+const actualCopilotRuntime = await import("~/services/copilot/runtime")
+await mock.module("~/services/copilot/runtime", () => ({
+  ...actualCopilotRuntime,
+  setupCopilotRuntime: (
+    token: string,
+    source: NonNullable<typeof state.githubTokenSource>,
+  ) => {
     authenticatedToken = token
     state.githubToken = token
+    state.githubTokenSource = source
     return Promise.resolve()
   },
 }))
-await mock.module("~/lib/auto-session", () => ({
+// Load real exports after the runtime mock; static imports run before mock setup.
+const actualAutoSession = await import("~/services/copilot/auto-session")
+await mock.module("~/services/copilot/auto-session", () => ({
+  ...actualAutoSession,
   STARTUP_PROBE_BUDGET_MS: 3_000,
   prewarmAutoSession: () => Promise.resolve(),
   invalidateAutoSession: () => {},
   resumeAutoSessionDiscoveryAfterRotation: () => {},
 }))
-await mock.module("~/lib/providers/opencode", () => ({
+await mock.module("@copilot-api/runtime/providers/opencode", () => ({
   initOpencodeVersion: () => Promise.resolve(),
   getCachedOpencodeVersion: () => undefined,
 }))
-await mock.module("~/lib/storage/paths", () => ({
+await mock.module("@copilot-api/runtime/storage/paths", () => ({
   PATHS,
   ensurePaths: () => Promise.resolve(),
 }))
-await mock.module("~/lib/catalog/models-dev-cache", () => ({
+// Load real exports after the paths mock; static imports run before mock setup.
+const actualModelsDevCache =
+  await import("@copilot-api/runtime/catalog/models-dev-cache")
+await mock.module("@copilot-api/runtime/catalog/models-dev-cache", () => ({
+  ...actualModelsDevCache,
   startModelsDevCache: () => Promise.resolve(),
 }))
 await mock.module("~/lib/http/proxy", () => ({ initProxyFromEnv: () => {} }))
@@ -83,7 +98,7 @@ beforeEach(() => {
   spyOn(credentialStore, "readGitHubTokenFromEnv").mockImplementation(
     () => environmentToken,
   )
-  spyOn(credentialStore, "readGitHubToken").mockImplementation(() =>
+  spyOn(copilotAccounts, "readSelectedGitHubToken").mockImplementation(() =>
     Promise.resolve(fileToken),
   )
   spyOn(config, "mergeConfigWithDefaults").mockReturnValue({})
@@ -164,7 +179,7 @@ test("rejects startup with every provider disabled before opening a server", asy
 
 test("starts Copilot mode after interactive setup supplies credentials", async () => {
   setupAction = () => {
-    state.githubToken = "new-login-token"
+    fileToken = "new-login-token"
     return Promise.resolve()
   }
   await runServer(options)

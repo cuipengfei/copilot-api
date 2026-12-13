@@ -1,6 +1,8 @@
 import { requestContext, generateTraceId } from "~/lib/http/request-context"
-import { GITHUB_COPILOT_PROVIDER } from "~/lib/providers/github-copilot-provider"
-import { state } from "~/lib/state"
+import {
+  GITHUB_COPILOT_PROVIDER,
+  getRequestCopilotRuntime,
+} from "@copilot-api/runtime/providers/github-copilot-provider"
 import type {
   CopilotUsage,
   CopilotUsageTokens,
@@ -9,11 +11,11 @@ import type {
   TokenUsageSource,
   TokenUsageTokenDetail,
   UsageTokens,
-} from "~/lib/types/token-usage"
+} from "@copilot-api/core/types/token-usage"
 
 import { EventBus } from "../plugins/event-bus"
-import type { GatewayApiKeyConfig } from "../config/api-key-config"
-import { toUsdCostNanos } from "./currency"
+import type { GatewayApiKeyConfig } from "@copilot-api/core/types/api-key"
+import { toUsdCostNanos } from "@copilot-api/core/currency"
 import {
   resolveTokenUsageCost,
   xaiUsdTicksToCost,
@@ -58,11 +60,12 @@ export type {
   TokenUsageSummary,
   TokenUsageTotals,
   UsageTokens,
-} from "~/lib/types/token-usage"
+} from "@copilot-api/core/types/token-usage"
 
 export interface TokenUsageEventInput extends UsageTokens {
   apiKey?: Pick<GatewayApiKeyConfig, "id" | "name">
   copilotUsage?: CopilotUsageTokens | null
+  baseUrl?: string | null
   codexPlanType?: string
   upstreamCredential?: string | null
   upstreamRequestId?: string | null
@@ -70,19 +73,23 @@ export interface TokenUsageEventInput extends UsageTokens {
   endpoint: TokenUsageEndpoint
   fallbackSessionId?: string | null
   model: string
+  modelsDevProviderId?: string | null
   pricing?: TokenUsagePricingConfig | null
   pricingCurrency?: string | null
   providerName?: string | null
+  rootSessionId?: string | null
   sessionId?: string | null
   source: TokenUsageSource
   traceId?: string | null
 }
 
 interface TokenUsageRecorderOptions {
+  baseUrl?: string | null
   serviceTier?: string | null
   endpoint: TokenUsageEndpoint
   fallbackSessionId?: string | null
   model: string
+  modelsDevProviderId?: string | null
   pricing?: TokenUsagePricingConfig | null
   pricingCurrency?: string | null
   providerName?: string | null
@@ -132,7 +139,7 @@ function resolveUserId(input: TokenUsageEventInput): string {
   if (input.source === "provider") {
     return input.providerName?.trim() || ""
   }
-  return state.userName?.trim() || ""
+  return getRequestCopilotRuntime().userName?.trim() || ""
 }
 
 function resolveTokenDetails(
@@ -233,6 +240,7 @@ function toPersistedEvent(
     request_id: timing?.id ?? null,
     first_token_ms: timing?.firstTokenMs ?? null,
     duration_ms: timing?.durationMs ?? null,
+    safeguard_duration_ms: timing?.safeguardDurationMs ?? null,
     request_outcome: timing?.outcome ?? null,
     cache_creation_input_tokens: normalizeToken(
       input.cache_creation_input_tokens,
@@ -248,6 +256,12 @@ function toPersistedEvent(
     ...resolveTokenDetails(input.copilotUsage?.token_details),
     output_tokens: normalizeToken(input.output_tokens),
     provider_name: input.providerName?.trim() || null,
+    root_session_id:
+      input.rootSessionId === null ?
+        null
+      : input.rootSessionId?.trim()
+        || requestContext.getStore()?.rootSessionId?.trim()
+        || null,
     session_id: resolveTokenUsageSessionId(
       input.sessionId,
       input.fallbackSessionId,
@@ -304,6 +318,7 @@ export function createTokenUsageRecorder(
   const store = requestContext.getStore()
   const traceId = options.traceId ?? store?.traceId
   const apiKey = store?.apiKey
+  const rootSessionId = store?.rootSessionId
   const sessionId = resolveTokenUsageSessionId(
     options.sessionId,
     options.fallbackSessionId,
@@ -317,6 +332,7 @@ export function createTokenUsageRecorder(
       ...options,
       copilotUsage,
       apiKey,
+      rootSessionId,
       sessionId,
       traceId,
       upstreamCredential,

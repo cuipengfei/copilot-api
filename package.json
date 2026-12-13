@@ -1,7 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/package.json",
   "name": "@jeffreycao/copilot-api",
-  "version": "2.10.6",
+  "version": "2.10.18",
   "description": "Universal local AI gateway & desktop app for Claude Code, Codex, OpenCode, and Antigravity (AGY) — unify GitHub Copilot, Codex, xAI, Gemini & third-party providers via OpenAI, Anthropic, and Gemini APIs.",
   "keywords": [
     "ai-gateway",
@@ -24,6 +24,10 @@
   "license": "MIT",
   "author": "caozhiyuan",
   "type": "module",
+  "workspaces": [
+    "packages/*",
+    "desktop"
+  ],
   "bin": {
     "copilot-api": "./dist/main.js"
   },
@@ -47,7 +51,7 @@
     "start": "NODE_USE_SYSTEM_CA=1 NODE_ENV=production bun run ./src/main.ts",
     "start:web": "bun run build:web && bun run start start",
     "test": "NO_COLOR=1 bun run test:isolated-env test --isolate",
-    "test:changed": "NO_COLOR=1 bun run test:isolated-env test --isolate --parallel=2 --changed tests desktop/tests plugin",
+    "test:changed": "NO_COLOR=1 bun tests/run-changed-tests.ts",
     "test:full": "NO_COLOR=1 bun run test:isolated-env test --isolate --parallel=4 --path-ignore-patterns= tests desktop/tests plugin",
     "test:isolated-env": "isolated_env() ( dir=$(mktemp -d /tmp/copilot-api-isolated.XXXXXX) && trap 'rm -rf -- \"$dir\"' EXIT && mkdir -p \"$dir/home\" \"$dir/cache\" && HOME=\"$dir/home\" XDG_CACHE_HOME=\"$dir/cache\" COPILOT_API_TEST_HOME=\"$dir/home\" COPILOT_API_SQLITE_DB_PATH=:memory: COPILOT_API_HOME=\"$dir/home\" COPILOT_API_LOG_DIR=\"$dir/log\" bun \"$@\" ); isolated_env",
     "typecheck": "tsc",
@@ -86,6 +90,8 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@copilot-api/core": "workspace:*",
+    "@copilot-api/runtime": "workspace:*",
     "@eslint/js": "^10.0.1",
     "@opencode-ai/models": "0.0.152",
     "@typescript/native": "npm:typescript@^7.0.2",

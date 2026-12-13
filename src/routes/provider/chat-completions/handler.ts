@@ -10,7 +10,7 @@ import {
   type ModelConfig,
   type ResolvedProviderConfig,
   resolveProviderConfigForModel,
-} from "~/lib/config"
+} from "@copilot-api/runtime/config"
 import {
   applyDashScopePreserveThinkingDefault,
   applyOpenAICompatibleContextCache,
@@ -24,6 +24,7 @@ import {
   applyForwardableResponseHeaders,
   jsonWithForwardedHeaders,
 } from "~/lib/response-headers"
+import { setRequestUpstreamQuotaTarget } from "~/lib/providers/upstream-quota-cooldown"
 import { writeSSEIfConnected } from "~/lib/http/sse"
 import {
   copilotUsageToTokens,
@@ -150,6 +151,7 @@ export async function handleProviderChatCompletionsForProvider(
   },
 ): Promise<Response> {
   const { payload, provider } = options
+  setRequestUpstreamQuotaTarget(payload.model)
   const providerConfig = await resolveOpenAICompatibleChatProvider(
     provider,
     payload.model,
@@ -200,7 +202,7 @@ export async function handleProviderChatCompletionsForProvider(
     payload,
     provider,
     modelConfig,
-    providerConfig.pricingCurrency,
+    providerConfig,
   )
 
   if (isProviderStreamingResponse(Boolean(payload.stream), upstreamResponse)) {
@@ -249,13 +251,18 @@ const createProviderChatCompletionsUsageRecorder = (
   payload: ChatCompletionsPayload,
   provider: string,
   modelConfig: ModelConfig | undefined,
-  pricingCurrency: string | undefined,
+  providerConfig: Pick<
+    ResolvedProviderConfig,
+    "baseUrl" | "modelsDevProviderId" | "pricingCurrency"
+  >,
 ) =>
   createProviderTokenUsageRecorder({
+    baseUrl: providerConfig.baseUrl,
     endpoint: "chat_completions",
     model: payload.model,
+    modelsDevProviderId: providerConfig.modelsDevProviderId,
     pricing: modelConfig?.pricing,
-    pricingCurrency,
+    pricingCurrency: providerConfig.pricingCurrency,
     providerName: provider,
   })
 

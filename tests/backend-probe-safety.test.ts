@@ -3,9 +3,12 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 
-import { DEFAULT_CLIENT_VERSIONS } from "~/lib/config/client-versions"
-import { invalidateConfigCache, reloadConfig } from "~/lib/config/config-store"
-import { PATHS, reconfigurePaths } from "~/lib/storage/paths"
+import { DEFAULT_CLIENT_VERSIONS } from "@copilot-api/runtime/config/client-versions"
+import {
+  invalidateConfigCache,
+  reloadConfig,
+} from "@copilot-api/runtime/config/config-store"
+import { PATHS, reconfigurePaths } from "@copilot-api/runtime/storage/paths"
 
 import {
   copilotAuthInit,

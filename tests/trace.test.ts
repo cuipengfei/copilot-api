@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { Hono } from "hono"
 import { streamSSE } from "hono/streaming"
 
-import type { SubagentMarker } from "~/lib/http/subagent"
+import type { SubagentMarker } from "@copilot-api/runtime/http/subagent"
 
 import { requestContext } from "~/lib/http/request-context"
 import { traceIdMiddleware } from "~/lib/http/trace"

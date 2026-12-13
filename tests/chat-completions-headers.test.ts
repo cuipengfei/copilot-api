@@ -11,7 +11,7 @@ import consola from "consola"
 import { Hono } from "hono"
 
 import { requestEventsMiddleware } from "~/lib/http/request-events"
-import { state } from "../src/lib/state"
+import { state } from "@copilot-api/runtime/state"
 import {
   closeUsageStore,
   type TokenUsageEventsPage,

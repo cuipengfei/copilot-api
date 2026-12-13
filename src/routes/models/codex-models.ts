@@ -6,7 +6,7 @@ import {
   getRawProviderConfig,
   listEnabledProviders,
   type ResolvedProviderConfig,
-} from "~/lib/config"
+} from "@copilot-api/runtime/config"
 import {
   resolveCodexCatalogCompatibility,
   serializeCodexModelCatalog,
@@ -14,11 +14,11 @@ import {
 import {
   getProviderAgentModels,
   isProviderAgentModelVisible,
-} from "~/lib/config/provider-management"
+} from "@copilot-api/runtime/config/provider-management"
 import { createHandlerLogger } from "~/lib/logger"
 import { stripInternalRequestHeaders } from "~/lib/http/internal-headers"
 import { resolveProviderConfig } from "~/lib/providers/provider-resolver"
-import { state } from "~/lib/state"
+import { requireCodexAuthContext } from "~/services/codex/create-responses"
 import { getSyntheticCodexModels } from "~/routes/models/codex-model-candidates"
 import type {
   CodexModel,
@@ -105,7 +105,10 @@ export async function handleCodexModelsProxy(
   resolvedProviderConfig?: ResolvedProviderConfig,
 ): Promise<Response> {
   const codexProviderConfig =
-    resolvedProviderConfig ?? (await resolveProviderConfig("codex"))
+    resolvedProviderConfig
+    ?? (await resolveProviderConfig("codex", undefined, {
+      skipOAuthSession: true,
+    }))
   if (!codexProviderConfig) {
     return c.json(
       {
@@ -183,7 +186,12 @@ export async function handleMergedCodexModels(
   const upstreamModels = (
     upstreamCatalog?.models ?? FALLBACK_CODEX_MODELS
   ).filter(
-    (model) => !isImageOnlyModel("codex", model.slug, model, codexConfig),
+    (model) =>
+      // A bundled Codex entry is not evidence of Copilot availability.
+      (upstreamCatalog !== undefined
+        || options.includeCodexProviderAliases
+        || model.slug !== "gpt-6.3-astra")
+      && !isImageOnlyModel("codex", model.slug, model, codexConfig),
   )
   const template = selectTemplate(upstreamModels)
   const catalogModelsBySlug = new Map(
@@ -482,12 +490,17 @@ async function loadCodexCatalog(
   c: Context,
   fallback: CodexCatalogResult | null = null,
 ): Promise<CodexCatalogResult | Response | null> {
-  const accountId = state.codexAccountId
+  const auth = requireCodexAuthContext()
+  const { accountId } = auth
   // Codex appends its version after the configured catalog query parameters.
   const version = c.req.queries("client_version")?.at(-1)
 
   try {
-    const response = await forwardCodexModels(c.req.url, c.req.raw.headers)
+    const response = await forwardCodexModels(
+      c.req.url,
+      c.req.raw.headers,
+      auth,
+    )
     if (!response.ok) return response
 
     const catalog: unknown = await response.json().catch((error: unknown) => {
@@ -517,7 +530,9 @@ async function tryGetCodexCatalog(
   c: Context,
 ): Promise<CodexCatalogResult | null> {
   try {
-    const providerConfig = await resolveProviderConfig("codex")
+    const providerConfig = await resolveProviderConfig("codex", undefined, {
+      skipOAuthSession: true,
+    })
     if (!providerConfig) return null
 
     const result = await loadCodexCatalog(c)

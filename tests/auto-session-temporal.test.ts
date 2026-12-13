@@ -4,18 +4,18 @@ import os from "node:os"
 import path from "node:path"
 import * as timersPromises from "node:timers/promises"
 
-import { getConfig } from "../src/lib/config/config-store"
-import { state } from "../src/lib/state"
-import type * as AutoSession from "../src/lib/auto-session"
-import type { Model } from "../src/lib/types/models"
+import { getConfig } from "@copilot-api/runtime/config/config-store"
+import { state } from "@copilot-api/runtime/state"
+import type * as AutoSession from "~/services/copilot/auto-session"
+import type { Model } from "@copilot-api/core/types/models"
 import {
   createProbeCondition,
   getProbeConditions,
   pairingSourceForProbe,
   TARGET_CODE_PROMPT,
   type ProbeCondition,
-} from "../src/lib/auto-probe-prompts"
-import { openProbeHistory } from "../src/lib/auto-probe-history"
+} from "~/services/copilot/auto-probe-prompts"
+import { openProbeHistory } from "~/services/copilot/auto-probe-history"
 
 type AutoSessionModule = typeof AutoSession
 type Source = AutoSession.AutoSessionSource
@@ -102,7 +102,7 @@ const finishCurrentRound = async (mod: AutoSessionModule): Promise<void> => {
 const loadModule = async (): Promise<AutoSessionModule> => {
   // Static imports share stopped schedulers and pairings between these cases.
   const mod = (await import(
-    `../src/lib/auto-session?temporal=${now}-${Math.random()}`
+    `../src/services/copilot/auto-session?temporal=${now}-${Math.random()}`
   )) as AutoSessionModule
   modules.push(mod)
   return mod

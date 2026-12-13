@@ -3,7 +3,7 @@ import consola from "consola"
 import type { ChatCompletionsPayload } from "~/lib/types/chat-completions"
 import type { TelemetryRequestContext } from "~/services/telemetry/types"
 
-import { getUpstreamTransportConfig } from "~/lib/config"
+import { getUpstreamTransportConfig } from "@copilot-api/runtime/config"
 import { HTTPError } from "~/lib/http/error"
 import {
   createHttpErrorWithCause,

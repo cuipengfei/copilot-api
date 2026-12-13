@@ -4,11 +4,11 @@ import {
   clearSmartAgentCache,
   resolveInitiatorWithSmartAgent,
 } from "../src/lib/smart-agent"
-import { state } from "../src/lib/state"
+import { state } from "@copilot-api/runtime/state"
 import {
   shouldUseAgentMode,
   getSmartAgentDecision,
-} from "../src/services/github/get-copilot-usage"
+} from "@copilot-api/runtime/auth/github/get-copilot-usage"
 
 const originalGithubToken = state.githubToken
 

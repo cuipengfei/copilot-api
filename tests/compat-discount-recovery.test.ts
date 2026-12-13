@@ -15,10 +15,10 @@ import {
   registerFusionSelection,
   stopProbeScheduler,
   whenProbeSchedulerIdle,
-} from "~/lib/auto-session"
-import { createProbeCondition } from "~/lib/auto-probe-prompts"
-import { getConfig } from "~/lib/config/config-store"
-import { state } from "~/lib/state"
+} from "~/services/copilot/auto-session"
+import { createProbeCondition } from "~/services/copilot/auto-probe-prompts"
+import { getConfig } from "@copilot-api/runtime/config/config-store"
+import { state } from "@copilot-api/runtime/state"
 import type { ResponsesPayload } from "~/lib/types/responses"
 import { attachAutoSessionToken } from "~/services/copilot/auto-session-retry"
 import {
@@ -48,6 +48,7 @@ let server: Server<undefined>
 let sessionRejectionStatus: 400 | 401 = 400
 const requests: Array<CapturedRequest> = []
 const originalCopilotToken = state.copilotToken
+const originalCopilotApiUrl = state.copilotApiUrl
 const originalGithubToken = state.githubToken
 const originalModels = state.models
 const originalDiscovery = getConfig().autoDiscovery
@@ -61,6 +62,16 @@ beforeAll(() => {
     port: 0,
     async fetch(request) {
       const path = new URL(request.url).pathname
+      if (path === "/auto" || path === "/model/fusion") {
+        return Response.json(
+          {
+            error: {
+              message: "probe disabled in compat-discount-recovery test",
+            },
+          },
+          { status: 400 },
+        )
+      }
       const body: unknown = await request.json()
       requests.push({
         path,
@@ -116,6 +127,7 @@ beforeEach(() => {
   sessionRejectionStatus = 400
   getConfig().autoDiscovery = undefined
   state.copilotToken = AUTH_TOKEN
+  state.copilotApiUrl = server.url.origin
   state.githubToken = GITHUB_TOKEN
   state.models = {
     object: "list",
@@ -131,6 +143,7 @@ beforeEach(() => {
 afterEach(() => {
   invalidateAutoSession()
   state.copilotToken = originalCopilotToken
+  state.copilotApiUrl = originalCopilotApiUrl
   state.githubToken = originalGithubToken
   state.models = originalModels
   getConfig().autoDiscovery = originalDiscovery

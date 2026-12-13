@@ -1,15 +1,15 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 
-import type { State } from "../src/lib/state"
+import type { State } from "@copilot-api/runtime/state"
 
 import {
   copilotBaseUrl,
   copilotHeaders,
   copilotWebSocketHeaders,
   prepareForCompact,
-} from "../src/lib/providers/api-config"
-import { COMPACT_REQUEST } from "../src/lib/http/compact"
-import { state } from "../src/lib/state"
+} from "@copilot-api/runtime/providers/api-config"
+import { COMPACT_REQUEST } from "@copilot-api/runtime/http/compact"
+import { state } from "@copilot-api/runtime/state"
 
 const baseState = (): State => ({
   interactionId: "test-interaction-id",

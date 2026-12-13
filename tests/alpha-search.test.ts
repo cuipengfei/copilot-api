@@ -9,37 +9,12 @@ import {
 } from "bun:test"
 import { Hono } from "hono"
 
-import type { ResolvedProviderConfig } from "~/lib/config"
+import type { ResolvedProviderConfig } from "@copilot-api/runtime/config"
 import type { ResponsesPayload, ResponsesResult } from "~/lib/types/responses"
 import { supportsNativeDeepSeekAlphaSearch } from "~/services/providers/provider-proxy"
 import { traceIdMiddleware } from "~/lib/http/trace"
 import { requestEventsMiddleware } from "~/lib/http/request-events"
 import { requestContext } from "~/lib/http/request-context"
-
-import { state } from "~/lib/state"
-import { HTTPError } from "~/lib/http/error"
-import {
-  alphaSearchResponsesDependencies,
-  resetAlphaSearchState,
-} from "~/routes/alpha-search/alpha-search-responses"
-import {
-  providerAlphaSearchRouteDependencies,
-  providerAlphaSearchRoutes,
-} from "~/routes/provider/alpha-search/route"
-import { closeUsageStore, getTokenUsageEventsPage } from "~/lib/token-usage"
-import {
-  forwardCodexAlphaSearch,
-  resolveCodexAlphaSearchUrl,
-} from "~/services/codex/alpha-search"
-import {
-  forwardCodexModels,
-  getModels,
-  resolveCodexModelsUrl,
-} from "~/services/codex/get-models"
-import {
-  alphaSearchRouteDependencies,
-  alphaSearchRoutes,
-} from "~/routes/alpha-search/route"
 
 let codexProviderConfig: ResolvedProviderConfig | null = null
 let openrouterProviderConfig: ResolvedProviderConfig | null = null
@@ -47,6 +22,22 @@ let deepseekProviderConfig: ResolvedProviderConfig | null = null
 let googleProviderConfig: ResolvedProviderConfig | null = null
 let alphaSearchCodexPriorityEnabled = true
 let modelMappings: Record<string, string> = {}
+
+// Defer consumer loading so test-module mocks take effect before dependencies bind.
+const { state } = await import("@copilot-api/runtime/state")
+const { HTTPError } = await import("~/lib/http/error")
+const { closeUsageStore, getTokenUsageEventsPage } =
+  await import("~/lib/token-usage")
+const { forwardCodexAlphaSearch, resolveCodexAlphaSearchUrl } =
+  await import("~/services/codex/alpha-search")
+const { forwardCodexModels, getModels, resolveCodexModelsUrl } =
+  await import("~/services/codex/get-models")
+const { alphaSearchRouteDependencies, alphaSearchRoutes } =
+  await import("~/routes/alpha-search/route")
+const { alphaSearchResponsesDependencies, resetAlphaSearchState } =
+  await import("~/routes/alpha-search/alpha-search-responses")
+const { providerAlphaSearchRouteDependencies, providerAlphaSearchRoutes } =
+  await import("~/routes/provider/alpha-search/route")
 
 const DB_PATH_ENV = "COPILOT_API_SQLITE_DB_PATH"
 const originalDbPath = process.env[DB_PATH_ENV]

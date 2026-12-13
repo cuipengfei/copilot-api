@@ -615,6 +615,8 @@ describe("prefetchPremiumUsage", () => {
 describe("auxiliary pathname and hidden bindings", () => {
   test("isAuxiliaryPath identifies auxiliary paths", () => {
     for (const path of [
+      "/health",
+      "/health/",
       "/embeddings",
       "/embeddings/",
       "/v1/embeddings",
@@ -669,6 +671,7 @@ describe("auxiliary pathname and hidden bindings", () => {
     expect(registeredPaths.size).toBeGreaterThan(0)
 
     const expectedAuxiliary = new Set([
+      "/health",
       "/embeddings",
       "/v1/embeddings",
       "/decisions",
@@ -698,9 +701,11 @@ describe("auxiliary pathname and hidden bindings", () => {
       "/usage",
       "/token-usage",
       "/console",
+      "/admin/auth",
       "/admin/config",
       "/admin/providers",
       "/admin/logs",
+      "/admin/diagnostics",
       "/admin/status",
       "/admin/models",
       "/admin/usage",

@@ -14,7 +14,8 @@ import {
   serializeChatCompletionFailureLog,
 } from "~/lib/http/chat-completions-stream"
 import { requestContext } from "~/lib/http/request-context"
-import { resolveMappedModelTargets } from "~/lib/config"
+import { resolveMappedModelTargets } from "@copilot-api/runtime/config"
+import type { State } from "@copilot-api/runtime/state"
 import { recordChatCompletionFirstToken } from "~/lib/http/first-token"
 import {
   colorizeModel,
@@ -60,6 +61,7 @@ import {
   createChatCompletions,
   resolveChatCompletionsReasoningEffort,
 } from "~/services/copilot/create-chat-completions"
+import { resolveCopilotRequestRuntime } from "~/services/copilot/runtime"
 import {
   executeWithModelTargetFailover,
   withUpstreamResponseHeaders,
@@ -179,10 +181,13 @@ const buildChatCompletionLogContext = ({
   }
 }
 
-const logIncomingChatRequest = (payload: ChatCompletionsPayload): void => {
+const logIncomingChatRequest = (
+  payload: ChatCompletionsPayload,
+  runtime: State,
+): void => {
   const modelLabel =
     shouldUseColor() ? colorizeModel(payload.model) : payload.model
-  const effort = resolveChatCompletionsReasoningEffort(payload)
+  const effort = resolveChatCompletionsReasoningEffort(payload, runtime)
   const effortSource =
     payload.reasoning_effort !== undefined ? "request" : "config"
   consola.info(
@@ -426,6 +431,7 @@ async function handleCompletionForTarget(
     )
   }
 
+  const runtime = await resolveCopilotRequestRuntime(c.req.raw.signal)
   payload = prepareChatCompletionsPayload(payload)
 
   // not support subagent marker for now , set sessionId = getUUID(requestId)
@@ -434,7 +440,7 @@ async function handleCompletionForTarget(
 
   const sessionId = getUUID(requestId)
   logger.debug("Extracted session ID:", sessionId)
-  logIncomingChatRequest(payload)
+  logIncomingChatRequest(payload, runtime)
 
   const drainAbort = new AbortController()
   const upstreamSignal = AbortSignal.any([c.req.raw.signal, drainAbort.signal])

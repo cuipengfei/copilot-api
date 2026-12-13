@@ -3,26 +3,30 @@ import type { Context } from "hono"
 
 import { streamSSE, type SSEStreamingApi } from "hono/streaming"
 
-import type { CompactType } from "~/lib/http/compact"
-import type { SubagentMarker } from "~/lib/http/subagent"
-import type { Model } from "~/lib/types/models"
+import type { CompactType } from "@copilot-api/runtime/http/compact"
+import type { SubagentMarker } from "@copilot-api/runtime/http/subagent"
+import type { Model } from "@copilot-api/core/types/models"
+import type { State } from "@copilot-api/runtime/state"
 
 import {
   getChatCompletionFailure,
   guardChatCompletionsStream,
   type ChatCompletionFailure,
 } from "~/lib/http/chat-completions-stream"
-import { getRawProviderConfig } from "~/lib/config"
+import { getRawProviderConfig } from "@copilot-api/runtime/config"
 import { HTTPError } from "~/lib/http/error"
+import {
+  streamGeneratedMessages,
+  withoutMessagesSafeguards,
+} from "~/lib/http/messages-safeguards"
 import {
   recordAnthropicFirstToken,
   recordChatCompletionFirstToken,
   recordResponsesFirstToken,
 } from "~/lib/http/first-token"
-import { GITHUB_COPILOT_PROVIDER } from "~/lib/providers/github-copilot-provider"
+import { GITHUB_COPILOT_PROVIDER } from "@copilot-api/runtime/providers/github-copilot-provider"
 import {
   debugJson,
-  debugJsonTail,
   debugLazy,
   getAttachedPremiumInfo,
   writeStreamLog,
@@ -81,6 +85,7 @@ import { isCodexUserAgent } from "~/routes/models/codex-models"
 import { createChatCompletions as createCopilotChatCompletions } from "~/services/copilot/create-chat-completions"
 import { createMessages as createCopilotMessages } from "~/services/copilot/create-messages"
 import { createResponses as createCopilotResponses } from "~/services/copilot/create-responses"
+import { resolveCopilotRequestRuntime } from "~/services/copilot/runtime"
 import { peekResponsesStreamForFailover } from "~/services/upstream-failover"
 
 import {
@@ -343,6 +348,7 @@ const prepareOpenAIPayloadForMessages = (
   anthropicPayload: AnthropicMessagesPayload,
   selectedModel: Model | undefined,
   forwardStructuredOutput: boolean | undefined,
+  runtime: State,
 ): ChatCompletionsPayload => {
   assertStructuredOutputSupport(
     anthropicPayload,
@@ -362,7 +368,7 @@ const prepareOpenAIPayloadForMessages = (
   })
   applyCopilotContextCache(
     openAIPayload,
-    isCopilotGeminiModel(openAIPayload.model) ? "gemini" : "legacy",
+    isCopilotGeminiModel(openAIPayload.model, runtime) ? "gemini" : "legacy",
   )
   return openAIPayload
 }
@@ -525,7 +531,7 @@ const streamMessagesViaChat = (
   }
   applyForwardableResponseHeaders(c, options.sourceHeaders)
   const clientSignal = c.req?.raw?.signal
-  return streamSSE(c, async (stream) => {
+  return streamGeneratedMessages(c, async (stream) => {
     const session: MessagesChatStreamSession = {
       stream,
       logger: options.logger,
@@ -596,10 +602,12 @@ export const handleWithChatCompletions = async (
     forwardStructuredOutput,
     omitTrailingThinkingSignature,
   } = options
+  const runtime = await resolveCopilotRequestRuntime(c.req?.raw?.signal)
   const openAIPayload = prepareOpenAIPayloadForMessages(
     anthropicPayload,
     selectedModel,
     forwardStructuredOutput,
+    runtime,
   )
   debugJson(logger, "Translated OpenAI request payload:", openAIPayload)
 
@@ -770,7 +778,7 @@ const streamMessagesViaResponses = (
   options.logger.debug("Streaming response from Copilot (Responses API)")
   applyForwardableResponseHeaders(c, options.sourceHeaders)
   const clientSignal = c.req?.raw?.signal
-  return streamSSE(c, async (stream) => {
+  return streamGeneratedMessages(c, async (stream) => {
     const session: MessagesResponsesStreamSession = {
       stream,
       logger: options.logger,
@@ -1078,7 +1086,11 @@ export const handleWithMessagesApi = async (
   )
   prepareMessagesApiPayload(anthropicPayload, selectedModel)
 
-  debugJson(logger, "Translated Messages payload:", anthropicPayload)
+  debugJson(
+    logger,
+    "Translated Messages payload:",
+    withoutMessagesSafeguards(anthropicPayload),
+  )
 
   const response = await messagesApiFlowDependencies.createMessages(
     anthropicPayload,
@@ -1109,10 +1121,7 @@ export const handleWithMessagesApi = async (
     })
   }
 
-  debugJsonTail(logger, "Non-streaming Messages result:", {
-    value: response,
-    tailLength: 400,
-  })
+  debugJson(logger, "Non-streaming Messages result:", response)
   recordUsage({
     ...normalizeAnthropicUsage(response.usage),
     ...normalizeCopilotUsage(response.copilot_usage),

@@ -9,8 +9,8 @@ import {
   pairingSourceForProbe,
   PREWARM_PROMPT,
   TARGET_CODE_PROMPT,
-} from "../../../../src/lib/auto-probe-prompts.ts"
-import { openProbeHistory } from "../../../../src/lib/auto-probe-history.ts"
+} from "../../../../src/services/copilot/auto-probe-prompts.ts"
+import { openProbeHistory } from "../../../../src/services/copilot/auto-probe-history.ts"
 import { parseFusionSelection } from "../../../../src/services/copilot/get-fusion-selection.ts"
 import { createVarietyCases } from "./auto-variety-prompts.mjs"
 import {

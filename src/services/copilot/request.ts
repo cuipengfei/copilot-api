@@ -1,4 +1,4 @@
-import type { UpstreamTransportConfig } from "~/lib/config"
+import type { UpstreamTransportConfig } from "@copilot-api/runtime/config"
 
 import { retryAfterAutoSessionTokenRejection } from "~/services/copilot/auto-session-retry"
 import { retryAfterTlsCertificateVerificationFailure } from "~/services/tls-retry"

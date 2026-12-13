@@ -1,6 +1,6 @@
 import type { Context, Env } from "hono"
 
-import { resolveEffectiveProviderType } from "~/lib/config"
+import { resolveEffectiveProviderType } from "@copilot-api/runtime/config"
 import { createHandlerLogger } from "~/lib/logger"
 import { fromClaudeDiscoveryModelId } from "~/lib/catalog/claude-models"
 import { getProviderModelPdfSupport } from "~/lib/catalog/model-pdf-support"
@@ -33,7 +33,9 @@ export async function handleProviderCountTokensForProvider(
   normalizeSystemMessages(anthropicPayload)
   const modelId = anthropicPayload.model.trim()
 
-  const providerConfig = await resolveProviderConfig(provider)
+  const providerConfig = await resolveProviderConfig(provider, undefined, {
+    skipOAuthSession: true,
+  })
   if (!providerConfig) {
     return c.json(
       {

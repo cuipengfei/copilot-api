@@ -8,8 +8,9 @@ import {
   test,
 } from "bun:test"
 
-import * as autoSession from "../src/lib/auto-session"
-import * as config from "../src/lib/config"
+import * as tokens from "@copilot-api/runtime/auth/token"
+import * as autoSession from "~/services/copilot/auto-session"
+import * as config from "@copilot-api/runtime/config"
 import * as modelCache from "../src/services/copilot/models-cache"
 import * as vscodeEnv from "../src/services/vscode-env"
 
@@ -33,12 +34,12 @@ describe("runServer auto-session prewarm order", () => {
     })
     spyOn(config, "mergeConfigWithDefaults").mockImplementation(() => ({}))
 
-    await mock.module("../src/lib/providers/opencode", () => ({
+    await mock.module("@copilot-api/runtime/providers/opencode", () => ({
       getCachedOpencodeVersion: () => undefined,
       initOpencodeVersion: async () => {},
     }))
 
-    await mock.module("../src/lib/storage/paths", () => ({
+    await mock.module("@copilot-api/runtime/storage/paths", () => ({
       PATHS: {
         APP_DIR: "/tmp/copilot-api-test",
         CONFIG_PATH: "/tmp/copilot-api-test/config.json",
@@ -46,15 +47,10 @@ describe("runServer auto-session prewarm order", () => {
       ensurePaths: async () => {},
     }))
 
-    await mock.module("../src/lib/auth/token", () => ({
-      setupGitHubToken: async () => {},
-      setupCopilotToken: async () => {},
-      setupCodexToken: async () => {},
-      logUser: async () => {},
-      persistCodexCredentials: async () => {},
-      getCodexAccounts: () => [],
-      removeCodexAccount: async () => {},
-      selectCodexAccount: async () => {},
+    spyOn(tokens, "setupCopilotToken").mockResolvedValue(undefined)
+    spyOn(tokens, "logUser").mockResolvedValue(undefined)
+    await mock.module("~/services/copilot/get-models", () => ({
+      getModels: () => Promise.resolve({ object: "list", data: [] }),
     }))
 
     await mock.module("srvx", () => ({
@@ -95,7 +91,7 @@ describe("runServer auto-session prewarm order", () => {
       const startModule = (await import(
         `../src/start?test=${Date.now()}-${Math.random()}`
       )) as typeof import("../src/start")
-      const { state } = await import("../src/lib/state")
+      const { state } = await import("@copilot-api/runtime/state")
 
       const originalForceAgent = state.forceAgent
       // 预置为与本次 flag 相反：只有 runServer 真正赋值才会得到 flag

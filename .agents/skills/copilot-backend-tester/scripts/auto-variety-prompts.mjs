@@ -8,12 +8,12 @@ import {
   getProbeConditions,
   PREWARM_PROMPT,
   TARGET_CODE_PROMPT,
-} from "../../../../src/lib/auto-probe-prompts.ts"
+} from "../../../../src/services/copilot/auto-probe-prompts.ts"
 import {
   createHardPrompt,
   createSourceTaskPrompts,
   sampleHardSnippet,
-} from "../../../../src/lib/auto-probe-source-prompts.ts"
+} from "../../../../src/services/copilot/auto-probe-source-prompts.ts"
 
 const REPO_ROOT = resolve(import.meta.dirname, "../../../..")
 const DEFAULT_SOURCE_ROOT = resolve(REPO_ROOT, "src")
@@ -33,7 +33,7 @@ const DEFAULT_SOURCE_ROOT = resolve(REPO_ROOT, "src")
  * @property {string} prompt_sha256 prompt 的 SHA-256（hex），供跨轮追溯比对，不打印正文
  * @property {VarietySource=} source 仅 hard case 携带 100 行片段出处
  * @property {Array<VarietySource>=} sources 仅跨文件 task case 携带各完整文件出处
- * @property {import("../../../../src/lib/auto-probe-prompts.ts").ProbeCondition} condition 完整共享探测条件
+ * @property {import("../../../../src/services/copilot/auto-probe-prompts.ts").ProbeCondition} condition 完整共享探测条件
  */
 
 const HARD_TIERS = ["efficiency", "balance", "intelligence", "fast"]

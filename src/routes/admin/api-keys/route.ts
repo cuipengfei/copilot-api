@@ -9,24 +9,26 @@ import {
   removeConfiguredApiKey,
   upsertConfiguredApiKey,
   writeConfigToDisk,
-} from "~/lib/config"
+} from "@copilot-api/runtime/config"
+import { withConfigMutation } from "@copilot-api/runtime/config/config-mutation"
 import {
   isApiKeyActive,
   normalizeApiKeyRecord,
   normalizeApiKeyRecords,
   normalizeApiKeys,
-} from "~/lib/config/api-key-config"
-import { reloadServerConfig } from "~/lib/config/config-reload"
+} from "@copilot-api/runtime/config/api-key-config"
+import { reloadServerConfig } from "~/services/config-reload"
 import { forwardError } from "~/lib/http/error"
-import type { ApiKeyQuotaUsage, GatewayApiKeyConfig } from "~/lib/types/api-key"
+import type {
+  ServerKeysConfig,
+  ServerKeysConfigUpdate,
+} from "@copilot-api/core/types/admin"
+import type {
+  ApiKeyQuotaUsage,
+  GatewayApiKeyConfig,
+} from "@copilot-api/core/types/api-key"
 
-interface ServerKeysConfig {
-  apiKeys: Array<string>
-  adminApiKey: string
-  isolateApiKeyUsage?: boolean
-}
-
-const serverKeysUpdateSchema = z
+const serverKeysUpdateSchema: z.ZodType<ServerKeysConfigUpdate> = z
   .object({
     apiKeys: z.array(z.string()).optional(),
     adminApiKey: z.string().nullable().optional(),
@@ -125,12 +127,18 @@ apiKeyAdminRoutes.put("/", async (c) => {
   }
 
   try {
-    const existing = readManagedKeys()
-    if (
-      existing.some(
-        (entry) => entry.id !== record.id && entry.key === record.key,
-      )
-    ) {
+    const saved = await withConfigMutation(() => {
+      if (
+        readManagedKeys().some(
+          (entry) => entry.id !== record.id && entry.key === record.key,
+        )
+      ) {
+        return false
+      }
+      upsertConfiguredApiKey(record)
+      return true
+    })
+    if (!saved) {
       return c.json(
         {
           error: {
@@ -141,7 +149,6 @@ apiKeyAdminRoutes.put("/", async (c) => {
         400,
       )
     }
-    upsertConfiguredApiKey(record)
     await reloadServerConfig()
     return c.json(readManagedKeys())
   } catch (error) {
@@ -164,7 +171,7 @@ apiKeyAdminRoutes.delete("/:id", async (c) => {
   }
 
   try {
-    removeConfiguredApiKey(id)
+    await withConfigMutation(() => removeConfiguredApiKey(id))
     await reloadServerConfig()
     return c.json(readManagedKeys())
   } catch (error) {
@@ -211,32 +218,36 @@ apiKeyAdminRoutes.put("/server-keys", async (c) => {
   }
 
   try {
-    const editableConfig = readEditableConfigFromDisk()
-    const auth = { ...editableConfig.auth }
-    const update = parsed.data
+    await withConfigMutation(() => {
+      const editableConfig = readEditableConfigFromDisk()
+      const auth = { ...editableConfig.auth }
+      const update = parsed.data
 
-    if (update.isolateApiKeyUsage !== undefined) {
-      auth.isolateApiKeyUsage = update.isolateApiKeyUsage
-    }
-    if (update.apiKeys !== undefined) {
-      const existing = normalizeApiKeyRecords(auth.apiKeyConfigs)
-      auth.apiKeyConfigs = normalizeApiKeys(update.apiKeys).map(
-        (key) =>
-          existing.find((entry) => entry.key === key)
-          ?? normalizeApiKeyRecord(key),
-      )
-    }
-    if (update.adminApiKey !== undefined) {
-      const adminApiKey =
-        typeof update.adminApiKey === "string" ? update.adminApiKey.trim() : ""
-      if (adminApiKey) {
-        auth.adminApiKey = adminApiKey
-      } else {
-        delete auth.adminApiKey
+      if (update.isolateApiKeyUsage !== undefined) {
+        auth.isolateApiKeyUsage = update.isolateApiKeyUsage
       }
-    }
+      if (update.apiKeys !== undefined) {
+        const existing = normalizeApiKeyRecords(auth.apiKeyConfigs)
+        auth.apiKeyConfigs = normalizeApiKeys(update.apiKeys).map(
+          (key) =>
+            existing.find((entry) => entry.key === key)
+            ?? normalizeApiKeyRecord(key),
+        )
+      }
+      if (update.adminApiKey !== undefined) {
+        const adminApiKey =
+          typeof update.adminApiKey === "string" ?
+            update.adminApiKey.trim()
+          : ""
+        if (adminApiKey) {
+          auth.adminApiKey = adminApiKey
+        } else {
+          delete auth.adminApiKey
+        }
+      }
 
-    writeConfigToDisk({ ...editableConfig, auth })
+      writeConfigToDisk({ ...editableConfig, auth })
+    })
     await reloadServerConfig()
     return c.json(buildServerKeysConfig())
   } catch (error) {

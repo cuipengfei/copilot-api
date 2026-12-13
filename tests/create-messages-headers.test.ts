@@ -11,12 +11,15 @@ import type {
   AnthropicResponse,
 } from "~/lib/types/anthropic"
 
-import { COMPACT_REQUEST } from "~/lib/http/compact"
+import { COMPACT_REQUEST } from "@copilot-api/runtime/http/compact"
 import { HTTPError } from "~/lib/http/error"
-import { state } from "~/lib/state"
+import { state } from "@copilot-api/runtime/state"
 import { requestContext } from "~/lib/http/request-context"
-import { invalidateConfigCache, reloadConfig } from "~/lib/config/config-store"
-import { PATHS } from "~/lib/storage/paths"
+import {
+  invalidateConfigCache,
+  reloadConfig,
+} from "@copilot-api/runtime/config/config-store"
+import { PATHS } from "@copilot-api/runtime/storage/paths"
 import { isAsyncIterable } from "~/lib/utils"
 import { createMessages } from "~/services/copilot/create-messages"
 import { getVSCodeVersion } from "~/services/get-vscode-version"

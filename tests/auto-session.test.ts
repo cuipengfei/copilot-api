@@ -17,13 +17,13 @@ import {
   getProbeConditions,
   pairingSourceForProbe,
   type ProbeCondition,
-} from "../src/lib/auto-probe-prompts"
+} from "~/services/copilot/auto-probe-prompts"
 
-import { state } from "../src/lib/state"
+import { state } from "@copilot-api/runtime/state"
 import type { AutoSelectionResponse } from "../src/services/copilot/get-auto-selection"
-import { getConfig } from "../src/lib/config/config-store"
-import type { Model } from "../src/lib/types/models"
-import type * as AutoSession from "../src/lib/auto-session"
+import { getConfig } from "@copilot-api/runtime/config/config-store"
+import type { Model } from "@copilot-api/core/types/models"
+import type * as AutoSession from "~/services/copilot/auto-session"
 import consola from "consola"
 
 type AutoSessionModule = typeof AutoSession
@@ -195,7 +195,7 @@ const installProbeClock = (initialNow: number) => {
 const loadAutoSessionModule = async (): Promise<AutoSessionModule> => {
   // Static imports cannot reset the module-owned pairing table and scheduler.
   const module = (await import(
-    `../src/lib/auto-session?test=${Date.now()}-${Math.random()}`
+    `../src/services/copilot/auto-session?test=${Date.now()}-${Math.random()}`
   )) as AutoSessionModule
   modules.push(module)
   return module
@@ -902,11 +902,7 @@ describe("auto-session", () => {
           longTimers.push({ cb, delay: ms })
           return fake
         }
-        return realSetTimeout(
-          cb as Parameters<typeof setTimeout>[0],
-          ms,
-          ...rest,
-        )
+        return realSetTimeout(cb, ms, ...rest)
       }) as unknown as typeof setTimeout
       globalThis.clearTimeout = (handle: unknown) => {
         if (

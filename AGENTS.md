@@ -3,7 +3,7 @@
 
 GitHub Copilot API 反向代理，基于 **Hono**，对外暴露 OpenAI / Anthropic 兼容端点。
 
-This is a Bun/TypeScript API gateway project. API protocol contract types (OpenAI Chat Completions, OpenAI Responses, Anthropic Messages) live under `src/lib/types/`; tests are in `tests/` and follow the same feature names as the source modules they cover.
+这是 Bun/TypeScript API 网关项目。OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 等协议契约位于 `packages/core/src/types/`；Node 侧共享运行时位于 `packages/runtime/src/`。网关测试位于 `tests/`，按对应功能命名。
 
 ## 全局规则
 
@@ -11,7 +11,7 @@ This is a Bun/TypeScript API gateway project. API protocol contract types (OpenA
 - 默认中文回复。
 - 收到明确任务或 skill 指令时直接执行；只有确实缺少关键上下文时才提问。
 - 最小改动原则：新增或修改功能时，仅作满足当前需求的最小必要改动。
-- 运行时代码优先查看 `src/`；测试优先查看 `tests/`；多实例调遣之器（Sticky Router）藏于 `router/`；提案流程查看 `openspec/`。
+- 运行时代码优先查看 `src/` 与 `packages/runtime/src/`；协议与浏览器安全共享代码查看 `packages/core/src/`；测试优先查看 `tests/`；多实例调遣之器（Sticky Router）藏于 `router/`；提案流程查看 `openspec/`。
 - `.vendor/`、`.sisyphus/`、`.debates/`、`history/`、`experiments/` 默认不是主运行时逻辑，除非任务明确涉及。
 
 ## 快速参考
@@ -24,7 +24,7 @@ bun run build:web      # 构建 web 控制台静态产物
 bun run start:web      # 构建 web 控制台并启动生产服务
 bun run test           # 隔离环境测试（临时应用目录、内存 SQLite、--isolate）
 bun run test tests/foo.test.ts  # 隔离环境中的单文件测试
-bun run test:changed   # 隔离环境中运行受未提交改动影响的测试（gateway/desktop/plugin）
+bun run test:changed   # 隔离环境中运行受未提交改动影响的测试；packages/ 有改动时运行全量
 bun run test:full      # 隔离环境中运行全量测试（tests、desktop/tests、plugin）
 bun run test:isolated-env <script.ts>  # 隔离环境运行验证脚本（内存 SQLite + 临时 HOME/缓存/应用目录/日志）
 bun run test:isolated-env test --isolate --coverage <test-files>  # 隔离环境中测量变更代码覆盖率
@@ -75,7 +75,7 @@ pre-commit hook 只跑 `lint-staged`（仅暂存文件的 lint）。安装项目
 ## 安全
 
 - 禁止提交 token、本地凭据、生成的 secret。
-- 审查 auth、proxy、TLS、token refresh 变更时格外谨慎，尤其 `src/lib/`、`src/auth.ts`、`src/services/github/` 下的文件。
+- 审查 auth、proxy、TLS、token refresh 变更时格外谨慎，尤其 `src/lib/`、`src/auth.ts`、`packages/runtime/src/auth/github/` 下的文件。
 
 ## 测试覆盖要求
 
@@ -94,21 +94,23 @@ pre-commit hook 只跑 `lint-staged`（仅暂存文件的 lint）。安装项目
 - 主链路：`客户端兼容 API → OpenAI 中间格式（多数模型）→ GitHub Copilot API`
 - 例外：`-M` 时，Claude 模型绕过中间格式，直接走 Copilot 原生 `/v1/messages`；该分支上游校验更严格。
 - 路由通常双注册在 `/` 与 `/v1/`；新增公开端点时，先检查是否需要双前缀同时挂载。
-- 共享运行时状态的唯一真相源是 `src/lib/state.ts`；不要复制平行状态缓存。
+- 共享运行时状态的唯一真相源是 `packages/runtime/src/state.ts`；不要复制平行状态缓存。
 - 后端兼容补丁放 `src/services/copilot/*`；`handler.ts` 负责路由分发与翻译编排，不承载上游 workaround。
 
 ## 仓库布局
 
 | 目录 | 职责 |
 |:-----|:-----|
-| `src/` | 核心 server 与 route 代码 |
-| `src/lib/` | 共享工具（api-config、auth、token、smart-agent、state） |
-| `src/services/` | provider 集成（copilot、github、providers、telemetry） |
+| `src/` | 网关 CLI、server 与 route 代码 |
+| `src/lib/` | 网关编排与工具（auth、token metadata、smart-agent、SQLite） |
+| `src/services/` | provider 集成（copilot、providers、telemetry） |
 | `src/routes/` | HTTP 路由（messages、chat-completions、responses、models、provider 等） |
+| `packages/core/` | 私有 `@copilot-api/core` workspace：浏览器安全的协议类型、配置验证与客户端预设 |
+| `packages/runtime/` | 私有 `@copilot-api/runtime` workspace：网关与 Electron main 共享的 config、auth/OAuth、catalog、storage、HTTP 与状态 |
 | `tests/` | 测试，文件名与对应源模块同名 |
 | `router/` | 多实例 sticky-router（调度、dashboard） |
 | `pages/` | 静态 web 资源（如 usage-viewer 页面） |
-| `desktop/` | Electron 桌面 app，自带 source/assets/package，与主项目隔离 |
+| `desktop/` | Electron 桌面 workspace，自带 ESLint/TypeScript 配置；由根 bun.lock 管理并使用 isolated linking |
 | `plugin/` | 插件脚本，**被根 ESLint 配置排除**（lint 不覆盖） |
 | `docs/` | 文档与截图 |
 | `openspec/` | proposal / delta spec 工作流 |
@@ -119,6 +121,7 @@ pre-commit hook 只跑 `lint-staged`（仅暂存文件的 lint）。安装项目
 - 所有流式翻译都必须保证 `stream.close()` 能在清理路径中执行，通常通过 `try/finally` 保证。
 - `finish_reason: "tool_calls"` 是中间态，不是终态；不要在这里清空工具调用累加器。
 - 使用 `~` 别名导入 `src/` 下模块。
+- 跨 workspace 通过 `@copilot-api/core/*` 或 `@copilot-api/runtime/*` 导入；共享包内部使用相对路径，不依赖网关的 `~` 别名。
 - 默认使用 `consola` 或项目 logger helper；不要新增 `console.log` 风格日志。
 - 调试 Copilot 后端时，使用 `copilot-backend-tester` skill，并带 `X-Initiator: agent`。
 
@@ -142,7 +145,7 @@ pre-commit hook 只跑 `lint-staged`（仅暂存文件的 lint）。安装项目
 - `src/routes/provider/AGENTS.md` - `/:provider/v1/*` 代理路由、messages/models/count_tokens 分流
 - `src/services/AGENTS.md` - service 根层边界与目录职责
 - `src/services/copilot/AGENTS.md` - Copilot 上游调用、native messages 兼容、telemetry
-- `src/services/github/AGENTS.md` - GitHub auth、device flow、Copilot token、usage
+- `packages/runtime/src/auth/github/AGENTS.md` - GitHub auth、device flow、Copilot token、usage
 - `src/services/providers/AGENTS.md` - 多 provider 转发、header allowlist、response 清洗
 - `src/services/telemetry/AGENTS.md` - telemetry envelope、identity、fire-and-forget
 - `tests/AGENTS.md` - Bun 测试布局、mock 约定、fixtures、断言风格

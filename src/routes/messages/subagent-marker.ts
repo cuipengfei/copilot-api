@@ -1,4 +1,7 @@
-import { subagentMarkerPrefix, type SubagentMarker } from "~/lib/http/subagent"
+import {
+  subagentMarkerPrefix,
+  type SubagentMarker,
+} from "@copilot-api/runtime/http/subagent"
 
 import type { AnthropicMessagesPayload } from "~/lib/types/anthropic"
 

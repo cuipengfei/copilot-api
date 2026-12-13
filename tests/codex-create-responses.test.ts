@@ -2,7 +2,7 @@ import { afterEach, describe, expect, mock, test } from "bun:test"
 
 import { getAttachedResponseHeaders } from "../src/lib/response-headers"
 import { requestContext } from "~/lib/http/request-context"
-import { state } from "~/lib/state"
+import { state } from "@copilot-api/runtime/state"
 import { getModels } from "~/services/codex/get-models"
 import {
   buildCodexResponsesWebSocketPayload,
@@ -307,6 +307,7 @@ describe("codex api helpers", () => {
       "gpt-6.1-terra",
       "gpt-6.2-sol",
       "gpt-6.2-astra",
+      "gpt-6.3-astra",
       "codex-auto-review",
       "gpt-reserve",
     ])

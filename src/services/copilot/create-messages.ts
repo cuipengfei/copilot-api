@@ -1,6 +1,7 @@
 import consola from "consola"
 import { randomUUID } from "node:crypto"
-
+import { withoutMessagesSafeguards } from "~/lib/http/messages-safeguards"
+import type { State } from "@copilot-api/runtime/state"
 import type {
   AnthropicMessagesPayload,
   AnthropicResponse,
@@ -25,25 +26,30 @@ import {
   type CopilotResponseSuccessTelemetry,
 } from "~/services/copilot/response-success-telemetry"
 
-import { copilotBaseUrl } from "~/lib/providers/api-config"
-import { logCopilotRateLimits } from "~/lib/providers/copilot-rate-limit"
+import { copilotBaseUrl } from "@copilot-api/runtime/providers/api-config"
+import { logCopilotRateLimits } from "@copilot-api/runtime/providers/copilot-rate-limit"
 import { HTTPError } from "~/lib/http/error"
 import { attachPremiumInfo, getPremiumInfoFromHeaders } from "~/lib/logger"
 import { setPluginRequestActualModel } from "~/lib/http/request-context"
 import { attachResponseHeaders } from "~/lib/response-headers"
-import { state } from "~/lib/state"
 import {
   createMockRequestContext,
   extractUpstreamTelemetryHeaders,
 } from "~/services/telemetry/mock-values"
 import { createResponsesHttpEventStream } from "~/services/responses-http"
+import {
+  observeCopilotHttpQuota,
+  resolveCopilotRequestRuntime,
+} from "~/services/copilot/runtime"
 
 export type MessagesStream = ReturnType<typeof createResponsesHttpEventStream>
 export type CreateMessagesReturn = AnthropicResponse | MessagesStream
 
 export { getAnthropicEffortForModel }
+export { buildAnthropicBetaHeader } from "~/services/copilot/messages-compat"
 
 interface SendMessagesOptions {
+  runtime: State
   headers: Record<string, string>
   enhancedPayload: EnhancedMessagesPayload
   clientSignal?: AbortSignal
@@ -55,6 +61,7 @@ interface SendMessagesOptions {
 }
 
 const sendMessagesWithErrorTelemetry = async ({
+  runtime,
   headers,
   enhancedPayload,
   clientSignal,
@@ -66,7 +73,7 @@ const sendMessagesWithErrorTelemetry = async ({
 }: SendMessagesOptions): Promise<Response> => {
   try {
     return await sendWithSignatureRetry(
-      `${copilotBaseUrl(state)}/v1/messages`,
+      `${copilotBaseUrl(runtime)}/v1/messages`,
       {
         headers,
         enhancedPayload,
@@ -75,6 +82,7 @@ const sendMessagesWithErrorTelemetry = async ({
     )
   } catch (error) {
     if (error instanceof HTTPError) {
+      await observeCopilotHttpQuota(error.response, model)
       trackResponseError({
         model,
         apiType: "messages",
@@ -122,11 +130,12 @@ export const createMessages = async (
   anthropicBetaHeader: string | undefined,
   options: CreateMessagesOptions = {},
 ): Promise<CreateMessagesReturn> => {
-  if (!state.copilotToken) throw new Error("Copilot token not found")
+  const runtime = await resolveCopilotRequestRuntime(options.clientSignal)
+  if (!runtime.copilotToken) throw new Error("Copilot token not found")
   options.clientSignal?.throwIfAborted()
 
   const modelCallId = randomUUID()
-  const headers = await buildMessagesHeaders(payload, options)
+  const headers = await buildMessagesHeaders(payload, options, runtime)
 
   // Use the final upstream request ID for telemetry.
   const requestId = headers["X-Request-Id"] ?? headers["x-request-id"]
@@ -136,11 +145,12 @@ export const createMessages = async (
     requestId,
     model: payload.model,
     sessionId: options.sessionId,
+    runtime,
   })
   trackRequestSent({ context: telemetryContext, modelCallId })
 
   const { enhancedPayload, adaptiveThinkingEnabled, betaHeader } =
-    prepareMessagesRequest(payload, anthropicBetaHeader)
+    prepareMessagesRequest(payload, anthropicBetaHeader, runtime)
   if (betaHeader) {
     headers["anthropic-beta"] = betaHeader
   }
@@ -159,8 +169,11 @@ export const createMessages = async (
   setPluginRequestActualModel(payload.model)
 
   const result = await sendMessagesWithErrorTelemetry({
+    runtime,
     headers,
-    enhancedPayload,
+    enhancedPayload: withoutMessagesSafeguards(
+      enhancedPayload,
+    ) as EnhancedMessagesPayload,
     clientSignal: options.clientSignal,
     model: payload.model,
     start,

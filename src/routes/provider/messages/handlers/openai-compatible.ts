@@ -1,6 +1,6 @@
 import type { Context } from "hono"
 
-import { streamSSE, type SSEStreamingApi } from "hono/streaming"
+import type { SSEStreamingApi } from "hono/streaming"
 
 import type {
   AnthropicMessageDeltaEvent,
@@ -21,8 +21,11 @@ import {
   guardChatCompletionsStream,
   type ChatCompletionFailure,
 } from "~/lib/http/chat-completions-stream"
-import { type ModelConfig, type ResolvedProviderConfig } from "~/lib/config"
-import { getProviderModelConfig } from "~/lib/catalog/provider-model-catalog"
+import {
+  type ModelConfig,
+  type ResolvedProviderConfig,
+} from "@copilot-api/runtime/config"
+import { getProviderModelConfig } from "@copilot-api/runtime/catalog/provider-model-catalog"
 import {
   applyDashScopePreserveThinkingDefault,
   applyOpenAICompatibleContextCache,
@@ -30,6 +33,7 @@ import {
 } from "~/lib/providers/dashscope"
 import { HTTPError } from "~/lib/http/error"
 import { recordChatCompletionFirstToken } from "~/lib/http/first-token"
+import { streamGeneratedMessages } from "~/lib/http/messages-safeguards"
 import { debugJson, debugLazy } from "~/lib/logger"
 import { getProviderModelPdfSupport } from "~/lib/catalog/model-pdf-support"
 import {
@@ -164,8 +168,10 @@ export const handleOpenAICompatibleProviderMessages = async (
 
   if (isStreamingResponse) {
     return streamOpenAICompatibleProviderMessages({
+      baseUrl: providerConfig.baseUrl,
       c,
       modelConfig,
+      modelsDevProviderId: providerConfig.modelsDevProviderId,
       onFailureDrainTimeout: () => {
         drainAbort.abort(
           new Error("Failed stream usage drain deadline exceeded"),
@@ -183,8 +189,10 @@ export const handleOpenAICompatibleProviderMessages = async (
   const jsonBody = (await upstreamResponse.json()) as
     ChatCompletionResponse | ChatCompletionErrorResponse
   return respondOpenAICompatibleProviderMessagesJson(c, {
+    baseUrl: providerConfig.baseUrl,
     body: jsonBody,
     modelConfig,
+    modelsDevProviderId: providerConfig.modelsDevProviderId,
     payload,
     pricingCurrency: providerConfig.pricingCurrency,
     provider,
@@ -565,8 +573,10 @@ const pumpOpenAICompatibleMessagesStream = async (
 }
 
 export const streamOpenAICompatibleProviderMessages = ({
+  baseUrl,
   c,
   modelConfig,
+  modelsDevProviderId,
   onFailureDrainTimeout,
   omitTrailingThinkingSignature,
   payload,
@@ -575,8 +585,10 @@ export const streamOpenAICompatibleProviderMessages = ({
   upstreamResponse,
   usageEndpoint,
 }: {
+  baseUrl?: string
   c: Context
   modelConfig: ModelConfig | undefined
+  modelsDevProviderId?: string
   onFailureDrainTimeout?: () => void
   omitTrailingThinkingSignature?: boolean
   payload: AnthropicMessagesPayload
@@ -598,8 +610,9 @@ export const streamOpenAICompatibleProviderMessages = ({
     modelConfig,
     pricingCurrency,
     usageEndpoint,
+    { baseUrl, modelsDevProviderId },
   )
-  return streamSSE(c, (stream) =>
+  return streamGeneratedMessages(c, (stream) =>
     pumpOpenAICompatibleMessagesStream({
       failureDrainTimedOut: false,
       omitTrailingThinkingSignature,
@@ -621,11 +634,27 @@ export const streamOpenAICompatibleProviderMessages = ({
   )
 }
 
+export const parseOpenAICompatibleStreamChunk = (
+  data: string,
+): ChatCompletionChunk | null => {
+  try {
+    return JSON.parse(data) as ChatCompletionChunk
+  } catch (error) {
+    logger.error("provider.messages.openai_compatible.parse_chunk_error", {
+      data,
+      error,
+    })
+    return null
+  }
+}
+
 export const respondOpenAICompatibleProviderMessagesJson = (
   _c: Context,
   options: {
+    baseUrl?: string
     body: ChatCompletionResponse | ChatCompletionErrorResponse
     modelConfig: ModelConfig | undefined
+    modelsDevProviderId?: string
     payload: AnthropicMessagesPayload
     pricingCurrency: string | undefined
     provider: string
@@ -634,8 +663,10 @@ export const respondOpenAICompatibleProviderMessagesJson = (
   },
 ): Response => {
   const {
+    baseUrl,
     body,
     modelConfig,
+    modelsDevProviderId,
     payload,
     pricingCurrency,
     provider,
@@ -648,6 +679,7 @@ export const respondOpenAICompatibleProviderMessagesJson = (
     modelConfig,
     pricingCurrency,
     usageEndpoint,
+    { baseUrl, modelsDevProviderId },
   )
   recordUsage(
     normalizeOpenAIUsage(body.usage),

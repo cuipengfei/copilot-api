@@ -44,16 +44,18 @@ import {
   closeUsageStore,
   getUsageWorker,
   isUsageWorkerFailed,
+  usageRuntimeDependencies,
 } from "~/lib/token-usage/runtime"
 import { usageDatabaseOperations } from "~/lib/token-usage/operations"
 import {
   InlineUsageWorker,
+  UsageWorker,
   type UsageDatabaseHandlers,
 } from "~/lib/token-usage/worker-client"
 import type {
   PersistedTokenUsageEvent,
   TokenUsagePeriod,
-} from "~/lib/types/token-usage"
+} from "@copilot-api/core/types/token-usage"
 import {
   clearVideoUsageJobPollRow,
   initializeVideoUsageJobs,
@@ -97,6 +99,7 @@ function makeEvent(
     created_at_ms: createdAtMs,
     created_at_utc: new Date(createdAtMs).toISOString(),
     duration_ms: 1200,
+    safeguard_duration_ms: null,
     endpoint: "responses",
     first_token_ms: 200,
     input_tokens: 100,
@@ -173,6 +176,11 @@ describe("token usage db module", () => {
     expect(columns).toContain("request_id")
     expect(columns).toContain("upstream_request_id")
     expect(columns).toContain("upstream_credential")
+    expect(columns).toContain("root_session_id")
+    expect(
+      db.prepare("SELECT root_session_id FROM token_usage_events").get()
+        ?.root_session_id,
+    ).toBeNull()
     expect(
       db.prepare("SELECT upstream_credential FROM token_usage_events").get()
         ?.upstream_credential,
@@ -180,8 +188,13 @@ describe("token usage db module", () => {
     expect(
       readVideoUsageJob(db, "xai", "legacy")?.upstream_credential,
     ).toBeNull()
+    expect(readVideoUsageJob(db, "xai", "legacy")).toMatchObject({
+      oauth_account_id: null,
+      root_session_id: null,
+    })
     expect(columns).toContain("first_token_ms")
     expect(columns).toContain("duration_ms")
+    expect(columns).toContain("safeguard_duration_ms")
     expect(columns).toContain("request_outcome")
     expect(columns).toContain("user_agent")
   })
@@ -457,6 +470,7 @@ describe("token usage events-db and video-settlement db", () => {
     await writeTokenUsageTiming(
       {
         durationMs: 900,
+        safeguardDurationMs: null,
         firstTokenMs: 150,
         id: "req-timing",
         outcome: "completed",
@@ -904,6 +918,111 @@ describe("api-key-quota-runtime and retention lifecycle", () => {
       if (previousInline === undefined)
         Reflect.deleteProperty(process.env, "COPILOT_API_SQLITE_INLINE")
       else process.env.COPILOT_API_SQLITE_INLINE = previousInline
+    }
+  })
+
+  test("restarts a failed usage worker with crash-loop backoff and resets after healthy uptime", async () => {
+    const previousInline = process.env.COPILOT_API_SQLITE_INLINE
+    const previousNow = usageRuntimeDependencies.now
+    let now = 100_000
+    usageRuntimeDependencies.now = () => now
+
+    try {
+      process.env[DB_PATH_ENV] = ":memory:"
+      process.env.COPILOT_API_SQLITE_INLINE = "1"
+      await closeUsageStore()
+
+      const first = getUsageWorker()
+      expect(isUsageWorkerFailed()).toBe(false)
+
+      // First failure restarts immediately.
+      await first.terminate()
+      expect(isUsageWorkerFailed()).toBe(true)
+
+      now += 100
+      const second = getUsageWorker()
+      expect(second).not.toBe(first)
+      expect(isUsageWorkerFailed()).toBe(false)
+      expect(await second.execute("readQuotaBuckets", 0, 0)).toEqual([])
+
+      // Second rapid failure stays in 1s backoff window without respawning.
+      await second.terminate()
+      now += 500
+      expect(getUsageWorker()).toBe(second)
+      expect(isUsageWorkerFailed()).toBe(true)
+
+      // Once backoff elapses, a third worker spawns and backoff doubles to 2s.
+      now += 500
+      const third = getUsageWorker()
+      expect(third).not.toBe(second)
+      expect(isUsageWorkerFailed()).toBe(false)
+
+      await third.terminate()
+      now += 1_500
+      expect(getUsageWorker()).toBe(third)
+
+      now += 500
+      const fourth = getUsageWorker()
+      expect(fourth).not.toBe(third)
+
+      // After surviving past the 30s healthy window, backoff resets to 1s.
+      now += 35_000
+      await fourth.terminate()
+      const fifth = getUsageWorker()
+      expect(fifth).not.toBe(fourth)
+      expect(await fifth.execute("readQuotaBuckets", 0, 0)).toEqual([])
+
+      // Closing an already-failed worker cleans up cleanly without rejecting.
+      await fifth.terminate()
+      await closeUsageStore()
+      expect(isUsageWorkerFailed()).toBe(false)
+    } finally {
+      usageRuntimeDependencies.now = previousNow
+      await closeUsageStore()
+      if (previousInline === undefined)
+        Reflect.deleteProperty(process.env, "COPILOT_API_SQLITE_INLINE")
+      else process.env.COPILOT_API_SQLITE_INLINE = previousInline
+    }
+  })
+
+  test("normalizes Error and non-Error worker error events in UsageWorker", async () => {
+    const stringWorker = new UsageWorker(":memory:")
+    const errorWorker = new UsageWorker(":memory:")
+    try {
+      const stringEmitter = (
+        stringWorker as unknown as {
+          worker: { emit: (event: string, value: unknown) => boolean }
+        }
+      ).worker
+      stringEmitter.emit("error", "worker exploded")
+      expect(stringWorker.failed).toBe(true)
+      let stringErr: unknown
+      try {
+        await stringWorker.execute("flushApiKeyQuotas")
+      } catch (error) {
+        stringErr = error
+      }
+      expect(stringErr).toBeInstanceOf(Error)
+      expect((stringErr as Error).message).toBe("worker exploded")
+
+      const realError = new Error("native crash")
+      const errorEmitter = (
+        errorWorker as unknown as {
+          worker: { emit: (event: string, value: unknown) => boolean }
+        }
+      ).worker
+      errorEmitter.emit("error", realError)
+      expect(errorWorker.failed).toBe(true)
+      let caughtRealError: unknown
+      try {
+        await errorWorker.execute("flushApiKeyQuotas")
+      } catch (error) {
+        caughtRealError = error
+      }
+      expect(caughtRealError).toBe(realError)
+    } finally {
+      await stringWorker.terminate()
+      await errorWorker.terminate()
     }
   })
 })

@@ -9,7 +9,7 @@ import type {
   AnthropicStreamEventData,
 } from "~/lib/types/anthropic"
 
-import { type ModelConfig } from "~/lib/config"
+import { type ModelConfig } from "@copilot-api/runtime/config"
 import { recordAnthropicFirstToken } from "~/lib/http/first-token"
 import { debugJson } from "~/lib/logger"
 import {
@@ -29,16 +29,20 @@ import { logger } from "./log"
 import { createProviderMessagesUsageRecorder } from "./usage"
 
 export const streamProviderMessages = ({
+  baseUrl,
   c,
   modelConfig,
+  modelsDevProviderId,
   payload,
   pricingCurrency,
   provider,
   upstreamResponse,
   usageEndpoint,
 }: {
+  baseUrl?: string
   c: Context
   modelConfig: ModelConfig | undefined
+  modelsDevProviderId?: string
   payload: AnthropicMessagesPayload
   pricingCurrency: string | undefined
   provider: string
@@ -53,6 +57,7 @@ export const streamProviderMessages = ({
     modelConfig,
     pricingCurrency,
     usageEndpoint,
+    { baseUrl, modelsDevProviderId },
   )
   return streamSSE(c, async (stream) => {
     let usage: UsageTokens = {}
@@ -247,8 +252,10 @@ export const normalizeOpenRouterStreamEvents = (
 export const respondProviderMessagesJson = (
   _c: Context,
   options: {
+    baseUrl?: string
     body: AnthropicResponse
     modelConfig: ModelConfig | undefined
+    modelsDevProviderId?: string
     payload: AnthropicMessagesPayload
     pricingCurrency: string | undefined
     provider: string
@@ -257,8 +264,10 @@ export const respondProviderMessagesJson = (
   },
 ): Response => {
   const {
+    baseUrl,
     body,
     modelConfig,
+    modelsDevProviderId,
     payload,
     pricingCurrency,
     provider,
@@ -271,6 +280,7 @@ export const respondProviderMessagesJson = (
     modelConfig,
     pricingCurrency,
     usageEndpoint,
+    { baseUrl, modelsDevProviderId },
   )
   recordUsage(normalizeAnthropicUsage(body.usage))
 

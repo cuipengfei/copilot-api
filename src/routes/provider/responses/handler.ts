@@ -6,8 +6,9 @@ import { logCodexRateLimitsEvent } from "~/lib/providers/codex-rate-limit"
 import {
   type ModelConfig,
   type ProviderType,
+  type ResolvedProviderConfig,
   resolveProviderConfigForModel,
-} from "~/lib/config"
+} from "@copilot-api/runtime/config"
 import { HTTPError } from "~/lib/http/error"
 import { recordResponsesFirstToken } from "~/lib/http/first-token"
 import { createHandlerLogger, debugJson } from "~/lib/logger"
@@ -18,6 +19,10 @@ import {
   getAttachedResponseHeaders,
   jsonWithForwardedHeaders,
 } from "~/lib/response-headers"
+import {
+  observeProviderResponsesQuota,
+  setRequestUpstreamQuotaTarget,
+} from "~/lib/providers/upstream-quota-cooldown"
 import { requestContext } from "~/lib/http/request-context"
 import {
   readResponsesStreamEvent,
@@ -35,6 +40,7 @@ import {
 import { hasAnyToken } from "~/lib/token-usage/normalize"
 import { isResponsesStream } from "~/lib/utils"
 import { isCodexUserAgent } from "~/routes/models/codex-models"
+import { isOpencodeUserAgent } from "~/routes/models/opencode-models"
 import {
   applyDefaultReasoningSummary,
   applyResponsesApiContextManagement,
@@ -92,6 +98,7 @@ export async function handleProviderResponsesForProvider(
     provider,
   )
   if (taskTitleModel) payload.model = taskTitleModel
+  setRequestUpstreamQuotaTarget(payload.model, payload.service_tier)
   const publicModel = taskTitleModel ?? options.publicModel ?? payload.model
 
   debugJson(logger, "Responses request payload:", {
@@ -190,15 +197,23 @@ export async function handleProviderResponsesForProvider(
         new AbortController()
       : undefined
     const tier = payload.service_tier?.trim().toLowerCase()
+    const auth =
+      providerConfig.oauthAccountId ?
+        {
+          accountId: providerConfig.oauthAccountId,
+          accessToken: providerConfig.apiKey,
+        }
+      : undefined
     const planType =
       tier === "fast" || tier === "priority" ?
-        getCodexSubscriptionPlanType()
+        getCodexSubscriptionPlanType(auth)
       : undefined
     const upstreamResponse = await forwardCodexResponses(
       payload,
       c.req.raw.headers,
       providerConfig.baseUrl,
       {
+        auth,
         clientSignal:
           streamAbort ?
             AbortSignal.any([c.req.raw.signal, streamAbort.signal])
@@ -211,7 +226,7 @@ export async function handleProviderResponsesForProvider(
       payload,
       provider,
       modelConfig,
-      providerConfig.pricingCurrency,
+      providerConfig,
       planType,
     )
 
@@ -251,7 +266,7 @@ export async function handleProviderResponsesForProvider(
     payload,
     provider,
     modelConfig,
-    providerConfig.pricingCurrency,
+    providerConfig,
   )
 
   if (payload.stream) {
@@ -284,7 +299,8 @@ const shouldFallbackToMessages = (
     return true
   }
 
-  if (isCodexUserAgent(c.req.header("user-agent"))) {
+  const userAgent = c.req.header("user-agent")
+  if (isCodexUserAgent(userAgent) || isOpencodeUserAgent(userAgent)) {
     return !(modelId.startsWith("gpt") || modelId.startsWith("codex"))
   }
 
@@ -295,7 +311,10 @@ const createProviderResponsesUsageRecorder = (
   payload: ResponsesPayload,
   provider: string,
   modelConfig: ModelConfig | undefined,
-  pricingCurrency: string | undefined,
+  providerConfig: Pick<
+    ResolvedProviderConfig,
+    "baseUrl" | "modelsDevProviderId" | "pricingCurrency"
+  >,
   codexPlanType?: Promise<string | undefined>,
 ): ((
   usage: UsageTokens,
@@ -312,10 +331,12 @@ const createProviderResponsesUsageRecorder = (
     : undefined
 
   const options = {
+    baseUrl: providerConfig.baseUrl,
     endpoint: "responses" as const,
     model: payload.model,
+    modelsDevProviderId: providerConfig.modelsDevProviderId,
     pricing: modelConfig?.pricing,
-    pricingCurrency,
+    pricingCurrency: providerConfig.pricingCurrency,
     providerName: provider,
     serviceTier: payload.service_tier,
     sessionId,
@@ -504,4 +525,9 @@ const getResponsesStreamEventUsage = (
 }
 
 const getResponsesEvents = (response: Response): ResponsesStream =>
-  createResponsesSafeStream(createResponsesHttpEventStream(response))
+  createResponsesSafeStream(
+    observeProviderResponsesQuota(
+      createResponsesHttpEventStream(response),
+      response,
+    ),
+  )

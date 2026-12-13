@@ -2,15 +2,18 @@ import type {
   ChatCompletionsPayload,
   Message,
 } from "~/lib/types/chat-completions"
-import { state } from "~/lib/state"
+import { state, type State } from "@copilot-api/runtime/state"
 
 const GEMINI_MODEL_FAMILY = /^gemini(?:-|$)/iu
 const GEMINI_CACHE_MARKER_LIMIT = 4
 
 type CopilotContextCacheStrategy = "gemini" | "legacy"
 
-export const isCopilotGeminiModel = (modelId: string): boolean => {
-  const model = state.models?.data.find((model) => model.id === modelId)
+export const isCopilotGeminiModel = (
+  modelId: string,
+  runtime: State = state,
+): boolean => {
+  const model = runtime.models?.data.find((model) => model.id === modelId)
   return (
     model !== undefined && GEMINI_MODEL_FAMILY.test(model.capabilities.family)
   )

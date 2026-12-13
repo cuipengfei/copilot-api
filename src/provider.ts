@@ -1,6 +1,7 @@
 import { defineCommand } from "citty"
 
-import { saveProviderManagementConfig } from "./lib/config/provider-management"
+import { withConfigMutation } from "@copilot-api/runtime/config/config-mutation"
+import { saveProviderManagementConfig } from "@copilot-api/runtime/config/provider-management"
 
 function providerStateCommand(enabled: boolean) {
   return defineCommand({
@@ -14,11 +15,13 @@ function providerStateCommand(enabled: boolean) {
         description: "Provider name",
       },
     },
-    run({ args }) {
+    async run({ args }) {
       try {
-        saveProviderManagementConfig({
-          providers: { [args.name]: { enabled } },
-        })
+        await withConfigMutation(() =>
+          saveProviderManagementConfig({
+            providers: { [args.name]: { enabled } },
+          }),
+        )
         process.stdout.write(
           `Provider '${args.name}' ${enabled ? "enabled" : "disabled"}. Restart the running server to apply the change.\n`,
         )

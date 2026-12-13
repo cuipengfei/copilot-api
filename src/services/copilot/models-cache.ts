@@ -1,7 +1,8 @@
 import consola from "consola"
 
-import { state } from "~/lib/state"
+import { state } from "@copilot-api/runtime/state"
 import { getModels as getCopilotModels } from "~/services/copilot/get-models"
+import type { ModelsResponse } from "@copilot-api/core/types/models"
 
 // Periodically refresh models so long-running daemons pick up new SKUs.
 const MODELS_REFRESH_BASE_MS = 30 * 60 * 1000
@@ -28,20 +29,27 @@ export const stopModelsRefreshLoop = () => {
 type ModelsFetcher = typeof getCopilotModels
 
 const refreshModels = async (fetcher: ModelsFetcher, generation: number) => {
-  const prevIds = new Set(state.models?.data.map((m) => m.id) ?? [])
-  const models = await fetcher()
+  const models = filterCopilotModels(await fetcher())
   if (generation !== refreshGeneration) return
+  applyModels(models)
+}
 
-  state.models = {
+export function filterCopilotModels(models: ModelsResponse): ModelsResponse {
+  return {
     ...models,
     data: models.data.filter(
       (model) =>
-        model.capabilities.type === "decisions"
+        model.capabilities?.type === "decisions"
         || (model.policy?.state !== "disabled"
           && (model.model_picker_enabled
-            || model.capabilities.type === "embeddings")),
+            || model.capabilities?.type === "embeddings")),
     ),
   }
+}
+
+function applyModels(models: ModelsResponse): void {
+  const prevIds = new Set(state.models?.data.map((model) => model.id) ?? [])
+  state.models = models
   const nextIds = state.models.data.map((m) => m.id)
   const added = nextIds.filter((id) => !prevIds.has(id))
   if (added.length > 0) {
@@ -78,6 +86,7 @@ const scheduleModelsRefresh = (fetcher: ModelsFetcher, intervalMs: number) => {
 export async function cacheModels(
   fetcher: ModelsFetcher = getCopilotModels,
   intervalMs: number = MODELS_REFRESH_BASE_MS,
+  preparedModels?: ModelsResponse,
 ): Promise<void> {
   // A fresh population supersedes whatever the previous loop was doing. This
   // is the path a config reload takes when the GitHub token changes, so a
@@ -85,7 +94,8 @@ export async function cacheModels(
   // and overwrite state.models once it comes back.
   refreshGeneration++
   const generation = refreshGeneration
-  await refreshModels(fetcher, generation)
+  if (preparedModels) applyModels(preparedModels)
+  else await refreshModels(fetcher, generation)
   if (generation !== refreshGeneration) return
 
   scheduleModelsRefresh(fetcher, intervalMs)

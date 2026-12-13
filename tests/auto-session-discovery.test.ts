@@ -2,20 +2,20 @@ import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test"
 import {
   createProbeCondition,
   HARD_QUESTION,
-} from "../src/lib/auto-probe-prompts"
-import { sampleHardSnippet } from "../src/lib/auto-probe-source-prompts"
+} from "~/services/copilot/auto-probe-prompts"
+import { sampleHardSnippet } from "~/services/copilot/auto-probe-source-prompts"
 import consola from "consola"
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { setImmediate as nextTurn } from "node:timers/promises"
 
-import { state } from "../src/lib/state"
+import { state } from "@copilot-api/runtime/state"
 import type { AutoSelectionResponse } from "../src/services/copilot/get-auto-selection"
-import { getConfig } from "../src/lib/config/config-store"
+import { getConfig } from "@copilot-api/runtime/config/config-store"
 
-import type * as AutoSessionModule from "../src/lib/auto-session"
-import type { Model } from "../src/lib/types/models"
+import type * as AutoSessionModule from "~/services/copilot/auto-session"
+import type { Model } from "@copilot-api/core/types/models"
 
 const TIERS = ["efficiency", "balance", "intelligence", "fast"] as const
 
@@ -42,7 +42,7 @@ const modules: Array<typeof AutoSessionModule> = []
 // 带 query 的动态导入被 TS 视为 any，断言回模块类型以满足类型安全返回
 const loadAutoSessionModule = async (): Promise<typeof AutoSessionModule> => {
   const module = (await import(
-    `../src/lib/auto-session?test=${Date.now()}-${Math.random()}`
+    `../src/services/copilot/auto-session?test=${Date.now()}-${Math.random()}`
   )) as typeof AutoSessionModule
   modules.push(module)
   return module

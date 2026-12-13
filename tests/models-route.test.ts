@@ -12,13 +12,16 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 
-import type { ResolvedProviderConfig } from "~/lib/config"
+import type { ResolvedProviderConfig } from "@copilot-api/runtime/config"
 import { fromClaudeDiscoveryModelId } from "~/lib/catalog/claude-models"
 import { CODEX_MODEL_CATALOG_MAX_BYTES } from "~/lib/catalog/codex-model-catalog"
-import { installModelsDevCatalog } from "~/lib/catalog/models-dev-cache"
-import { PATHS } from "~/lib/storage/paths"
-import { defaultConfig, invalidateConfigCache } from "~/lib/config/config-store"
-import type { ModelsResponse } from "~/lib/types/models"
+import { installModelsDevCatalog } from "@copilot-api/runtime/catalog/models-dev-cache"
+import { PATHS } from "@copilot-api/runtime/storage/paths"
+import {
+  defaultConfig,
+  invalidateConfigCache,
+} from "@copilot-api/runtime/config/config-store"
+import type { ModelsResponse } from "@copilot-api/core/types/models"
 import type { CodexModelsResponse } from "~/lib/types/codex-models"
 import {
   isOpencodeUserAgent,
@@ -31,10 +34,10 @@ import {
   modelsDevCatalogFixture,
   modelsDevReleaseModelsFixture,
   modelsDevProviderCatalogFixture,
-} from "./fixtures/models-dev-catalog"
+} from "@copilot-api/runtime/testing/models-dev-catalog"
 
-const actualConfigModule = await import("~/lib/config")
-const actualTokenModule = await import("~/lib/auth/token")
+const actualConfigModule = await import("@copilot-api/runtime/config")
+const actualTokenModule = await import("@copilot-api/runtime/auth/token")
 
 let enabledProviders: Array<string> = []
 let providerConfigs: Record<
@@ -75,7 +78,7 @@ function enableCodexCatalog() {
   state.codexAccountId = "account-123"
 }
 
-await mock.module("~/lib/config", () => ({
+await mock.module("@copilot-api/runtime/config", () => ({
   ...actualConfigModule,
   getProviderConfig: (provider: string) => providerConfigs[provider] ?? null,
   getRawProviderConfig: (provider: string) => providerConfigs[provider] ?? null,
@@ -83,7 +86,7 @@ await mock.module("~/lib/config", () => ({
   listEnabledProviders: () => enabledProviders,
 }))
 
-await mock.module("~/lib/auth/token", () => ({
+await mock.module("@copilot-api/runtime/auth/token", () => ({
   ...actualTokenModule,
   setupCodexToken: () => {
     if (codexSetupError) return Promise.reject(codexSetupError)
@@ -91,14 +94,12 @@ await mock.module("~/lib/auth/token", () => ({
   },
 }))
 
-await mock.module("~/services/copilot/get-models", () => ({
-  getModels: () => Promise.resolve(rawModelsResponse as ModelsResponse),
-}))
-
-const { state } = await import("~/lib/state")
+// Dynamic imports prevent routes and fetchers from loading before config/token mocks.
+const { state } = await import("@copilot-api/runtime/state")
 const { googleRoutes } = await import("~/routes/google/route")
 const { modelRoutes } = await import("~/routes/models/route")
 const { providerModelRoutes } = await import("~/routes/provider/models/route")
+const { filterCopilotModels } = await import("~/services/copilot/models-cache")
 
 // Dev-side global state setup
 state.copilotToken = "test-token"
@@ -159,6 +160,9 @@ const bundledCodexModels = (bundledCodexCatalogJson as CodexModelsResponse)
 const bundledCodexSlugs = bundledCodexModels
   .toSorted((a, b) => a.priority - b.priority)
   .map((model) => model.slug)
+const bundledSlugsWithoutCodex = bundledCodexSlugs.filter(
+  (slug) => slug !== "gpt-6.3-astra",
+)
 const CODEX_CATALOG_ETAG = 'W/"catalog-1"'
 
 let codexCatalogModels: Array<Record<string, unknown>> =
@@ -350,6 +354,9 @@ interface ModelListResponse {
 
 // Helper to make request to the route
 async function getModelsResponse(): Promise<ModelListResponse> {
+  state.models = filterCopilotModels(
+    structuredClone(rawModelsResponse) as ModelsResponse,
+  )
   const req = new Request("http://localhost/")
   const res = await modelRoutes.fetch(req)
   return res.json() as Promise<ModelListResponse>
@@ -1982,7 +1989,7 @@ describe("model routes", () => {
       state.models = createCopilotModels(["claude-sonnet-4.6"])
       state.models.data[0].capabilities.supports.vision = false
       state.models.data[0].capabilities.limits.vision = {
-        supported_media_types: mediaTypes,
+        supported_media_types: [...mediaTypes],
       }
       providerConfigs["github-copilot"] = {
         ...createProviderConfig("github-copilot", "https://copilot.example"),
@@ -2271,7 +2278,9 @@ describe("model routes", () => {
       })
       const { data } = (await response.json()) as { data: Array<OpencodeModel> }
       expect(data[0].id).toBe(`dashscope/${modelId}`)
-      expect(data[0].variants.map((variant) => variant.id)).toEqual(efforts)
+      expect(data[0].variants.map((variant) => variant.id)).toEqual([
+        ...efforts,
+      ])
       expect(data[0].variants.at(-1)?.body).toEqual({
         reasoning: { effort: efforts.at(-1) },
       })
@@ -2727,7 +2736,11 @@ describe("model routes", () => {
     "omits a Codex alias only when its bare name maps to that same model: %j",
     async ({ source, target, expectedSlugs }) => {
       enableCodexCatalog()
-      if (target !== undefined) modelMappings[source] = target
+      if (target !== undefined) {
+        modelMappings[source] =
+          typeof target === "string" ? target : [...target]
+        setRouteConfig({ listedModelMappings: [source] })
+      }
       for (const fullCatalog of [false, true]) {
         const response = await createApp(false).request("/models", {
           headers: {
@@ -2737,7 +2750,9 @@ describe("model routes", () => {
         })
         expect(response.status).toBe(200)
         const body = (await response.json()) as CodexModelsResponse
-        expect(body.models.map((model) => model.slug)).toEqual(expectedSlugs)
+        expect(body.models.map((model) => model.slug)).toEqual([
+          ...expectedSlugs,
+        ])
         expect(body.models[0]).toMatchObject({
           display_name: "GPT Native",
           model_messages: { instructions_template: "Native instructions" },
@@ -3122,7 +3137,7 @@ describe("model routes", () => {
     expect(response.headers.get("etag")).toBeNull()
     const body = (await response.json()) as CodexModelsResponse
     expect(body.models.map((model) => model.slug)).toEqual([
-      ...bundledCodexSlugs,
+      ...bundledSlugsWithoutCodex,
       "claude-sonnet-4-6",
     ])
   })
@@ -3379,8 +3394,12 @@ describe("model routes", () => {
       )
       expect(body.data.map((model) => model.id)).toContain("codex/gpt-reserve")
       expect(body.data.map((model) => model.id)).toContain("codex/gpt-5.6-sol")
-      for (const name of ["Sol", "Astra"]) {
-        const id = `codex/gpt-6.2-${name.toLowerCase()}`
+      for (const [version, name] of [
+        ["6.2", "Sol"],
+        ["6.2", "Astra"],
+        ["6.3", "Astra"],
+      ]) {
+        const id = `codex/gpt-${version}-${name.toLowerCase()}`
         expect(body.data.find((model) => model.id === id)).toMatchObject({
           capabilities: {
             limits: {
@@ -3394,7 +3413,7 @@ describe("model routes", () => {
             },
           },
           id,
-          name: `GPT-6.2 ${name}`,
+          name: `GPT-${version} ${name}`,
         })
       }
       expect(
@@ -3667,7 +3686,7 @@ describe("model routes", () => {
       models: Array<Record<string, unknown> & { slug: string }>
     }
     expect(body.models.map((model) => model.slug)).toEqual([
-      ...bundledCodexSlugs,
+      ...bundledSlugsWithoutCodex,
       "gpt-responses-http",
       "gpt-responses-websocket",
     ])
@@ -3727,6 +3746,25 @@ describe("model routes", () => {
     })
   })
 
+  test("uses discovered Copilot capabilities for GPT-6.3 Astra without Codex", async () => {
+    const copilot = createCopilotModels(["gpt-6.3-astra"])
+    copilot.data[0].supported_endpoints = ["/responses"]
+    copilot.data[0].capabilities.supports.tool_calls = true
+    copilot.data[0].capabilities.limits.max_prompt_tokens = 120_000
+    state.models = copilot
+
+    const response = await createApp().request("/v1/models", {
+      headers: { "user-agent": "codex-cli/0.177.3" },
+    })
+    const body = (await response.json()) as CodexModelsResponse
+    expect(
+      body.models.find((model) => model.slug === "gpt-6.3-astra"),
+    ).toMatchObject({
+      context_window: 120_000,
+      service_tiers: [],
+    })
+  })
+
   test("uses model names for Copilot model descriptions", async () => {
     const copilotModels = createCopilotModels([
       "claude-sonnet-4.6",
@@ -3776,13 +3814,15 @@ describe("model routes", () => {
       (model) => model.slug === "claude-sonnet-4-6",
     )
     const template = bundledCodexModels.find(
-      (model) =>
-        model.visibility === "list" && model.supported_in_api !== false,
+      (model) => model.slug === "gpt-6.2-sol",
     )
     if (!template) {
       throw new Error("Bundled Codex catalog has no visible API model")
     }
     expect(body.models).toContainEqual(template)
+    expect(body.models.some((model) => model.slug === "gpt-6.3-astra")).toBe(
+      false,
+    )
     const gpt62Models = body.models.slice(0, 2)
     expect(gpt62Models.map((model) => model.slug)).toEqual([
       "gpt-6.2-sol",
@@ -3799,7 +3839,7 @@ describe("model routes", () => {
     }
     const gpt61Sol = body.models.find((model) => model.slug === "gpt-6.1-sol")
     expect(gpt61Sol).toMatchObject({
-      context_window: 272_000,
+      context_window: 500_000,
       default_reasoning_level: "low",
       input_modalities: ["text", "image"],
       max_context_window: 872_000,
@@ -4215,6 +4255,19 @@ describe("model routes", () => {
     expect(slugs).toContain("codex/gpt-6.1-terra")
     expect(slugs).toContain("claude-sonnet-4-6")
     expect(slugs).not.toContain("broken-model")
+    expect(slugs.slice(0, 2)).toEqual(["gpt-6.2-sol", "gpt-6.3-astra"])
+    expect(slugs).toContain("codex/gpt-6.3-astra")
+    const astra = body.models.find((model) => model.slug === "gpt-6.3-astra")
+    expect(astra).toMatchObject({
+      context_window: 272_000,
+      max_context_window: 872_000,
+      minimal_client_version: "0.177.0",
+      input_modalities: ["text", "image", "audio"],
+      additional_speed_tiers: ["fast"],
+    })
+    expect(
+      astra?.supported_reasoning_levels.map((level) => level.effort),
+    ).toEqual(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"])
   })
 
   test("defaults Codex models to max or the first supported reasoning effort", async () => {
@@ -4620,6 +4673,8 @@ describe("model routes", () => {
       "disabled-provider": "offline/model-a",
       "claude-sonnet-4-6": "opencode-go/hy3",
     }
+    setRouteConfig({ listedModelMappings: Object.keys(modelMappings) })
+    modelMappings["unlisted-sonnet"] = "claude-sonnet-4.6"
 
     const response = await createApp().request("/v1/models", {
       headers: { "user-agent": "opencode/2.0" },
@@ -4724,6 +4779,7 @@ describe("model routes", () => {
       "my-image": "github-copilot/gpt-image-2.5-flare",
       "missing-model": "unknown/model",
     }
+    setRouteConfig({ listedModelMappings: Object.keys(modelMappings) })
 
     const response = await createApp().request("/v1/models", {
       headers: { "user-agent": "claude-cli/2.1.258 (external, cli)" },
@@ -4818,6 +4874,13 @@ describe("model routes", () => {
       "team-image": "github-copilot/gpt-image-2.5-flare",
     }
 
+    for (const userAgent of ["curl/8.0", "DeepSeek-CLI/1.0"]) {
+      const ids = await getDiscoveredModelIds("/v1/models", userAgent)
+      expect(ids).toContain("claude-sonnet-4-6")
+      expect(ids).not.toContain("team-default")
+    }
+    setRouteConfig({ listedModelMappings: Object.keys(modelMappings) })
+
     const defaultRes = await createApp().request("/v1/models", {
       headers: { "user-agent": "curl/8.0" },
     })
@@ -4834,11 +4897,13 @@ describe("model routes", () => {
       "github-copilot/gpt-image-2.5-flare",
       "team-image",
     ])
+    expect(defaultBody.data[0]).not.toHaveProperty("is_model_mapping")
     expect(
       defaultBody.data.find((model) => model.id === "team-default"),
     ).toMatchObject({
       id: "team-default",
       display_name: "team-default",
+      is_model_mapping: true,
       name: "team-default",
       claude_model_id: "team-default[1m]",
       context_window: 200_000,
@@ -4948,6 +5013,14 @@ describe("model routes", () => {
       "gpt-native": "custom/qwen-plus",
     }
 
+    const defaultIds = await getDiscoveredModelIds(
+      "/v1/models",
+      "codex-tui/0.166.0",
+    )
+    expect(defaultIds).toContain("gpt-native")
+    expect(defaultIds).not.toContain("my-review")
+    setRouteConfig({ listedModelMappings: Object.keys(modelMappings) })
+
     const response = await createApp(false).request(
       "/models?client_version=0.166.0",
       {
@@ -5015,6 +5088,7 @@ describe("model routes", () => {
       },
     }
     modelMappings = { "only-when-codex-enabled": "codex/gpt-5.4" }
+    setRouteConfig({ listedModelMappings: Object.keys(modelMappings) })
     const disabledRes = await createApp(false).request(
       "/models?client_version=0.166.0",
       {
@@ -5090,6 +5164,8 @@ describe("model routes", () => {
       "team-hidden": "gpt-hidden",
       "team-missing": "unknown/model",
     }
+    setRouteConfig({ listedModelMappings: Object.keys(modelMappings) })
+    modelMappings["team-internal"] = "claude-sonnet-4.6"
 
     const app = new Hono().route("/v1beta/models", googleRoutes)
     const response = await app.request("/v1beta/models")
@@ -5154,6 +5230,7 @@ describe("model routes", () => {
         " untrimmed ": "model-a",
         "empty-target": ["", "   "],
       },
+      includeUnlistedModelMappings: true,
     })
 
     expect(result.addedIds).toEqual(["multi-target"])
@@ -5307,7 +5384,7 @@ describe("GET /models - conditional fields", () => {
 })
 
 describe("GET /models - all models parsed correctly", () => {
-  test("returns picker-enabled and embedding models unless policy-disabled", async () => {
+  test("keeps decisions models and filters picker-enabled and embedding models by policy", async () => {
     const response = await getModelsResponse()
 
     const expectedCount = (
@@ -5318,9 +5395,10 @@ describe("GET /models - all models parsed correctly", () => {
       }>
     ).filter(
       (model) =>
-        model.policy?.state !== "disabled"
-        && (model.model_picker_enabled
-          || model.capabilities?.type === "embeddings"),
+        model.capabilities?.type === "decisions"
+        || (model.policy?.state !== "disabled"
+          && (model.model_picker_enabled
+            || model.capabilities?.type === "embeddings")),
     ).length
     expect(response.data.length).toBe(expectedCount)
   })

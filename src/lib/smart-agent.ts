@@ -1,9 +1,22 @@
 import consola from "consola"
 
-import { state } from "~/lib/state"
-import type { SmartAgentDecision } from "~/lib/types/copilot-rate-limit"
-import { getSmartAgentDecision } from "~/services/github/get-copilot-usage"
+import { state, type State } from "@copilot-api/runtime/state"
+import type { SmartAgentDecision } from "@copilot-api/core/types/copilot-rate-limit"
+import { getSmartAgentDecision } from "@copilot-api/runtime/auth/github/get-copilot-usage"
 
+interface SmartAgentCacheEntry {
+  decision: SmartAgentDecision | null
+  timestamp: number
+}
+
+const smartAgentCache = new Map<string, SmartAgentCacheEntry>()
+let stateCacheMirror:
+  | {
+      githubToken: string | undefined
+      decision: SmartAgentDecision | null | undefined
+      timestamp: number | undefined
+    }
+  | undefined
 let lastQuotaLogTime = 0
 
 export function resetQuotaLogThrottle(): void {
@@ -28,6 +41,7 @@ function updateSmartAgentCache(
 ): void {
   state.smartAgentDecision = decision
   state.smartAgentCacheTimestamp = timestamp
+  stateCacheMirror = { githubToken: state.githubToken, decision, timestamp }
 }
 
 /**
@@ -35,6 +49,7 @@ function updateSmartAgentCache(
  * Useful for testing or when forcing a fresh decision.
  */
 export function clearSmartAgentCache(): void {
+  smartAgentCache.clear()
   updateSmartAgentCache(null, 0)
 }
 
@@ -47,6 +62,57 @@ function getUtcDateKey(date: Date): string {
   return date.toISOString().slice(0, 10)
 }
 
+function readCacheEntry(
+  key: string,
+  githubToken: string | undefined,
+): SmartAgentCacheEntry | undefined {
+  // Existing callers can seed the startup account directly in state.
+  if (
+    githubToken === state.githubToken
+    && (!stateCacheMirror
+      || state.smartAgentDecision !== stateCacheMirror.decision
+      || state.smartAgentCacheTimestamp !== stateCacheMirror.timestamp)
+  ) {
+    const entry = {
+      decision: state.smartAgentDecision ?? null,
+      timestamp: state.smartAgentCacheTimestamp ?? 0,
+    }
+    smartAgentCache.set(key, entry)
+    stateCacheMirror = {
+      githubToken,
+      decision: state.smartAgentDecision,
+      timestamp: state.smartAgentCacheTimestamp,
+    }
+    return entry
+  }
+  const entry = smartAgentCache.get(key)
+  if (
+    githubToken === state.githubToken
+    && stateCacheMirror?.githubToken !== githubToken
+  ) {
+    updateSmartAgentCache(entry?.decision ?? null, entry?.timestamp ?? 0)
+  }
+  return entry
+}
+
+function writeCacheEntry(
+  key: string,
+  githubToken: string | undefined,
+  entry: SmartAgentCacheEntry,
+): void {
+  smartAgentCache.set(key, entry)
+  if (githubToken === state.githubToken) {
+    updateSmartAgentCache(entry.decision, entry.timestamp)
+  }
+}
+
+function clearCacheEntry(key: string, githubToken: string | undefined): void {
+  smartAgentCache.delete(key)
+  if (githubToken === state.githubToken) {
+    updateSmartAgentCache(null, 0)
+  }
+}
+
 /**
  * Reset stale forceAgent state across UTC day boundaries.
  *
@@ -57,20 +123,23 @@ function getUtcDateKey(date: Date): string {
  * against today's (smaller) `expected` and indefinitely maintaining protection.
  */
 function resetStaleHysteresisIfCrossDay(
-  cacheTimestamp: number,
+  key: string,
+  githubToken: string | undefined,
+  entry: SmartAgentCacheEntry | undefined,
   currentDate: Date,
-): void {
+): SmartAgentCacheEntry | undefined {
   if (
-    !state.smartAgentDecision?.forceAgent
-    || cacheTimestamp <= 0
-    || getUtcDateKey(new Date(cacheTimestamp)) === getUtcDateKey(currentDate)
+    !entry?.decision?.forceAgent
+    || entry.timestamp <= 0
+    || getUtcDateKey(new Date(entry.timestamp)) === getUtcDateKey(currentDate)
   ) {
-    return
+    return entry
   }
   consola.info(
     "[quota] Smart agent: cross-day (UTC) detected, clearing stale hysteresis state",
   )
-  updateSmartAgentCache(null, 0)
+  clearCacheEntry(key, githubToken)
+  return undefined
 }
 
 /**
@@ -84,32 +153,39 @@ function resetStaleHysteresisIfCrossDay(
  */
 async function getDecisionWithSmartCache(
   now?: Date,
+  runtime: State = state,
 ): Promise<SmartAgentDecision> {
   const currentDate = now ?? new Date()
   const currentTime = currentDate.getTime()
-  const cacheTimestamp = state.smartAgentCacheTimestamp ?? 0
+  const githubToken = runtime.githubToken
+  const cacheKey = githubToken ?? ""
 
-  resetStaleHysteresisIfCrossDay(cacheTimestamp, currentDate)
+  const cachedEntry = resetStaleHysteresisIfCrossDay(
+    cacheKey,
+    githubToken,
+    readCacheEntry(cacheKey, githubToken),
+    currentDate,
+  )
 
   // Only use cache if:
   // 1. Cache exists
   // 2. Cache is not expired
   // 3. Cached decision was forceAgent=true (over budget)
   if (
-    state.smartAgentDecision
-    && currentTime - cacheTimestamp < CACHE_TTL_MS
-    && state.smartAgentDecision.forceAgent
+    cachedEntry?.decision?.forceAgent
+    && currentTime - cachedEntry.timestamp < CACHE_TTL_MS
   ) {
-    return state.smartAgentDecision
+    return cachedEntry.decision
   }
 
-  const decision = await getSmartAgentDecision(now)
+  const decision = await getSmartAgentDecision(now, githubToken)
+  const previousDecision = readCacheEntry(cacheKey, githubToken)?.decision
 
   // Hysteresis: 如果之前在保护中，退出需要更大的 margin
   if (
     !decision.forceAgent
-    && state.smartAgentDecision?.forceAgent
-    && state.smartAgentDecision.reason !== "error"
+    && previousDecision?.forceAgent
+    && previousDecision.reason !== "error"
     && decision.remaining !== undefined
     && decision.expected !== undefined
     && decision.idealDaily !== undefined
@@ -125,7 +201,10 @@ async function getDecisionWithSmartCache(
         forceAgent: true,
         reason: "hysteresis",
       }
-      updateSmartAgentCache(hysteresisDecision, currentTime)
+      writeCacheEntry(cacheKey, githubToken, {
+        decision: hysteresisDecision,
+        timestamp: currentTime,
+      })
       return hysteresisDecision
     }
     // remaining 足够多，真正退出保护
@@ -135,9 +214,9 @@ async function getDecisionWithSmartCache(
   }
 
   if (decision.forceAgent) {
-    updateSmartAgentCache(decision, currentTime)
+    writeCacheEntry(cacheKey, githubToken, { decision, timestamp: currentTime })
   } else {
-    updateSmartAgentCache(null, 0)
+    clearCacheEntry(cacheKey, githubToken)
   }
 
   return decision
@@ -156,18 +235,20 @@ async function getDecisionWithSmartCache(
  *
  * @param defaultInitiator - The initiator to use when not forcing agent or on budget
  * @param now - Optional Date for testing (defaults to current time)
+ * @param runtime - Runtime state for the account (defaults to the global state)
  * @returns The resolved initiator and optional decision details
  */
 export async function resolveInitiatorWithSmartAgent(
   defaultInitiator: "agent" | "user",
   now?: Date,
+  runtime: State = state,
 ): Promise<ResolveInitiatorResult> {
   // When forceAgent is false, skip API call entirely
-  if (!state.forceAgent) {
+  if (!runtime.forceAgent) {
     return { initiator: defaultInitiator }
   }
 
-  const decision = await getDecisionWithSmartCache(now)
+  const decision = await getDecisionWithSmartCache(now, runtime)
 
   if (decision.forceAgent) {
     // Over budget or API failure: force agent mode
@@ -203,4 +284,4 @@ export async function resolveInitiatorWithSmartAgent(
   return { initiator: defaultInitiator, decision }
 }
 
-export { type SmartAgentDecision } from "~/lib/types/copilot-rate-limit"
+export { type SmartAgentDecision } from "@copilot-api/core/types/copilot-rate-limit"

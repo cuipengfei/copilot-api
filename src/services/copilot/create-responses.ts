@@ -1,10 +1,14 @@
 import consola from "consola"
 import { createHash, randomUUID } from "node:crypto"
 
-import type { SubagentMarker } from "~/lib/http/subagent"
-import type { ResponsesStreamChunk } from "~/lib/http/responses-stream-event"
+import type { SubagentMarker } from "@copilot-api/runtime/http/subagent"
+import {
+  readResponsesStreamEvent,
+  type ResponsesStreamChunk,
+} from "~/lib/http/responses-stream-event"
 import type {
   CreateResponsesReturn,
+  ResponseInputItem,
   ResponsesPayload,
   ResponsesResult,
   ResponsesStream,
@@ -20,25 +24,35 @@ import {
   copilotWebSocketHeaders,
   prepareForCompact,
   prepareInteractionHeaders,
-} from "~/lib/providers/api-config"
-import { logAutoSessionSelection } from "~/lib/auto-session"
-import { COMPACT_REQUEST, type CompactType } from "~/lib/http/compact"
+} from "@copilot-api/runtime/providers/api-config"
+import { logAutoSessionSelection } from "~/services/copilot/auto-session"
+import {
+  COMPACT_REQUEST,
+  type CompactType,
+} from "@copilot-api/runtime/http/compact"
 import {
   getUpstreamTransportConfig,
   isOutputEncryptedContentDisabled,
-} from "~/lib/config"
-import { getClientVersions } from "~/lib/config/config-store"
+} from "@copilot-api/runtime/config"
+import { getClientVersions } from "@copilot-api/runtime/config/config-store"
 import {
   logCopilotQuotaSnapshots,
   logCopilotRateLimits,
-} from "~/lib/providers/copilot-rate-limit"
+} from "@copilot-api/runtime/providers/copilot-rate-limit"
 import { HTTPError } from "~/lib/http/error"
 import { attachPremiumInfo, getPremiumInfoFromHeaders } from "~/lib/logger"
 import { getResponsesContinuationSession } from "~/lib/responses-continuation"
 import { setPluginRequestActualModel } from "~/lib/http/request-context"
 import { attachResponseHeaders } from "~/lib/response-headers"
 import { resolveInitiatorWithSmartAgent } from "~/lib/smart-agent"
-import { state } from "~/lib/state"
+import { hasTerminalCompactionTrigger } from "~/lib/utils"
+import { state, type State } from "@copilot-api/runtime/state"
+import {
+  getCopilotQuotaCredential,
+  observeCopilotHttpQuota,
+  resolveCopilotRequestRuntime,
+} from "~/services/copilot/runtime"
+import { observeResponsesQuota } from "~/lib/providers/upstream-quota-cooldown"
 import {
   createMockRequestContext,
   extractUpstreamTelemetryHeaders,
@@ -82,6 +96,14 @@ const COPILOT_RESPONSES_MIN_OUTPUT_TOKENS = 16
 // with invalid_request_body, which Codex retries with the same input.
 const COPILOT_IMAGE_LIMIT_ERROR = /^Exceeded maximum number of images \(\d+\)/u
 
+// Copilot rejects replayed item IDs and encrypted_content about a month after
+// issuing them, or when another account issued them, and clients resend the
+// same history on every retry.
+const COPILOT_REJECTED_INPUT_ITEM_ERROR =
+  /^input item (?:ID )?does not belong to this connection/u
+// These items exist only as Copilot ciphertext.
+const COPILOT_CIPHERTEXT_INPUT_ITEM_TYPES = new Set(["reasoning", "compaction"])
+
 const normalizeCopilotErrorCode = (
   code: string | null,
   message: string,
@@ -116,20 +138,21 @@ export const createResponses = async (
     allowCompactionHttpFallback,
   }: ResponsesRequestOptions,
 ): Promise<CreateResponsesReturn> => {
-  if (!state.copilotToken) throw new Error("Copilot token not found")
+  const runtime = await resolveCopilotRequestRuntime(clientSignal)
+  if (!runtime.copilotToken) throw new Error("Copilot token not found")
   clientSignal?.throwIfAborted()
 
   const modelCallId = randomUUID()
 
   // Determine X-Initiator value
   const { initiator: effectiveInitiator } =
-    await resolveInitiatorWithSmartAgent(initiator)
+    await resolveInitiatorWithSmartAgent(initiator, undefined, runtime)
 
   // Capture baseUrl alongside the auth headers so fallback never pairs an old
   // token with a refreshed host.
-  const baseUrl = copilotBaseUrl(state)
+  const baseUrl = copilotBaseUrl(runtime)
   const headers: Record<string, string> = {
-    ...copilotHeaders(state, requestedRequestId, vision),
+    ...copilotHeaders(runtime, requestedRequestId, vision),
     "x-initiator": effectiveInitiator,
   }
 
@@ -145,6 +168,7 @@ export const createResponses = async (
     requestId,
     model: payload.model,
     sessionId,
+    runtime,
   })
   trackRequestSent({ context: telemetryContext, modelCallId })
 
@@ -154,6 +178,10 @@ export const createResponses = async (
 
   const effectiveTransport =
     compactType === COMPACT_REQUEST ? "http" : transport
+  // Only an explicit compaction can replace the discarded state with a new summary.
+  const isCompaction =
+    compactType === COMPACT_REQUEST
+    || hasTerminalCompactionTrigger(upstreamPayload)
 
   setPluginRequestActualModel(payload.model)
   if (payload.stream === true && effectiveTransport === "websocket") {
@@ -163,43 +191,61 @@ export const createResponses = async (
       endpoint: "/responses",
       transport: "websocket",
     })
-    const websocketRequest = prepareResponsesWebSocketRequest(
-      upstreamPayload,
-      headers,
-      {
-        baseUrl,
-        requestId,
-        subagentMarker,
-      },
-    )
     // A client-supplied parent may refer to history only the socket can see.
     const canFallBack =
       allowCompactionHttpFallback
       && upstreamPayload.previous_response_id == null
-    const stream = createPooledResponsesWebSocketStream(
-      websocketRequest,
-      clientSignal,
-      getResponsesContinuationSession(),
-      canFallBack ?
-        () =>
-          streamOversizedCompactionOverHttp(
-            baseUrl,
-            upstreamPayload,
-            headers,
-            clientSignal,
-          )
-      : undefined,
-    )
-    return stream
+    const continuationSession = getResponsesContinuationSession()
+    const createStream = (streamPayload: ResponsesPayload) =>
+      createPooledResponsesWebSocketStream(
+        prepareResponsesWebSocketRequest(streamPayload, headers, {
+          baseUrl,
+          copilotToken: runtime.copilotToken,
+          requestId,
+          subagentMarker,
+        }),
+        clientSignal,
+        continuationSession,
+        canFallBack ?
+          () =>
+            streamOversizedCompactionOverHttp(
+              baseUrl,
+              streamPayload,
+              headers,
+              clientSignal,
+            )
+        : undefined,
+      )
+    const source = createStream(upstreamPayload)
+    const stream =
+      isCompaction ?
+        retryRejectedInputItemState(
+          source,
+          () => {
+            const retryPayload = omitCopilotInputItemState(upstreamPayload)
+            return retryPayload && createStream(retryPayload)
+          },
+          clientSignal,
+        )
+      : source
+    const credential = await getCopilotQuotaCredential(payload.model)
+    return credential ? observeResponsesQuota(stream, credential) : stream
   }
 
-  return await createHttpResponses(baseUrl, upstreamPayload, headers, {
-    modelCallId,
-    start,
-    telemetryContext,
-    clientSignal,
-    reasoningReplayIdentity,
-  })
+  return await createHttpResponses(
+    baseUrl,
+    upstreamPayload,
+    headers,
+    {
+      modelCallId,
+      start,
+      telemetryContext,
+      clientSignal,
+      reasoningReplayIdentity,
+      runtime,
+    },
+    isCompaction,
+  )
 }
 
 const normalizeResponsesUpstreamPayload = (
@@ -221,6 +267,101 @@ const normalizeResponsesUpstreamPayload = (
     }
   }
   return upstreamPayload
+}
+
+// Keeps the visible history, so the rest of the conversation still applies.
+const omitCopilotInputItemState = (
+  payload: ResponsesPayload,
+): ResponsesPayload | undefined => {
+  if (!Array.isArray(payload.input)) return undefined
+
+  let changed = false
+  const input: Array<ResponseInputItem> = []
+  for (const item of payload.input) {
+    if (
+      typeof item.type === "string"
+      && COPILOT_CIPHERTEXT_INPUT_ITEM_TYPES.has(item.type)
+    ) {
+      changed = true
+      continue
+    }
+    if (
+      !Object.hasOwn(item, "id")
+      && !Object.hasOwn(item, "encrypted_content")
+    ) {
+      input.push(item)
+      continue
+    }
+
+    const stripped: Record<string, unknown> = { ...item }
+    delete stripped.id
+    delete stripped.encrypted_content
+    input.push(stripped)
+    changed = true
+  }
+
+  return changed ? { ...payload, input } : undefined
+}
+
+const isRejectedInputItemMessage = (message: unknown): boolean =>
+  typeof message === "string" && COPILOT_REJECTED_INPUT_ITEM_ERROR.test(message)
+
+const isRejectedInputItemChunk = (chunk: ResponsesStreamChunk): boolean => {
+  if (chunk.event !== "error") return false
+  try {
+    const event = readResponsesStreamEvent(chunk)
+    return (
+      event?.type === "error"
+      && isRejectedInputItemMessage(event.error?.message ?? event.message)
+    )
+  } catch {
+    return false
+  }
+}
+
+const isRejectedInputItemResponse = async (
+  response: Response,
+): Promise<boolean> => {
+  if (response.status !== 400 && response.status !== 401) return false
+  try {
+    const body = (await response.clone().json()) as {
+      error?: { message?: unknown }
+    } | null
+    return isRejectedInputItemMessage(body?.error?.message)
+  } catch {
+    return false
+  }
+}
+
+const warnRejectedInputItemStateRetry = () => {
+  consola.warn(
+    "Copilot rejected replayed input item state; retrying once without item IDs, encrypted content, reasoning, and compaction items",
+  )
+}
+
+// Copilot reports the rejection as the first event, before any output.
+const retryRejectedInputItemState = async function* (
+  source: ResponsesStream,
+  createRetry: () => ResponsesStream | undefined,
+  clientSignal?: AbortSignal,
+): ResponsesStream {
+  let retry: ResponsesStream | undefined
+  let first = true
+  for await (const chunk of source) {
+    if (first) {
+      first = false
+      if (!clientSignal?.aborted && isRejectedInputItemChunk(chunk)) {
+        retry = createRetry()
+        // Leaving the loop releases the failed socket before the retry starts.
+        if (retry) break
+      }
+    }
+    yield chunk
+  }
+  if (!retry) return
+
+  warnRejectedInputItemStateRetry()
+  yield* retry
 }
 
 const omitUnsupportedCopilotInclude = (
@@ -251,6 +392,7 @@ interface ResponsesHttpContext {
   telemetryContext: TelemetryRequestContext
   clientSignal?: AbortSignal
   reasoningReplayIdentity?: string
+  runtime: State
 }
 
 interface ResponsesErrorTelemetryMeta {
@@ -289,9 +431,7 @@ const createResponsesHttpStream = async function* (
   telemetry: CopilotResponseSuccessTelemetry,
 ) {
   try {
-    for await (const chunk of createResponsesSafeStream(
-      createResponsesHttpEventStream(response),
-    )) {
+    for await (const chunk of createResponsesHttpEventStream(response)) {
       captureStreamResponseModel({
         context: telemetry.telemetryContext,
         chunk,
@@ -317,10 +457,12 @@ const createHttpResponses = async (
     telemetryContext,
     clientSignal,
     reasoningReplayIdentity,
+    runtime,
   }: ResponsesHttpContext,
+  canRetryRejectedInputItems: boolean,
 ): Promise<CreateResponsesReturn> => {
   // Discount session tokens only apply to HTTP, never WebSocket requests.
-  await attachAutoSessionToken(headers, payload.model, "/responses")
+  await attachAutoSessionToken(headers, payload.model, "/responses", runtime)
   const url = `${baseUrl}/responses`
   const transportConfig = getUpstreamTransportConfig()
   const errorTelemetry: ResponsesErrorTelemetryMeta = {
@@ -332,12 +474,14 @@ const createHttpResponses = async (
 
   let response: Response
   try {
+    // Compaction owns the full-state retry; keep the first input intact.
     response = await sendResponsesRequestWithReasoningReplay(url, {
       payload,
       headers,
       clientSignal,
       transportConfig,
       reasoningReplayIdentity,
+      allowReasoningReplay: !canRetryRejectedInputItems,
     })
   } catch (error) {
     if (error instanceof HTTPError) {
@@ -350,6 +494,33 @@ const createHttpResponses = async (
     extractUpstreamTelemetryHeaders(response.headers),
   )
   if (!response.ok) {
+    await observeCopilotHttpQuota(response, payload.model)
+    const retryPayload =
+      (
+        canRetryRejectedInputItems
+        && !clientSignal?.aborted
+        && (await isRejectedInputItemResponse(response))
+      ) ?
+        omitCopilotInputItemState(payload)
+      : undefined
+    if (retryPayload) {
+      await response.body?.cancel()
+      warnRejectedInputItemStateRetry()
+      return await createHttpResponses(
+        baseUrl,
+        retryPayload,
+        headers,
+        {
+          modelCallId,
+          start,
+          telemetryContext,
+          clientSignal,
+          reasoningReplayIdentity,
+          runtime,
+        },
+        false,
+      )
+    }
     recordResponsesError(response, errorTelemetry)
     throw new HTTPError("Failed to create responses", response)
   }
@@ -362,9 +533,14 @@ const createHttpResponses = async (
   const premium = getPremiumInfoFromHeaders(response.headers)
 
   if (payload.stream) {
+    const source = createResponsesHttpStream(response, successTelemetry)
+    const credential = await getCopilotQuotaCredential(payload.model)
     return attachResponseHeaders(
       attachPremiumInfo(
-        createResponsesHttpStream(response, successTelemetry),
+        createResponsesSafeStream(
+          credential ? observeResponsesQuota(source, credential) : source,
+          { signal: clientSignal },
+        ),
         premium,
       ),
       response.headers,
@@ -438,6 +614,7 @@ const streamOversizedCompactionOverHttp = async function* (
     return
   }
 
+  await observeCopilotHttpQuota(response, payload.model)
   const text = (await response.text()).trim()
   let error: { code?: unknown; message?: unknown } | undefined
   try {
@@ -477,6 +654,7 @@ export const prepareResponsesWebSocketRequest = (
   preparedHeaders: Record<string, string>,
   options: {
     baseUrl?: string
+    copilotToken?: string
     requestId: string
     subagentMarker?: SubagentMarker | null
   },
@@ -494,16 +672,18 @@ export const prepareResponsesWebSocketRequest = (
 export const buildResponsesWebSocketPoolKey = (
   payload: ResponsesPayload,
   {
+    copilotToken = state.copilotToken,
     requestId,
     subagentMarker,
   }: {
+    copilotToken?: string
     requestId: string
     subagentMarker?: SubagentMarker | null
   },
 ): string => {
   const tokenFingerprint =
-    state.copilotToken ?
-      createHash("sha256").update(state.copilotToken).digest("hex").slice(0, 16)
+    copilotToken ?
+      createHash("sha256").update(copilotToken).digest("hex").slice(0, 16)
     : "missing-token"
   const subagentKey =
     subagentMarker ?

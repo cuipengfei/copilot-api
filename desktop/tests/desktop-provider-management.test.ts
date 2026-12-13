@@ -14,11 +14,11 @@ import path from 'node:path'
 import {
   invalidateConfigCache,
   type AppConfig,
-} from '../../src/lib/config/config-store'
-import { GITHUB_TOKEN_ENV } from '../../src/lib/auth/credential-store'
-import { PATHS } from '../../src/lib/storage/paths'
-import { saveProviderManagementConfig } from '../../src/lib/config/provider-management'
-import * as githubUser from '../../src/services/github/get-user'
+} from '@copilot-api/runtime/config/config-store'
+import { GITHUB_TOKEN_ENV } from '@copilot-api/runtime/auth/credential-store'
+import { PATHS } from '@copilot-api/runtime/storage/paths'
+import { saveProviderManagementConfig } from '@copilot-api/runtime/config/provider-management'
+import * as githubUser from '@copilot-api/runtime/auth/github/get-user'
 import { getDesktopProviderManagementConfig } from '../electron/provider-management'
 import { buildServerStartEnv } from '../electron/server-start-args'
 
@@ -71,6 +71,7 @@ describe('desktop provider management', () => {
         type: 'openai-responses',
         enabled: true,
         agentsModels: undefined,
+        accountStrategy: 'default',
       },
     ])
     expect(JSON.stringify(config)).not.toContain('secret')
@@ -149,6 +150,7 @@ describe('desktop provider management', () => {
     ).toContainEqual({
       name: 'github-copilot',
       type: 'github-copilot',
+      accountStrategy: 'default',
       ...update.providers['github-copilot'],
     })
     expect(fs.readFileSync(PATHS.CONFIG_PATH, 'utf8')).toBe(stored)

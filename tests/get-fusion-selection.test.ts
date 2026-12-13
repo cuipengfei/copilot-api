@@ -9,9 +9,9 @@ import {
 } from "bun:test"
 import consola from "consola"
 
-import * as configStore from "~/lib/config/config-store"
+import * as configStore from "@copilot-api/runtime/config/config-store"
 import { HTTPError } from "~/lib/http/error"
-import { state } from "~/lib/state"
+import { state } from "@copilot-api/runtime/state"
 import { getAutoSelection } from "~/services/copilot/get-auto-selection"
 import { getFusionSelection } from "~/services/copilot/get-fusion-selection"
 

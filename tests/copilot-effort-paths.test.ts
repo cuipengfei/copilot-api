@@ -16,14 +16,17 @@ import path from "node:path"
 import consola from "consola"
 import { Hono } from "hono"
 
-import { invalidateAutoSession } from "~/lib/auto-session"
-import { invalidateConfigCache, reloadConfig } from "~/lib/config/config-store"
+import { invalidateAutoSession } from "~/services/copilot/auto-session"
+import {
+  invalidateConfigCache,
+  reloadConfig,
+} from "@copilot-api/runtime/config/config-store"
 import { shutdownLoggerRuntime } from "~/lib/logger"
-import { PATHS } from "~/lib/storage/paths"
-import { state } from "~/lib/state"
+import { PATHS } from "@copilot-api/runtime/storage/paths"
+import { state } from "@copilot-api/runtime/state"
 import { closeUsageStore } from "~/lib/token-usage"
 import { traceIdMiddleware } from "~/lib/http/trace"
-import type { Model, ModelsResponse } from "~/lib/types/models"
+import type { Model, ModelsResponse } from "@copilot-api/core/types/models"
 import { responsesRoutes } from "~/routes/responses/route"
 import { messageRoutes } from "~/routes/messages/route"
 

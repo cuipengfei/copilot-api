@@ -6,7 +6,12 @@ import {
   GATEWAY_INSTANCE_HEADER,
 } from "./lib/logs/server-log-buffer"
 import { apiKeyAdminRoutes } from "./routes/admin/api-keys/route"
+import { authAdminRoutes } from "./routes/admin/auth/route"
 import { clientsAdminRoutes } from "./routes/admin/clients/route"
+import {
+  createAdminDiagnosticsRoutes,
+  createHealthRoute,
+} from "./routes/admin/diagnostics/route"
 import { logsAdminRoutes } from "./routes/admin/logs/route"
 import { providersAdminRoutes } from "./routes/admin/providers/route"
 import { createAdminStatusRoutes } from "./routes/admin/status/route"
@@ -96,10 +101,12 @@ export function createServer(options: CreateServerOptions = {}): Hono {
   const server = new Hono()
   const networkExposed = options.networkExposed ?? false
 
+  const serverStartedAtMs = Date.now()
+
   const honoLogger: MiddlewareHandler = logger((message, ...rest) => {
     console.log(message, ...rest)
     const line = [message, ...rest].join(" ")
-    if (!/\s\/admin\/logs(?:[?\s]|$)/.test(line)) {
+    if (!/\s(?:\/admin\/logs|\/health)(?:[?\s]|$)/.test(line)) {
       appendGatewayLog(line)
     }
   })
@@ -137,7 +144,12 @@ export function createServer(options: CreateServerOptions = {}): Hono {
     "*",
     createAuthMiddleware({
       getApiKeys: options.getApiKeys,
-      allowUnauthenticatedPaths: ["/", "/usage-viewer", "/usage-viewer/"],
+      allowUnauthenticatedPaths: [
+        "/",
+        "/health",
+        "/usage-viewer",
+        "/usage-viewer/",
+      ],
       shouldSkipPath: (path) =>
         path.startsWith("/admin/")
         || path === "/console"
@@ -166,6 +178,7 @@ export function createServer(options: CreateServerOptions = {}): Hono {
   )
 
   server.get("/", (c) => c.text("Server running"))
+  server.route("/health", createHealthRoute({ startedAtMs: serverStartedAtMs }))
   server.get("/usage-viewer", async (c) => c.html(await readUsageViewerHtml()))
   server.get("/usage-viewer/", (c) => c.redirect("/usage-viewer", 301))
   server.route(
@@ -174,9 +187,14 @@ export function createServer(options: CreateServerOptions = {}): Hono {
   )
 
   server.route("/chat/completions", completionRoutes)
+  server.route("/admin/auth", authAdminRoutes)
   server.route("/admin/config", configRoutes)
   server.route("/admin/providers", providersAdminRoutes)
   server.route("/admin/logs", logsAdminRoutes)
+  server.route(
+    "/admin/diagnostics",
+    createAdminDiagnosticsRoutes({ startedAtMs: serverStartedAtMs }),
+  )
   server.route(
     "/admin/status",
     createAdminStatusRoutes({

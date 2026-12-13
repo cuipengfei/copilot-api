@@ -4,44 +4,56 @@ import { defineCommand } from "citty"
 import consola from "consola"
 
 import {
-  getRawProviderConfig,
   isSupportedProviderType,
   normalizeProviderBaseUrl,
+  readEditableConfigFromDisk,
   setProviderConfig,
   setConfiguredApiKeys,
   SUPPORTED_PROVIDER_TYPES,
   type ProviderAuthType,
   type ProviderConfig,
   type ProviderType,
-} from "./lib/config"
-import { loginCodex } from "./lib/auth/oauth/codex"
-import { loginXai } from "./lib/auth/oauth/xai"
+} from "@copilot-api/runtime/config"
+import { loginCodex } from "@copilot-api/runtime/auth/oauth/codex"
+import { loginXai } from "@copilot-api/runtime/auth/oauth/xai"
+import { readProviderOAuthRevision } from "@copilot-api/runtime/auth/provider-oauth-revision"
+import {
+  getCopilotAccounts,
+  removeCopilotAccount,
+  selectCopilotAccount,
+} from "@copilot-api/runtime/auth/copilot-accounts"
+import {
+  GITHUB_TOKEN_ENV,
+  readGitHubTokenFromEnv,
+} from "@copilot-api/runtime/auth/credential-store"
 import {
   persistXaiCredentials,
   getXaiAccounts,
   selectXaiAccount,
   removeXaiAccount,
-} from "./lib/auth/xai-token"
+} from "@copilot-api/runtime/auth/xai-token"
 import {
   loadModelsDevProviderOptions,
   type ModelsDevProviderOption,
-} from "./lib/catalog/models-dev-cache"
-import { PATHS, ensurePaths } from "./lib/storage/paths"
+} from "@copilot-api/runtime/catalog/models-dev-cache"
+import { PATHS, ensurePaths } from "@copilot-api/runtime/storage/paths"
 import { getConfiguredApiKeys } from "./lib/auth/request-auth"
 import {
   QUICK_PROVIDER_CONFIGS,
   type QuickProviderName,
-} from "./lib/config/quick-providers"
+} from "@copilot-api/runtime/config/quick-providers"
+import { withConfigMutation } from "@copilot-api/runtime/config/config-mutation"
+import { assertCustomProviderName } from "@copilot-api/runtime/config/provider-auth"
 import { prompt } from "./lib/cli/interactive-prompt"
-import { state } from "./lib/state"
+import { state } from "@copilot-api/runtime/state"
 import {
   getCodexAccounts,
+  loginCopilotAccount,
   persistCodexCredentials,
   removeCodexAccount,
   selectCodexAccount,
-  setupGitHubToken,
   type CodexAccountSummary,
-} from "./lib/auth/token"
+} from "@copilot-api/runtime/auth/token"
 
 interface RunAuthOptions {
   alias?: string
@@ -58,7 +70,7 @@ const authArgs = {
   },
   alias: {
     type: "string",
-    description: "Optional alias for a Codex or xAI account",
+    description: "Optional alias for a GitHub Copilot, Codex, or xAI account",
   },
   verbose: {
     alias: "v",
@@ -159,28 +171,6 @@ async function resolveProviderSelection(
   }
 
   return provider
-}
-
-function assertCustomProviderName(providerName: string): void {
-  if (!providerName) {
-    throw new Error("Provider name must be a non-empty string")
-  }
-
-  if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/u.test(providerName)) {
-    throw new Error(
-      "Provider name must start with a letter or number and contain only letters, numbers, underscores, or hyphens",
-    )
-  }
-
-  if (
-    providerName === "copilot"
-    || providerName === "github-copilot"
-    || providerName === "codex"
-  ) {
-    throw new Error(
-      `Provider name '${providerName}' is reserved for a builtin provider`,
-    )
-  }
 }
 
 async function promptRequiredText(
@@ -499,17 +489,20 @@ async function configureCustomProvider(): Promise<void> {
 
   const apiKey = await promptRequiredSecret("Enter provider apiKey", "apiKey")
   const authType = await promptCustomProviderAuthType(type)
-  const existingProviderConfig = getRawProviderConfig(providerName) ?? {}
-
-  setProviderConfig(
-    providerName,
-    buildCustomProviderConfig(existingProviderConfig, {
-      apiKey,
-      authType,
-      baseUrl,
-      modelsDevProviderId: catalogProvider?.id,
-      type,
-    }),
+  await withConfigMutation(() =>
+    setProviderConfig(
+      providerName,
+      buildCustomProviderConfig(
+        readEditableConfigFromDisk().providers?.[providerName] ?? {},
+        {
+          apiKey,
+          authType,
+          baseUrl,
+          modelsDevProviderId: catalogProvider?.id,
+          type,
+        },
+      ),
+    ),
   )
 
   consola.success(
@@ -532,16 +525,19 @@ async function configureQuickProvider(
   const baseUrl = await promptQuickProviderBaseUrl(
     defaultProviderConfig.baseUrl,
   )
-  const existingProviderConfig = getRawProviderConfig(providerName) ?? {}
-
-  setProviderConfig(
-    providerName,
-    buildCustomProviderConfig(existingProviderConfig, {
-      apiKey,
-      baseUrl,
-      pricingCurrency: defaultProviderConfig.pricingCurrency,
-      type,
-    }),
+  await withConfigMutation(() =>
+    setProviderConfig(
+      providerName,
+      buildCustomProviderConfig(
+        readEditableConfigFromDisk().providers?.[providerName] ?? {},
+        {
+          apiKey,
+          baseUrl,
+          pricingCurrency: defaultProviderConfig.pricingCurrency,
+          type,
+        },
+      ),
+    ),
   )
 
   consola.success(
@@ -550,6 +546,9 @@ async function configureQuickProvider(
 }
 
 async function loginWithCodex(alias?: string): Promise<void> {
+  const providerRevision = await withConfigMutation(() =>
+    readProviderOAuthRevision("codex"),
+  )
   const credentials = await loginCodex({
     onAuth(info) {
       consola.info("Open the following URL to authenticate with Codex:")
@@ -570,6 +569,7 @@ async function loginWithCodex(alias?: string): Promise<void> {
     activateAccount: true,
     alias,
     enableProvider: true,
+    providerRevision,
   })
   consola.success(
     `Codex provider config written to ${PATHS.CONFIG_PATH} and credentials written to ${PATHS.CODEX_CREDENTIAL_PATH}`,
@@ -580,13 +580,24 @@ async function loginWithProvider(
   provider: AuthProviderName,
   alias?: string,
 ): Promise<void> {
-  if (alias !== undefined && provider !== "codex" && provider !== "xai") {
-    throw new Error("--alias is only supported with the codex or xai provider")
+  if (
+    alias !== undefined
+    && !BUILTIN_PROVIDER_NAMES.some((name) => name === provider)
+  ) {
+    throw new Error(
+      "--alias is only supported with the copilot, codex, or xai provider",
+    )
   }
 
   if (provider === "copilot") {
-    await setupGitHubToken({ force: true })
-    consola.success("GitHub token written to", PATHS.GITHUB_TOKEN_PATH)
+    const account = await loginCopilotAccount(alias)
+    consola.success(
+      `Saved GitHub Copilot account ${formatOAuthAccountName(account)}`,
+    )
+    if (!account.active)
+      consola.info(
+        "Use `copilot-api auth copilot --use <account>` to switch to it.",
+      )
     return
   }
 
@@ -596,6 +607,9 @@ async function loginWithProvider(
   }
 
   if (provider === "xai") {
+    const providerRevision = await withConfigMutation(() =>
+      readProviderOAuthRevision("xai"),
+    )
     const credentials = await loginXai({
       onAuth(info) {
         consola.info("Open the following URL to authenticate with xAI:")
@@ -605,7 +619,7 @@ async function loginWithProvider(
         )
       },
     })
-    await persistXaiCredentials(credentials, { alias })
+    await persistXaiCredentials(credentials, { alias, providerRevision })
     consola.success(
       `xAI provider config written to ${PATHS.CONFIG_PATH} and credentials written to ${PATHS.XAI_CREDENTIAL_PATH}`,
     )
@@ -671,11 +685,13 @@ interface RunAuthAccountsOptions {
 }
 
 function formatOAuthAccountName(
-  account: Pick<CodexAccountSummary, "accountId" | "alias">,
+  account: Pick<CodexAccountSummary, "accountId" | "alias" | "login">,
 ): string {
-  return account.alias ?
-      `${account.alias} (${account.accountId})`
+  const identity =
+    account.login ?
+      `@${account.login} [${account.accountId}]`
     : account.accountId
+  return account.alias ? `${account.alias} (${identity})` : identity
 }
 
 function formatOAuthAccount(account: CodexAccountSummary): string {
@@ -689,22 +705,34 @@ export async function runAuthCodex(
 }
 
 export async function runAuthAccounts(
-  provider: "codex" | "xai",
+  provider: BuiltinProviderName,
   options: RunAuthAccountsOptions,
 ): Promise<void> {
-  const label = provider === "codex" ? "Codex" : "xAI"
-  const accountsApi =
-    provider === "codex" ?
-      {
-        list: getCodexAccounts,
-        select: selectCodexAccount,
-        remove: removeCodexAccount,
-      }
-    : {
-        list: getXaiAccounts,
-        select: selectXaiAccount,
-        remove: removeXaiAccount,
-      }
+  const label =
+    provider === "codex" ? "Codex"
+    : provider === "xai" ? "xAI"
+    : "GitHub Copilot"
+  const accountsApi = {
+    copilot: {
+      list: getCopilotAccounts,
+      select: selectCopilotAccount,
+      remove: removeCopilotAccount,
+    },
+    codex: {
+      list: getCodexAccounts,
+      select: selectCodexAccount,
+      remove: removeCodexAccount,
+    },
+    xai: {
+      list: getXaiAccounts,
+      select: selectXaiAccount,
+      remove: removeXaiAccount,
+    },
+  }[provider]
+  if (provider === "copilot") {
+    const { enableSystemCACompat } = await import("./lib/http/tls")
+    enableSystemCACompat()
+  }
   await ensurePaths()
 
   const operationCount = [
@@ -721,7 +749,17 @@ export async function runAuthAccounts(
     consola.success(
       `Selected ${label} account ${formatOAuthAccountName(account)}`,
     )
-    consola.info(`Restart the server to use the selected ${label} account.`)
+    if (provider === "copilot") {
+      consola.info(
+        "Restart the server or reload its configuration to apply the selection. Startup token overrides take precedence.",
+      )
+      if (readGitHubTokenFromEnv())
+        consola.info(
+          `The ${GITHUB_TOKEN_ENV} environment variable overrides the saved account.`,
+        )
+    } else {
+      consola.info(`Restart the server to use the selected ${label} account.`)
+    }
     return
   }
 
@@ -806,43 +844,45 @@ export async function runAuthKeys(options: RunAuthKeysOptions): Promise<void> {
 
   const operation = operations[0] ?? "list"
 
-  if (operation === "add") {
-    const apiKey = normalizeAuthKeyValue(options.add ?? "")
-    const currentKeys = getConfiguredApiKeys()
-    if (currentKeys.includes(apiKey)) {
-      consola.info(
-        `API key already configured. ${currentKeys.length} API key(s) configured.`,
-      )
-      return
-    }
-    const storedKeys = setConfiguredApiKeys([...currentKeys, apiKey])
-    consola.success(
-      `API key added to ${PATHS.CONFIG_PATH}. ${storedKeys.length} API key(s) configured.`,
-    )
-    return
-  }
+  if (operation !== "list") {
+    await withConfigMutation(() => {
+      if (operation === "add") {
+        const apiKey = normalizeAuthKeyValue(options.add ?? "")
+        const currentKeys = getConfiguredApiKeys()
+        if (currentKeys.includes(apiKey)) {
+          consola.info(
+            `API key already configured. ${currentKeys.length} API key(s) configured.`,
+          )
+          return
+        }
+        const storedKeys = setConfiguredApiKeys([...currentKeys, apiKey])
+        consola.success(
+          `API key added to ${PATHS.CONFIG_PATH}. ${storedKeys.length} API key(s) configured.`,
+        )
+        return
+      }
 
-  if (operation === "remove") {
-    const apiKey = normalizeAuthKeyValue(options.remove ?? "")
-    const currentKeys = getConfiguredApiKeys()
-    if (!currentKeys.includes(apiKey)) {
-      consola.info(
-        `API key not found. ${currentKeys.length} API key(s) configured.`,
-      )
-      return
-    }
-    const storedKeys = setConfiguredApiKeys(
-      currentKeys.filter((key) => key !== apiKey),
-    )
-    consola.success(
-      `API key removed from ${PATHS.CONFIG_PATH}. ${storedKeys.length} API key(s) configured.`,
-    )
-    return
-  }
+      if (operation === "remove") {
+        const apiKey = normalizeAuthKeyValue(options.remove ?? "")
+        const currentKeys = getConfiguredApiKeys()
+        if (!currentKeys.includes(apiKey)) {
+          consola.info(
+            `API key not found. ${currentKeys.length} API key(s) configured.`,
+          )
+          return
+        }
+        const storedKeys = setConfiguredApiKeys(
+          currentKeys.filter((key) => key !== apiKey),
+        )
+        consola.success(
+          `API key removed from ${PATHS.CONFIG_PATH}. ${storedKeys.length} API key(s) configured.`,
+        )
+        return
+      }
 
-  if (operation === "clear") {
-    setConfiguredApiKeys([])
-    consola.success(`Removed all API keys from ${PATHS.CONFIG_PATH}.`)
+      setConfiguredApiKeys([])
+      consola.success(`Removed all API keys from ${PATHS.CONFIG_PATH}.`)
+    })
     return
   }
 
@@ -914,6 +954,20 @@ export const auth = defineCommand({
   },
   args: authArgs,
   subCommands: {
+    copilot: defineCommand({
+      meta: {
+        name: "copilot",
+        description: "Manage stored GitHub Copilot accounts",
+      },
+      args: authAccountArgs,
+      run({ args }) {
+        return runAuthAccounts("copilot", {
+          list: args.list,
+          remove: args.remove,
+          use: args.use,
+        })
+      },
+    }),
     codex: authCodex,
     xai: defineCommand({
       meta: { name: "xai", description: "Manage stored xAI accounts" },

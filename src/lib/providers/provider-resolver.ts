@@ -2,16 +2,25 @@ import {
   getRawProviderConfig,
   getProviderConfig,
   type ResolvedProviderConfig,
-} from "~/lib/config"
+} from "@copilot-api/runtime/config"
 import {
   parseProviderModelAlias,
   type ProviderModelAlias,
 } from "~/lib/catalog/provider-model"
-import { HTTPError } from "~/lib/http/http-error"
-import { state } from "~/lib/state"
-import { setupCodexToken } from "~/lib/auth/token"
-import { getXaiAuthContext } from "~/lib/auth/xai-token"
-import { XAI_API_BASE_URL } from "~/lib/auth/oauth/xai"
+import { HTTPError } from "@copilot-api/runtime/http/http-error"
+import { state } from "@copilot-api/runtime/state"
+import { getCodexSessionCredentials } from "~/lib/auth/codex-session-auth"
+import { setupCodexToken } from "@copilot-api/runtime/auth/token"
+import { getXaiAuthContext } from "@copilot-api/runtime/auth/xai-token"
+import {
+  getXaiSessionAccount,
+  unavailableOAuthSessionAccount,
+} from "~/lib/auth/oauth-session-account"
+import { XAI_API_BASE_URL } from "@copilot-api/runtime/auth/oauth/xai"
+import {
+  getRequestUpstreamQuotaTarget,
+  setRequestUpstreamQuotaTarget,
+} from "~/lib/providers/upstream-quota-cooldown"
 
 const AZURE_OPENAI_SCOPE = "https://cognitiveservices.azure.com/.default"
 
@@ -84,6 +93,7 @@ function toCodexRefreshHttpError(error: unknown): HTTPError | null {
 export async function resolveProviderConfig(
   providerName: string,
   getAzureAccessToken: () => Promise<string> = getDefaultAzureAccessToken,
+  options?: { oauthAccountId?: string; skipOAuthSession?: boolean },
 ): Promise<ResolvedProviderConfig | null> {
   const normalizedProviderName = providerName.trim()
   if (!normalizedProviderName) {
@@ -96,8 +106,13 @@ export async function resolveProviderConfig(
       return null
     }
 
+    let credentials: Awaited<ReturnType<typeof getCodexSessionCredentials>>
     try {
-      await setupCodexToken()
+      credentials =
+        options?.skipOAuthSession ? undefined : (
+          await getCodexSessionCredentials()
+        )
+      if (!credentials) await setupCodexToken()
     } catch (error) {
       if (isMissingCodexCredentialsError(error)) {
         return null
@@ -112,13 +127,21 @@ export async function resolveProviderConfig(
 
     return {
       ...providerConfig,
-      apiKey: state.codexAccessToken ?? providerConfig.apiKey,
+      apiKey:
+        credentials?.accessToken
+        ?? state.codexAccessToken
+        ?? providerConfig.apiKey,
+      oauthAccountId: credentials?.accountId ?? state.codexAccountId,
     }
   }
 
   const providerConfig = getProviderConfig(normalizedProviderName)
   if (providerConfig?.name === "xai" && providerConfig.authType === "oauth2") {
-    const auth = await getXaiAuthContext()
+    const accountId =
+      options?.oauthAccountId
+      ?? (options?.skipOAuthSession ? undefined : await getXaiSessionAccount())
+    const auth = await getXaiAuthContext(accountId)
+    if (accountId && !auth) throw unavailableOAuthSessionAccount("xai")
     return auth ?
         {
           ...providerConfig,
@@ -131,6 +154,7 @@ export async function resolveProviderConfig(
         }
       : null
   }
+  if (options?.oauthAccountId) return null
   if (providerConfig?.authType !== "azure-entra") {
     return providerConfig
   }
@@ -164,6 +188,10 @@ export async function ensureConfiguredProviderModelAlias(
     return null
   }
 
+  setRequestUpstreamQuotaTarget(
+    alias.model,
+    getRequestUpstreamQuotaTarget().serviceTier,
+  )
   return (await resolveConfig(alias.provider)) ? alias : null
 }
 

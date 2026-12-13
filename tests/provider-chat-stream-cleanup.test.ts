@@ -18,7 +18,7 @@ import {
   writeConfigToDisk,
   type AppConfig,
   type ResolvedProviderConfig,
-} from "~/lib/config"
+} from "@copilot-api/runtime/config"
 import type { AnthropicMessagesPayload } from "~/lib/types/anthropic"
 import type { ChatCompletionsPayload } from "~/lib/types/chat-completions"
 import { handleProviderChatCompletionsForProvider } from "~/routes/provider/chat-completions/handler"

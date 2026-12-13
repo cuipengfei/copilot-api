@@ -11,7 +11,7 @@ import consola from "consola"
 import { mkdtempSync, readdirSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { PATHS } from "~/lib/storage/paths"
+import { PATHS } from "@copilot-api/runtime/storage/paths"
 
 // --- Mocks must be set up before importing the module under test ---
 
@@ -58,7 +58,7 @@ function getMockConfig(): {
   }
 }
 
-void mock.module("~/lib/config", () => ({
+void mock.module("@copilot-api/runtime/config", () => ({
   getConfig: getMockConfig,
   getExtraPromptForModel: (model: string): string =>
     getMockConfig().extraPrompts[model] ?? "",
@@ -88,7 +88,7 @@ import {
   TELEMETRY_SAMPLE_RATE,
 } from "../src/services/telemetry/types"
 import { createMockRequestContext } from "../src/services/telemetry/mock-values"
-import { state } from "~/lib/state"
+import { state } from "@copilot-api/runtime/state"
 
 // Track fetch calls
 let fetchCalls: Array<{

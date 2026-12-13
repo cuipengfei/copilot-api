@@ -6,20 +6,25 @@ import { setTimeout as delay } from "node:timers/promises"
 import { serve } from "srvx"
 
 import { runProviderSetup } from "./auth"
-import { isGitHubCopilotEnabled } from "./lib/providers/github-copilot-provider"
-import { listEnabledProviders, mergeConfigWithDefaults } from "./lib/config"
-import { setupCopilotRuntime } from "~/lib/providers/copilot-runtime"
+import { isGitHubCopilotEnabled } from "@copilot-api/runtime/providers/github-copilot-provider"
+import {
+  listEnabledProviders,
+  mergeConfigWithDefaults,
+} from "@copilot-api/runtime/config"
+import { withConfigMutation } from "@copilot-api/runtime/config/config-mutation"
+import { setupCopilotRuntime } from "~/services/copilot/runtime"
+import { readSelectedGitHubToken } from "@copilot-api/runtime/auth/copilot-accounts"
 import {
   GITHUB_TOKEN_ENV,
-  readGitHubToken,
   readGitHubTokenFromEnv,
-} from "./lib/auth/credential-store"
-import { startModelsDevCache } from "./lib/catalog/models-dev-cache"
-import { initOpencodeVersion } from "./lib/providers/opencode"
+} from "@copilot-api/runtime/auth/credential-store"
+import { startModelsDevCache } from "@copilot-api/runtime/catalog/models-dev-cache"
+import { initOpencodeVersion } from "@copilot-api/runtime/providers/opencode"
 import { formatModelsLog } from "./lib/models-log"
-import { ensurePaths, PATHS } from "./lib/storage/paths"
+import { ensurePaths, PATHS } from "@copilot-api/runtime/storage/paths"
 import { initProxyFromEnv } from "./lib/http/proxy"
 import {
+  getConfiguredAdminApiKeys,
   getConfiguredApiKeys,
   getMissingApiKeysMessage,
 } from "./lib/auth/request-auth"
@@ -27,9 +32,14 @@ import {
   DEFAULT_SERVER_HOST,
   formatServerUrl,
   resolveServerBinding,
-} from "./lib/http/server-host"
-import { state } from "./lib/state"
-import { prewarmAutoSession, STARTUP_PROBE_BUDGET_MS } from "./lib/auto-session"
+} from "@copilot-api/runtime/http/server-host"
+import { state } from "@copilot-api/runtime/state"
+import {
+  prewarmAutoSession,
+  STARTUP_PROBE_BUDGET_MS,
+} from "./services/copilot/auto-session"
+import { initCopilotTokenExchangeHooks } from "./services/copilot/token-rotation"
+import { defaultOAuthLoginSessionManager } from "~/services/auth/oauth-login-session"
 import { loadGatewayPlugins } from "./lib/plugins/gateway-plugins"
 import {
   registerProcessCleanup,
@@ -45,6 +55,22 @@ interface RunServerOptions {
   proxyEnv: boolean
   forceAgent: boolean
   nativeMessages: boolean
+  consoleSetup?: boolean
+}
+
+export interface ConsoleSetupModeInput {
+  consoleSetup: boolean
+  hasBuiltConsoleWeb: boolean
+  isInteractiveTerminal: boolean
+  hasAdminApiKey: boolean
+}
+
+export function shouldStartInConsoleSetupMode(
+  input: ConsoleSetupModeInput,
+): boolean {
+  if (!input.hasAdminApiKey) return false
+  if (input.consoleSetup) return true
+  return !input.isInteractiveTerminal && input.hasBuiltConsoleWeb
 }
 
 type GitHubTokenSource = "cli" | "env" | "file"
@@ -60,7 +86,7 @@ async function resolveGitHubToken(
   const envToken = readGitHubTokenFromEnv()
   if (envToken) return { token: envToken, source: "env" }
 
-  const fileToken = await readGitHubToken()
+  const fileToken = await readSelectedGitHubToken()
   if (fileToken) return { token: fileToken, source: "file" }
 
   return null
@@ -71,7 +97,6 @@ async function setupCopilotMode(
   source: GitHubTokenSource,
   instanceId: string,
 ): Promise<void> {
-  state.githubTokenSource = source
   consola.info(
     source === "cli" ? "Using provided GitHub token"
     : source === "env" ?
@@ -79,21 +104,31 @@ async function setupCopilotMode(
     : "Using GitHub token from local file",
   )
 
-  await setupCopilotRuntime(githubToken)
+  await setupCopilotRuntime(githubToken, source)
   await prewarmAutoSession({
     startupBudgetMs: STARTUP_PROBE_BUDGET_MS,
     instanceId,
   })
 
-  const availableModels = state.models?.data ?? []
-  consola.info(formatModelsLog(availableModels))
+  consola.info(formatModelsLog(state.models?.data ?? []))
 }
 
-async function setupProviderMode(instanceId: string): Promise<void> {
+async function setupProviderMode(options: {
+  allowConsoleSetup: boolean
+  serverUrl: string
+  instanceId: string
+}): Promise<void> {
   const enabledProviders = listEnabledProviders()
 
   if (enabledProviders.length > 0) {
     consola.info(`Using enabled providers: ${enabledProviders.join(", ")}`)
+    return
+  }
+
+  if (options.allowConsoleSetup) {
+    consola.info(
+      `No enabled providers configured. Starting in Web Console setup mode. Open ${options.serverUrl}/console and sign in with auth.adminApiKey from ${PATHS.CONFIG_PATH}.`,
+    )
     return
   }
 
@@ -106,9 +141,13 @@ async function setupProviderMode(instanceId: string): Promise<void> {
   consola.info("No enabled providers found. Setting one up...")
   await runProviderSetup()
 
-  if (state.githubToken && isGitHubCopilotEnabled()) {
-    // The setup flow persisted the token with the credential store.
-    await setupCopilotMode(state.githubToken, "file", instanceId)
+  const credentials = await resolveGitHubToken(undefined)
+  if (credentials && isGitHubCopilotEnabled()) {
+    await setupCopilotMode(
+      credentials.token,
+      credentials.source,
+      options.instanceId,
+    )
     return
   }
 
@@ -130,8 +169,9 @@ export async function runServer(options: RunServerOptions): Promise<void> {
   attachConsolaLogBuffer()
 
   consola.options.throttle = 0
+  initCopilotTokenExchangeHooks()
 
-  const config = mergeConfigWithDefaults()
+  const config = await withConfigMutation(mergeConfigWithDefaults)
 
   const configuredApiKeys = getConfiguredApiKeys()
   const binding = resolveServerBinding(
@@ -158,11 +198,20 @@ export async function runServer(options: RunServerOptions): Promise<void> {
 
   state.showToken = options.showToken
   state.forceAgent = options.forceAgent
+  state.nativeMessages = options.nativeMessages
 
   await ensurePaths()
   await startModelsDevCache()
 
   const serverUrl = formatServerUrl(binding.clientHostname, options.port)
+  const { hasBuiltConsoleWebDir } = await import("./routes/console/route")
+  const hasBuiltConsoleWeb = hasBuiltConsoleWebDir()
+  const allowConsoleSetup = shouldStartInConsoleSetupMode({
+    consoleSetup: Boolean(options.consoleSetup),
+    hasBuiltConsoleWeb,
+    isInteractiveTerminal: Boolean(process.stdin.isTTY && process.stdout.isTTY),
+    hasAdminApiKey: getConfiguredAdminApiKeys().length > 0,
+  })
 
   const resolvedGitHubToken =
     isGitHubCopilotEnabled() ?
@@ -175,17 +224,21 @@ export async function runServer(options: RunServerOptions): Promise<void> {
       `listen-${options.port}`,
     )
   } else {
-    await setupProviderMode(`listen-${options.port}`)
+    await setupProviderMode({
+      allowConsoleSetup,
+      serverUrl,
+      instanceId: `listen-${options.port}`,
+    })
   }
 
-  const { hasBuiltConsoleWebDir } = await import("./routes/console/route")
-  consola.box(formatStartupLinks(serverUrl, hasBuiltConsoleWebDir()).join("\n"))
+  consola.box(formatStartupLinks(serverUrl, hasBuiltConsoleWeb).join("\n"))
 
   const { createServer } = await import("./server")
   const plugins = await loadGatewayPlugins(process.env.COPILOT_API_PLUGINS, {
     port: options.port,
     baseDir: PATHS.APP_DIR,
   })
+  registerProcessCleanup(() => defaultOAuthLoginSessionManager.cancelAll())
   if (plugins) registerProcessCleanup(() => plugins.close())
   const server = createServer({
     networkExposed: binding.networkExposed,
@@ -289,6 +342,12 @@ export const start = defineCommand({
       description:
         "Use Copilot's native /v1/messages endpoint for Claude models",
     },
+    "console-setup": {
+      type: "boolean",
+      default: false,
+      description:
+        "Start without configured providers so initial authorization can be completed in the Web Console",
+    },
   },
   async run({ args }) {
     const port = parseServerPort(args.port)
@@ -305,6 +364,7 @@ export const start = defineCommand({
       proxyEnv: args["proxy-env"],
       forceAgent: args["force-agent"],
       nativeMessages: args["native-messages"],
+      consoleSetup: args["console-setup"],
     })
   },
 })

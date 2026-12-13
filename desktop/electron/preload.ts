@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer } from 'electron'
 import { tokenUsageFilterArgs } from '../shared/token-usage-filters'
 import type {
   AppUpdateStatus,
+  CopilotDeviceCodeInfo,
   ServerLogRecord,
   ThemePreference,
   TokenUsageUpstreamCredential,
@@ -22,6 +23,27 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.invoke('auth:configure-provider', input),
   getModelsDevProviders: () =>
     ipcRenderer.invoke('auth:get-models-dev-providers'),
+  getCopilotAccounts: () => ipcRenderer.invoke('auth:get-copilot-accounts'),
+  switchCopilotAccount: (accountId: string) =>
+    ipcRenderer.invoke('auth:switch-copilot-account', accountId),
+  removeCopilotAccount: (accountId: string) =>
+    ipcRenderer.invoke('auth:remove-copilot-account', accountId),
+  startCopilotLogin: (input?: unknown) =>
+    ipcRenderer.invoke('auth:start-copilot-login', input),
+  cancelCopilotLogin: () => ipcRenderer.invoke('auth:cancel-copilot-login'),
+  onCopilotAuth: (callback: (info: CopilotDeviceCodeInfo) => void) => {
+    const handler = (
+      _event: Electron.IpcRendererEvent,
+      info: CopilotDeviceCodeInfo,
+    ) => callback(info)
+    ipcRenderer.on('auth:copilot-code', handler)
+    return () => ipcRenderer.off('auth:copilot-code', handler)
+  },
+  onCopilotLoginSaving: (callback: () => void) => {
+    const handler = () => callback()
+    ipcRenderer.on('auth:copilot-saving', handler)
+    return () => ipcRenderer.off('auth:copilot-saving', handler)
+  },
   getCodexAccounts: () => ipcRenderer.invoke('auth:get-codex-accounts'),
   switchCodexAccount: (accountId: string) =>
     ipcRenderer.invoke('auth:switch-codex-account', accountId),
@@ -96,8 +118,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.invoke('config:get-provider-management'),
   getProviderModelOptions: () =>
     ipcRenderer.invoke('config:get-provider-model-options'),
+  getProviderPricing: (provider?: string) =>
+    ipcRenderer.invoke('config:get-provider-pricing', provider),
+  getModelsDevPricingTemplates: (providerId?: string) =>
+    ipcRenderer.invoke('config:get-models-dev-pricing-templates', providerId),
   saveProviderManagementConfig: (input: unknown) =>
     ipcRenderer.invoke('config:save-provider-management', input),
+  deleteProviderManagementConfig: (name: string, revision?: string) =>
+    ipcRenderer.invoke('config:delete-provider-management', name, revision),
   saveModelMappings: (modelMappings: Record<string, string | string[]>) =>
     ipcRenderer.invoke('config:save-model-mappings', modelMappings),
 
@@ -108,6 +136,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     provider: 'github-copilot' | 'codex' | 'xai' | 'opencode-go',
   ) => ipcRenderer.invoke('server:fetch-subscription-usage', provider),
   fetchModels: () => ipcRenderer.invoke('server:fetch-models'),
+  fetchDiagnostics: () => ipcRenderer.invoke('server:fetch-diagnostics'),
   getClientIntegrations: (agent?: string) =>
     ipcRenderer.invoke('clients:get-state', agent),
   getClientModels: (client: string, apiKeyId?: string) =>

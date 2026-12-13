@@ -8,7 +8,7 @@ import {
   expect,
   test,
 } from "bun:test"
-import { createProbeCondition } from "../src/lib/auto-probe-prompts"
+import { createProbeCondition } from "~/services/copilot/auto-probe-prompts"
 import {
   events as sseEvents,
   type ServerSentEventMessage,
@@ -25,10 +25,10 @@ import {
   registerFusionSelection,
   stopProbeScheduler,
   whenProbeSchedulerIdle,
-} from "~/lib/auto-session"
-import { getConfig } from "~/lib/config/config-store"
+} from "~/services/copilot/auto-session"
+import { getConfig } from "@copilot-api/runtime/config/config-store"
 import { shutdownLoggerRuntime } from "~/lib/logger"
-import { state } from "~/lib/state"
+import { state } from "@copilot-api/runtime/state"
 import { closeUsageStore, getTokenUsageEventsPage } from "~/lib/token-usage"
 import { traceIdMiddleware } from "~/lib/http/trace"
 import type { ResponsesResult } from "~/lib/types/responses"

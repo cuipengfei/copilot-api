@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test"
 
 import type { ResponsesPayload } from "~/lib/types/responses"
 
-import * as configModule from "~/lib/config"
+import * as configModule from "@copilot-api/runtime/config"
 import {
   preflightResponsesPayload,
   removeUnsupportedTools,

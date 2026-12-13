@@ -9,7 +9,7 @@ import {
   spyOn,
   test,
 } from "bun:test"
-import { createProbeCondition } from "../src/lib/auto-probe-prompts"
+import { createProbeCondition } from "~/services/copilot/auto-probe-prompts"
 import type { Server } from "bun"
 
 import type { ResponsesPayload } from "../src/lib/types/responses"
@@ -21,13 +21,13 @@ import {
   registerFusionSelection,
   stopProbeScheduler,
   whenProbeSchedulerIdle,
-} from "../src/lib/auto-session"
-import { getConfig } from "../src/lib/config/config-store"
+} from "~/services/copilot/auto-session"
+import { getConfig } from "@copilot-api/runtime/config/config-store"
 import {
   HTTPError,
   UpstreamStreamInactivityTimeoutError,
 } from "../src/lib/http/error"
-import { state } from "../src/lib/state"
+import { state } from "@copilot-api/runtime/state"
 import {
   attachAutoSessionToken,
   getResponseErrorMessage,

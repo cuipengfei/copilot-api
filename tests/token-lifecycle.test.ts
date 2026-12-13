@@ -3,9 +3,9 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 
-import type { CodexCredentials } from "~/lib/auth/oauth/codex"
-import type { GetCopilotTokenResponse } from "~/services/github/get-copilot-token"
-import type { DeviceCodeResponse } from "~/services/github/get-device-code"
+import type { CodexCredentials } from "@copilot-api/runtime/auth/oauth/codex"
+import type { GetCopilotTokenResponse } from "@copilot-api/runtime/auth/github/get-copilot-token"
+import type { DeviceCodeResponse } from "@copilot-api/runtime/auth/github/get-device-code"
 
 // This suite drives the real token.ts code in-process (counted by coverage),
 // unlike the Bun.spawnSync suites. Only token.ts's I/O/network collaborators are
@@ -119,9 +119,12 @@ let refreshCodexImpl: (
 ) => Promise<CodexCredentials>
 let getDeviceCodeImpl: () => Promise<DeviceCodeResponse>
 let pollAccessTokenImpl: (deviceCode: DeviceCodeResponse) => Promise<string>
+let getGitHubUserImpl: () => Promise<{ id: number; login: string }>
+let getCopilotTokenImpl: () => Promise<GetCopilotTokenResponse>
 let getCopilotUsageImpl: () => Promise<{
   endpoints: { api: string }
   login: string
+  copilot_plan?: string
   token_based_billing?: boolean
 } | null>
 
@@ -129,42 +132,51 @@ const notStubbed = (name: string) => () =>
   Promise.reject(new Error(`${name} not stubbed`))
 
 const realTimers = await import("node:timers/promises")
-const actualCodex = await import("~/lib/auth/oauth/codex")
+const actualCodex = await import("@copilot-api/runtime/auth/oauth/codex")
+const actualCopilotUsage =
+  await import("@copilot-api/runtime/auth/github/get-copilot-usage")
 
 await mock.module("node:timers/promises", () => ({
   ...realTimers,
   setTimeout: fakeDelay,
 }))
-await mock.module("~/lib/auth/oauth/codex", () => ({
+await mock.module("@copilot-api/runtime/auth/oauth/codex", () => ({
   ...actualCodex,
   refreshCodexCredentials: (credentials: CodexCredentials) =>
     refreshCodexImpl(credentials),
 }))
-await mock.module("~/services/github/get-device-code", () => ({
+await mock.module("@copilot-api/runtime/auth/github/get-device-code", () => ({
   getDeviceCode: () => getDeviceCodeImpl(),
 }))
-await mock.module("~/services/github/poll-access-token", () => ({
+await mock.module("@copilot-api/runtime/auth/github/poll-access-token", () => ({
   pollAccessToken: (deviceCode: DeviceCodeResponse) =>
     pollAccessTokenImpl(deviceCode),
 }))
-await mock.module("~/services/github/get-copilot-usage", () => ({
+await mock.module("@copilot-api/runtime/auth/github/get-user", () => ({
+  getGitHubUser: () => getGitHubUserImpl(),
+}))
+await mock.module("@copilot-api/runtime/auth/github/get-copilot-token", () => ({
+  getCopilotToken: () => getCopilotTokenImpl(),
+}))
+await mock.module("@copilot-api/runtime/auth/github/get-copilot-usage", () => ({
+  ...actualCopilotUsage,
   getCopilotUsage: () => getCopilotUsageImpl(),
 }))
 
 const {
   invalidateCodexRuntime,
+  loginCopilotAccount,
   logUser,
   persistCodexCredentials,
   refreshCodexCredentialsOnce,
   setupCodexToken,
   setupCopilotToken,
-  setupGitHubToken,
   stopCodexRefreshLoop,
   stopCopilotRefreshLoop,
-} = await import("~/lib/auth/token")
-const { PATHS } = await import("~/lib/storage/paths")
-const { state } = await import("~/lib/state")
-const { invalidateConfigCache } = await import("~/lib/config")
+} = await import("@copilot-api/runtime/auth/token")
+const { PATHS } = await import("@copilot-api/runtime/storage/paths")
+const { state } = await import("@copilot-api/runtime/state")
+const { invalidateConfigCache } = await import("@copilot-api/runtime/config")
 const { HTTPError } = await import("~/lib/http/error")
 
 const originalPaths = { ...PATHS }
@@ -227,6 +239,10 @@ beforeEach(() => {
   getDeviceCodeImpl = notStubbed("getDeviceCode")
   pollAccessTokenImpl = () =>
     Promise.reject(new Error("pollAccessToken not stubbed"))
+  getGitHubUserImpl = () =>
+    Promise.reject(new Error("getGitHubUser not stubbed"))
+  getCopilotTokenImpl = () =>
+    Promise.resolve(copilotResponse("cp-verify", 1800))
   getCopilotUsageImpl = () => Promise.resolve(null)
 
   state.githubToken = undefined
@@ -389,64 +405,73 @@ test("the Copilot refresh loop keeps the old token and retries after a failed re
   expect(timers.length).toBeGreaterThan(0)
 })
 
-// --- setupGitHubToken ---
+// --- loginCopilotAccount ---
 
-test("setupGitHubToken loads a cached token and logs the user in", async () => {
-  fs.writeFileSync(PATHS.GITHUB_TOKEN_PATH, "gho_cached_token\n", "utf8")
-  getCopilotUsageImpl = () =>
-    Promise.resolve({
-      login: "cached-user",
-      endpoints: { api: "https://api.githubcopilot.com" },
-    })
-
-  await setupGitHubToken()
-
-  expect(state.githubToken).toBe("gho_cached_token")
-  expect(state.userName).toBe("cached-user")
-})
-
-test("setupGitHubToken runs the device flow and persists a new token", async () => {
+test("loginCopilotAccount runs the device flow and persists a new account", async () => {
   getDeviceCodeImpl = () => Promise.resolve(deviceCode())
   pollAccessTokenImpl = () => Promise.resolve("gho_new_token")
+  getGitHubUserImpl = () => Promise.resolve({ id: 101, login: "new-user" })
   getCopilotUsageImpl = () =>
     Promise.resolve({
       login: "new-user",
+      copilot_plan: "individual",
       endpoints: { api: "https://api.githubcopilot.com" },
     })
 
-  await setupGitHubToken()
+  const account = await loginCopilotAccount("work")
 
-  expect(state.githubToken).toBe("gho_new_token")
-  expect(state.userName).toBe("new-user")
-  expect(fs.readFileSync(PATHS.GITHUB_TOKEN_PATH, "utf8")).toBe("gho_new_token")
+  expect(account).toMatchObject({
+    accountId: "101",
+    login: "new-user",
+    alias: "work",
+    active: true,
+  })
+  const saved = JSON.parse(
+    fs.readFileSync(`${PATHS.GITHUB_TOKEN_PATH}.accounts.json`, "utf8"),
+  ) as {
+    activeAccountId: string
+    accounts: Array<{ accountId: string; login: string; token: string }>
+  }
+  expect(saved.activeAccountId).toBe("101")
+  expect(saved.accounts[0]).toMatchObject({
+    accountId: "101",
+    login: "new-user",
+    token: "gho_new_token",
+  })
 })
 
-test("setupGitHubToken forces a new login even when a token is cached", async () => {
-  fs.writeFileSync(PATHS.GITHUB_TOKEN_PATH, "gho_old_token\n", "utf8")
+test("loginCopilotAccount refreshes an existing account token on re-login", async () => {
   getDeviceCodeImpl = () => Promise.resolve(deviceCode())
-  pollAccessTokenImpl = () => Promise.resolve("gho_forced_token")
+  pollAccessTokenImpl = () => Promise.resolve("gho_first_token")
+  getGitHubUserImpl = () => Promise.resolve({ id: 202, login: "forced-user" })
   getCopilotUsageImpl = () =>
     Promise.resolve({
       login: "forced-user",
+      copilot_plan: "business",
       endpoints: { api: "https://api.githubcopilot.com" },
     })
 
-  await setupGitHubToken({ force: true })
+  await loginCopilotAccount()
+  pollAccessTokenImpl = () => Promise.resolve("gho_forced_token")
+  await loginCopilotAccount()
 
-  expect(state.githubToken).toBe("gho_forced_token")
-  expect(fs.readFileSync(PATHS.GITHUB_TOKEN_PATH, "utf8")).toBe(
-    "gho_forced_token",
-  )
+  const saved = JSON.parse(
+    fs.readFileSync(`${PATHS.GITHUB_TOKEN_PATH}.accounts.json`, "utf8"),
+  ) as {
+    accounts: Array<{ accountId: string; token: string }>
+  }
+  expect(saved.accounts).toHaveLength(1)
+  expect(saved.accounts[0]?.token).toBe("gho_forced_token")
 })
 
-test("setupGitHubToken surfaces an HTTPError from the device code request", async () => {
+test("loginCopilotAccount surfaces an HTTPError from the device code request", async () => {
   const httpError = new HTTPError(
     "boom",
     Response.json({ error: "bad" }, { status: 400 }),
   )
   getDeviceCodeImpl = () => Promise.reject(httpError)
 
-  expect(await rejection(setupGitHubToken())).toBe(httpError)
+  expect(await rejection(loginCopilotAccount())).toBe(httpError)
 })
 
 // --- setupCodexToken: selection branches ---

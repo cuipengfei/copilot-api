@@ -2,15 +2,15 @@ import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 import { Hono } from "hono"
 import type { ReadableStreamDefaultReader as WebStreamReader } from "node:stream/web"
 
-import type { ResolvedProviderConfig } from "~/lib/config"
-import { installModelsDevCatalog } from "~/lib/catalog/models-dev-cache"
-import { state } from "~/lib/state"
+import type { ResolvedProviderConfig } from "@copilot-api/runtime/config"
+import { installModelsDevCatalog } from "@copilot-api/runtime/catalog/models-dev-cache"
+import { state } from "@copilot-api/runtime/state"
 import type { ResponsesPayload, ResponsesResult } from "~/lib/types/responses"
 import { encodeMessagesCompaction } from "~/routes/responses/messages-translation"
 import { COMPACTION_REPLAY_PROMPT } from "~/routes/responses/messages-translation/constants"
 import { codexResponsesDependencies } from "~/services/codex/create-responses"
 
-import { modelsDevCatalogFixture } from "./fixtures/models-dev-catalog"
+import { modelsDevCatalogFixture } from "@copilot-api/runtime/testing/models-dev-catalog"
 
 import { createResponsesResult } from "./fixtures/responses"
 
@@ -192,7 +192,11 @@ describe("OpenCode provider Responses forwarding", () => {
         const body = parseJsonRequestBody(init?.body) as ResponsesPayload
         expect(body.model).toBe(model)
         expect(body.input).toEqual(payload.input)
-        expect(body.reasoning).toEqual({ effort: "high", summary: "auto" })
+        expect(body.reasoning).toEqual(
+          provider === "xai" ?
+            { context: "auto", effort: "high", summary: "concise" }
+          : { effort: "high", summary: "auto" },
+        )
         expect(body).not.toHaveProperty("output_config")
       } finally {
         state.codexAccessToken = originalAccessToken
@@ -273,6 +277,97 @@ describe("OpenCode provider Responses forwarding", () => {
       codexResponsesDependencies.isResponsesApiWebSocketEnabled =
         originalWebSocketEnabled
     }
+  })
+
+  test.each([
+    { path: "/v1/responses", model: "xai/grok-4.7" },
+    { path: "/xai/v1/responses", model: "grok-4.7" },
+  ])(
+    "routes OpenCode xAI requests on $path through the Messages adapter",
+    async ({ path, model }) => {
+      providerConfig = {
+        apiKey: "provider-key",
+        authType: "authorization",
+        baseUrl: "https://xai.example",
+        models: {
+          "grok-4.7": { reasoningEfforts: ["low", "medium", "high", "xhigh"] },
+        },
+        name: "xai",
+        type: "openai-responses",
+      }
+
+      const response = await createApp().request(path, {
+        body: JSON.stringify({
+          input: "hello",
+          instructions: "Be concise",
+          max_output_tokens: 4096,
+          metadata: { source: "opencode" },
+          model,
+          reasoning: { effort: "max" },
+          temperature: 0.7,
+          top_p: 0.9,
+        }),
+        headers: {
+          "content-type": "application/json",
+          "user-agent": "opencode/2.0.24",
+        },
+        method: "POST",
+      })
+
+      expect(response.status).toBe(200)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      const [url, init] = fetchMock.mock.calls[0]
+      expect(url).toBe("https://xai.example/v1/responses")
+      const body = parseJsonRequestBody(init?.body) as ResponsesPayload
+      expect(body.model).toBe("grok-4.7")
+      expect(body.instructions).toBeUndefined()
+      expect(body.metadata).toBeUndefined()
+      expect(body.temperature).toBeUndefined()
+      expect(body.top_p).toBeUndefined()
+      expect(body.max_output_tokens).toBeUndefined()
+      expect(body.reasoning).toEqual({
+        context: "auto",
+        effort: "xhigh",
+        summary: "concise",
+      })
+      expect(body.input).toMatchObject([
+        { role: "system", type: "message" },
+        { role: "user", type: "message" },
+      ])
+    },
+  )
+
+  test("keeps codex-prefixed provider models on the native Responses route for OpenCode clients", async () => {
+    providerConfig = {
+      apiKey: "provider-key",
+      authType: "authorization",
+      baseUrl: "https://openai-responses.example",
+      models: { "codex-mini-latest": {} },
+      name: "openai",
+      type: "openai-responses",
+    }
+
+    const response = await createApp().request("/openai/v1/responses", {
+      body: JSON.stringify({
+        input: "hello",
+        model: "codex-mini-latest",
+      }),
+      headers: {
+        "content-type": "application/json",
+        "user-agent": "opencode/2.0.24",
+      },
+      method: "POST",
+    })
+
+    expect(response.status).toBe(200)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const body = parseJsonRequestBody(
+      fetchMock.mock.calls[0][1]?.body,
+    ) as ResponsesPayload
+    expect(body).toMatchObject({
+      input: "hello",
+      model: "codex-mini-latest",
+    })
   })
 })
 

@@ -21,6 +21,7 @@ export const DEFAULT_INSTANCE_COOLDOWN_MS = 18_000_000 // 300 min (5h): exhauste
 
 // Helper paths are forwarded but never recorded, based only on URL pathname, not model names.
 const AUXILIARY_PATHNAMES: ReadonlySet<string> = new Set([
+  "/health",
   "/embeddings",
   "/v1/embeddings",
   "/decisions",

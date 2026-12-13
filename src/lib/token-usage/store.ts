@@ -7,7 +7,7 @@ import type {
   TokenUsagePageInput,
   TokenUsagePeriod,
   TokenUsageQuery,
-} from "~/lib/types/token-usage"
+} from "@copilot-api/core/types/token-usage"
 
 import {
   createEmptyDailySummary,
@@ -64,7 +64,7 @@ export type {
   TokenUsageTotals,
   UsageTokens,
   VideoUsageJob,
-} from "~/lib/types/token-usage"
+} from "@copilot-api/core/types/token-usage"
 
 export function enqueueTokenUsageWrite(event: PersistedTokenUsageEvent): void {
   if (!isTokenUsageStorageEnabled()) return
@@ -79,13 +79,14 @@ export function enqueueTokenUsageWrite(event: PersistedTokenUsageEvent): void {
 
 export function enqueueTokenUsageTiming(timing: RequestTiming): void {
   if (!isTokenUsageStorageEnabled()) return
-  const { id, firstTokenMs, durationMs, outcome } = timing
+  const { id, firstTokenMs, durationMs, safeguardDurationMs, outcome } = timing
   void (async () => {
     try {
       await getUsageWorker().execute("writeTokenUsageTiming", {
         id,
         firstTokenMs,
         durationMs,
+        safeguardDurationMs,
         outcome,
       })
     } catch (error) {

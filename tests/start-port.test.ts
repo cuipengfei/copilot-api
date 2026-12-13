@@ -51,6 +51,7 @@ test.each(["0", "65536", "4141.5", "abc", "", "  ", "-1", "1e3"])(
         g: "",
         p: value,
         v: false,
+        "console-setup": false,
       },
       cmd: start,
       rawArgs: ["--port", value],

@@ -16,9 +16,9 @@ import {
   getClientVersions,
   invalidateConfigCache,
   reloadConfig,
-} from "~/lib/config/config-store"
-import { state } from "~/lib/state"
-import { PATHS, reconfigurePaths } from "~/lib/storage/paths"
+} from "@copilot-api/runtime/config/config-store"
+import { state } from "@copilot-api/runtime/state"
+import { PATHS, reconfigurePaths } from "@copilot-api/runtime/storage/paths"
 import { cacheVSCodeVersion } from "~/services/vscode-env"
 import { getVSCodeVersion } from "~/services/get-vscode-version"
 

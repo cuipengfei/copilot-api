@@ -6,12 +6,12 @@ import path from "node:path"
 import { fileURLToPath } from "node:url"
 
 import { createVarietyCases } from "../.agents/skills/copilot-backend-tester/scripts/auto-variety-prompts.mjs"
-import { openProbeHistory } from "../src/lib/auto-probe-history"
+import { openProbeHistory } from "~/services/copilot/auto-probe-history"
 import {
   createProbeCondition,
   getProbeConditions,
   HARD_QUESTION,
-} from "../src/lib/auto-probe-prompts"
+} from "~/services/copilot/auto-probe-prompts"
 
 const varietyCases = await createVarietyCases()
 const fusionPrompts = [

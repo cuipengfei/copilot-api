@@ -1,11 +1,14 @@
 import type { Context } from "hono"
 
 import { events } from "fetch-event-stream"
-import { streamSSE } from "hono/streaming"
 
-import type { ResolvedProviderConfig } from "~/lib/config"
+import type { ResolvedProviderConfig } from "@copilot-api/runtime/config"
 import { HTTPError } from "~/lib/http/error"
 import { recordGoogleFirstToken } from "~/lib/http/first-token"
+import {
+  streamGeneratedMessages,
+  withoutMessagesSafeguards,
+} from "~/lib/http/messages-safeguards"
 import { createHandlerLogger, debugJson } from "~/lib/logger"
 import { writeSSEIfConnected } from "~/lib/http/sse"
 import {
@@ -35,7 +38,11 @@ export async function handleGoogleProviderMessages(
   provider: ResolvedProviderConfig,
   usageEndpoint?: TokenUsageEndpoint,
 ): Promise<Response> {
-  debugJson(logger, "provider.messages.google.original_request", payload)
+  debugJson(
+    logger,
+    "provider.messages.google.original_request",
+    withoutMessagesSafeguards(payload),
+  )
   const translated = translateAnthropicToGoogle(payload)
   const modelConfig = provider.models?.[payload.model]
   const extraGenerationConfig = modelConfig?.extraBody?.generationConfig
@@ -72,8 +79,10 @@ export async function handleGoogleProviderMessages(
   if (!upstream.ok)
     throw new HTTPError("Failed to create Google response", upstream)
   const recordUsage = createProviderTokenUsageRecorder({
+    baseUrl: provider.baseUrl,
     endpoint: usageEndpoint ?? "provider_messages",
     model: payload.model,
+    modelsDevProviderId: provider.modelsDevProviderId,
     providerName: provider.name,
     pricing: modelConfig?.pricing,
     pricingCurrency: provider.pricingCurrency,
@@ -86,7 +95,7 @@ export async function handleGoogleProviderMessages(
     recordUsage(normalizeAnthropicUsage(response.usage))
     return c.json(response)
   }
-  return streamSSE(c, async (stream) => {
+  return streamGeneratedMessages(c, async (stream) => {
     const translator = new GoogleMessagesStreamTranslator(payload.model)
     stream.onAbort(() => controller.abort())
     const writeEvents = async (items: Array<AnthropicStreamEventData>) => {

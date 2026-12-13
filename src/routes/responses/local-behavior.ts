@@ -1,6 +1,6 @@
 import consola from "consola"
 
-import { resolveEffortForLog } from "~/lib/config"
+import { resolveEffortForLog } from "@copilot-api/runtime/config"
 import { HTTPError } from "~/lib/http/error"
 import {
   colorizeModel,

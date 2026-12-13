@@ -16,28 +16,39 @@ import path from "node:path"
 import type { ResponsesPayload } from "~/lib/types/responses"
 import type { TelemetryRequestContext } from "~/services/telemetry/types"
 
-import { getAttachedPremiumInfo } from "../src/lib/logger"
-import { getAttachedResponseHeaders } from "../src/lib/response-headers"
+import { getAttachedPremiumInfo } from "~/lib/logger"
+import { getAttachedResponseHeaders } from "~/lib/response-headers"
 import {
   copilotHeaders,
   copilotWebSocketHeaders,
   prepareForCompact,
   prepareInteractionHeaders,
-} from "~/lib/providers/api-config"
-import { COMPACT_REQUEST } from "~/lib/http/compact"
-import { getConfig, invalidateConfigCache } from "~/lib/config"
-import { PATHS } from "~/lib/storage/paths"
-import { state } from "~/lib/state"
+} from "@copilot-api/runtime/providers/api-config"
+import {
+  COMPACT_AUTO_CONTINUE,
+  COMPACT_REQUEST,
+} from "@copilot-api/runtime/http/compact"
+import { getConfig, invalidateConfigCache } from "@copilot-api/runtime/config"
+import { PATHS } from "@copilot-api/runtime/storage/paths"
+import { state } from "@copilot-api/runtime/state"
 import { translateAnthropicMessagesToResponsesPayload } from "~/routes/messages/responses-translation"
+import { HTTPError } from "~/lib/http/error"
 import {
   buildResponsesWebSocketPoolKey,
   buildResponsesWebSocketPayload,
   buildResponsesWebSocketUrl,
   createResponses,
   prepareResponsesWebSocketRequest,
-} from "../src/services/copilot/create-responses"
-import { hasStrippableReasoningItem } from "../src/services/copilot/responses-compat"
-import * as telemetryModule from "../src/services/telemetry/telemetry"
+} from "~/services/copilot/create-responses"
+import { hasStrippableReasoningItem } from "~/services/copilot/responses-compat"
+import * as runtimeModule from "~/services/copilot/runtime"
+import * as telemetryModule from "~/services/telemetry/telemetry"
+
+import {
+  createResponsesResult,
+  replayedCopilotInput,
+  replayedCopilotInputWithoutState,
+} from "./fixtures/responses"
 
 const originalFetch = globalThis.fetch
 const originalOauthApp = process.env.COPILOT_API_OAUTH_APP
@@ -56,15 +67,18 @@ const originalState = {
 
 // Telemetry mock (captures modelCallId for assertions)
 let capturedModelCallId: string | undefined
+let capturedTelemetryContext: TelemetryRequestContext | undefined
 
 // Helper: create non-stream fetch mock
 const createFetchMock = () =>
   mock(
-    (_url: string, opts: { body?: string; headers: Record<string, string> }) =>
-      Promise.resolve({
-        ok: true,
-        json: () =>
-          Promise.resolve({
+    (
+      _url: string,
+      opts: { body?: string; headers: Record<string, string> },
+    ): Promise<Response> =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
             id: "resp-123",
             output: [
               {
@@ -77,13 +91,17 @@ const createFetchMock = () =>
             incomplete_details: null,
             error: null,
           }),
-        text: () => Promise.resolve('{"itemsReceived":1,"itemsAccepted":1}'),
-        headers: new Headers({
-          ...opts.headers,
-          "x-quota-snapshot-premium_interactions":
-            "ent=300&ov=0.0&ovPerm=false&rem=35.5&rst=2026-04-01T00%3A00%3A00Z",
-        }),
-      }),
+          {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              ...opts.headers,
+              "x-quota-snapshot-premium_interactions":
+                "ent=300&ov=0.0&ovPerm=false&rem=35.5&rst=2026-04-01T00%3A00%3A00Z",
+            },
+          },
+        ),
+      ),
   )
 
 // Helper: create stream fetch mock
@@ -138,6 +156,7 @@ beforeEach(() => {
   state.vsCodeSessionId = "session-1"
   state.vsCodeVersion = "1.144.0"
   capturedModelCallId = undefined
+  capturedTelemetryContext = undefined
   capturedTrackRequestSentRequestId = undefined
   capturedScheduleFeedbackRequestId = undefined
   capturedSchedulePostResponseRequestId = undefined
@@ -149,6 +168,7 @@ beforeEach(() => {
   spyOn(telemetryModule, "trackRequestSent").mockImplementation((options) => {
     capturedTrackRequestSentRequestId = options.context.requestId
     capturedModelCallId = options.modelCallId
+    capturedTelemetryContext = options.context
   })
   spyOn(telemetryModule, "trackResponseSuccess").mockImplementation(() => {})
   spyOn(telemetryModule, "trackResponseError").mockImplementation(() => {})
@@ -227,6 +247,87 @@ test("forces X-Initiator to agent when state.forceAgent is true", async () => {
     fetchMock.mock.calls[callIndex][1] as { headers: Record<string, string> }
   ).headers
   expect(headers["x-initiator"]).toBe("agent")
+})
+
+test("pre-aborted requests stop during runtime resolution", async () => {
+  state.copilotToken = undefined
+  const controller = new AbortController()
+  const reason = new Error("client disconnected")
+  controller.abort(reason)
+  const runtimeSpy = spyOn(runtimeModule, "resolveCopilotRequestRuntime")
+
+  const error: unknown = await createResponses(
+    { model: "gpt-test", input: "hi" },
+    { vision: false, initiator: "user", clientSignal: controller.signal },
+  ).catch((caught: unknown) => caught)
+
+  expect(error).toBe(reason)
+  expect(runtimeSpy).toHaveBeenCalledWith(controller.signal)
+  expect(fetchMock).not.toHaveBeenCalled()
+})
+
+test("uses the resolved runtime for smart-agent and telemetry", async () => {
+  state.forceAgent = true
+  const runtime = {
+    ...state,
+    forceAgent: false,
+    copilotToken: "tid=abc123;exp=9999;sku=copilot_pro:responses-runtime",
+  }
+  spyOn(runtimeModule, "resolveCopilotRequestRuntime").mockResolvedValue(
+    runtime,
+  )
+  const responsesFetchMock = createFetchMock()
+  fetchMock.mockImplementation((url, opts) => {
+    switch (new URL(url).pathname) {
+      case "/auto":
+        return Promise.resolve(
+          Response.json({
+            selected_model: {
+              id: "gpt-test",
+              supported_endpoints: ["/responses"],
+            },
+            session_token: "responses-runtime-auto-session",
+            expires_at: Math.floor(Date.now() / 1000) + 3600,
+          }),
+        )
+      case "/model/fusion":
+        return Promise.resolve(
+          Response.json({
+            plan_version: "2",
+            fusion_pattern: "solo",
+            steps: [{ model_id: "gpt-test" }],
+            session: {
+              token: "responses-runtime-fusion-session",
+              expires_at: Math.floor(Date.now() / 1000) + 3600,
+            },
+          }),
+        )
+      case "/responses":
+        return responsesFetchMock(url, opts)
+      default:
+        throw new Error(`Unexpected request: ${url}`)
+    }
+  })
+
+  const result = await createResponses(
+    { model: "gpt-test", input: "hi" },
+    { vision: false, initiator: "user" },
+  )
+
+  const responseCalls = fetchMock.mock.calls.filter(
+    ([url]) => new URL(url).pathname === "/responses",
+  )
+  expect(responseCalls).toHaveLength(1)
+  const headers = responseCalls[0][1].headers
+  expect(headers["x-initiator"]).toBe("user")
+  expect(new Headers(headers).get("authorization")).toBe(
+    `Bearer ${runtime.copilotToken}`,
+  )
+  expect(result).toMatchObject({ id: "resp-123" })
+  expect(capturedTelemetryContext?.telemetryIdentity).toMatchObject({
+    tid: "abc123",
+    sku: "copilot_pro",
+  })
 })
 
 // ── Interaction headers tests ─────────────────────────────────────────────
@@ -313,7 +414,7 @@ describe("Interaction headers (Wave 1/2)", () => {
   ] as Array<{ models: Array<string> | undefined }>)(
     "preserves HTTP output token replay include for unlisted models with config %j",
     async ({ models }) => {
-      getConfig().noEncryptedOutputModels = models
+      getConfig().noEncryptedOutputModels = models ? [...models] : undefined
       const payload: ResponsesPayload = {
         include: ["reasoning.encrypted_content", "output.encrypted_content"],
         input: "hello",
@@ -384,6 +485,213 @@ describe("Interaction headers (Wave 1/2)", () => {
     expect(body).not.toHaveProperty("include")
     expect(payload.include).toEqual(["output.encrypted_content"])
   })
+
+  const rejectedInputItemResponse = (message: string) =>
+    new Response(JSON.stringify({ error: { message, code: "" } }), {
+      headers: { "content-type": "application/json" },
+      status: 400,
+    })
+
+  test.each([
+    "input item ID does not belong to this connection",
+    "input item does not belong to this connection",
+  ])(
+    "retries explicit HTTP compaction without Copilot input item state after %p",
+    async (message) => {
+      fetchMock.mockImplementationOnce(() =>
+        Promise.resolve(rejectedInputItemResponse(message)),
+      )
+      fetchMock.mockImplementationOnce(() =>
+        Promise.resolve(Response.json(createResponsesResult("gpt-test"))),
+      )
+      const trigger = { type: "compaction_trigger" }
+      const input = [...replayedCopilotInput, trigger]
+      const payload: ResponsesPayload = {
+        input: structuredClone(input),
+        model: "gpt-test",
+      }
+
+      const result = await createResponses(payload, {
+        initiator: "user",
+        requestId: "request-rejected-items",
+        vision: false,
+      })
+
+      expect(result).toMatchObject(createResponsesResult("gpt-test"))
+      const bodies = fetchMock.mock.calls.map(
+        ([, init]) => JSON.parse(init?.body as string) as ResponsesPayload,
+      )
+      expect(bodies.map((body) => body.input)).toEqual([
+        input,
+        [...replayedCopilotInputWithoutState, trigger],
+      ])
+      expect(payload.input).toEqual(input)
+    },
+  )
+
+  test("retries HTTP 401 for explicit compaction without rejected input item state", async () => {
+    fetchMock.mockImplementationOnce(() =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            error: {
+              message: "input item ID does not belong to this connection",
+            },
+          }),
+          { status: 401, headers: { "content-type": "application/json" } },
+        ),
+      ),
+    )
+    fetchMock.mockImplementationOnce(() =>
+      Promise.resolve(Response.json(createResponsesResult("gpt-test"))),
+    )
+    const payload: ResponsesPayload = {
+      input: structuredClone(replayedCopilotInput),
+      model: "gpt-test",
+    }
+
+    const result = await createResponses(payload, {
+      compactType: COMPACT_REQUEST,
+      initiator: "user",
+      requestId: "request-rejected-items-401",
+      vision: false,
+    })
+
+    expect(result).toMatchObject(createResponsesResult("gpt-test"))
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    const bodies = fetchMock.mock.calls.map(
+      ([, init]) => JSON.parse(init?.body as string) as ResponsesPayload,
+    )
+    expect(bodies.map((body) => body.input)).toEqual([
+      replayedCopilotInput,
+      replayedCopilotInputWithoutState,
+    ])
+    expect(payload.input).toEqual(replayedCopilotInput)
+  })
+
+  test("keeps learned reasoning replay from stripping explicit compaction input", async () => {
+    const message = "input item ID does not belong to this connection"
+    const options = {
+      initiator: "user" as const,
+      requestId: "request-learned-compaction",
+      reasoningReplayIdentity: "learned-compaction",
+      vision: false,
+    }
+    state.responsesReplayLearned.clear()
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        fetchMock.mockImplementationOnce(() =>
+          Promise.resolve(rejectedInputItemResponse(message)),
+        )
+        fetchMock.mockImplementationOnce(() =>
+          Promise.resolve(Response.json(createResponsesResult("gpt-test"))),
+        )
+      }
+      await createResponses(
+        { input: structuredClone(replayedCopilotInput), model: "gpt-test" },
+        options,
+      )
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      expect(state.responsesReplayLearned.size).toBe(1)
+      const trigger = { type: "compaction_trigger" }
+      const input = [...replayedCopilotInput, trigger]
+      const payload: ResponsesPayload = {
+        input: structuredClone(input),
+        model: "gpt-test",
+      }
+      const result = await createResponses(payload, options)
+      expect(result).toMatchObject(createResponsesResult("gpt-test"))
+      expect(fetchMock).toHaveBeenCalledTimes(4)
+      const bodies = fetchMock.mock.calls
+        .slice(2)
+        .map(([, init]) => JSON.parse(init?.body as string) as ResponsesPayload)
+      expect(bodies.map((body) => body.input)).toEqual([
+        input,
+        [...replayedCopilotInputWithoutState, trigger],
+      ])
+      expect(payload.input).toEqual(input)
+    } finally {
+      state.responsesReplayLearned.clear()
+    }
+  })
+
+  test.each([
+    { compactType: undefined, attempts: 1 },
+    { compactType: COMPACT_AUTO_CONTINUE, attempts: 1 },
+    { compactType: COMPACT_REQUEST, attempts: 2 },
+  ])(
+    "retries rejected history only for an explicit compact request %j",
+    async ({ compactType, attempts }) => {
+      const message = "input item ID does not belong to this connection"
+      for (let i = 0; i < attempts; i++) {
+        fetchMock.mockImplementationOnce(() =>
+          Promise.resolve(rejectedInputItemResponse(message)),
+        )
+      }
+      const error: unknown = await createResponses(
+        {
+          input: structuredClone(
+            replayedCopilotInput.filter(
+              (item) =>
+                item.type === "compaction"
+                || (item.type === "message" && typeof item.id === "string"),
+            ),
+          ),
+          model: "gpt-test",
+          context_management: [{ type: "compaction", compact_threshold: 1000 }],
+        },
+        {
+          compactType,
+          initiator: "user",
+          requestId: "replayed",
+          vision: false,
+        },
+      ).catch((caught: unknown) => caught)
+      expect(fetchMock).toHaveBeenCalledTimes(attempts)
+      expect(error).toBeInstanceOf(HTTPError)
+      expect(await (error as HTTPError).response.json()).toEqual({
+        error: { message, code: "" },
+      })
+    },
+  )
+
+  test.each([
+    {
+      input: "hello",
+      body: JSON.stringify({
+        error: {
+          message: "input item ID does not belong to this connection",
+          code: "",
+        },
+      }),
+    },
+    {
+      input: replayedCopilotInput,
+      body: JSON.stringify({ error: { message: "Invalid input", code: "" } }),
+    },
+    { input: replayedCopilotInput, body: "Bad Request" },
+  ])(
+    "forwards HTTP 400 errors that removing item state cannot fix: %p",
+    async ({ input, body }) => {
+      fetchMock.mockImplementationOnce(() =>
+        Promise.resolve(new Response(body, { status: 400 })),
+      )
+
+      const error: unknown = await createResponses(
+        { input: structuredClone(input), model: "gpt-test" },
+        {
+          initiator: "user",
+          requestId: "request-other-error",
+          compactType: COMPACT_REQUEST,
+          vision: false,
+        },
+      ).catch((caught: unknown) => caught)
+
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect(error).toBeInstanceOf(HTTPError)
+      expect(await (error as HTTPError).response.text()).toBe(body)
+    },
+  )
 
   test("sets subagent interaction headers for HTTP responses requests", async () => {
     const payload: ResponsesPayload = {

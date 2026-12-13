@@ -5,11 +5,6 @@ import { resolve } from 'path'
 
 export default defineConfig({
   main: {
-    resolve: {
-      alias: {
-        '~': resolve(__dirname, '../src'),
-      },
-    },
     plugins: [externalizeDepsPlugin()],
     build: {
       rollupOptions: {
@@ -20,11 +15,6 @@ export default defineConfig({
     },
   },
   preload: {
-    resolve: {
-      alias: {
-        '~': resolve(__dirname, '../src'),
-      },
-    },
     plugins: [externalizeDepsPlugin()],
     build: {
       rollupOptions: {
@@ -37,8 +27,8 @@ export default defineConfig({
   renderer: {
     root: '.',
     server: {
-      // The renderer imports the dependency-free shared hostname module
-      // from the repo root (../src); allow the dev server to serve it.
+      // The renderer imports browser-safe helpers from workspace packages under
+      // ../packages; allow the dev server to serve files from the repo root.
       fs: {
         allow: [resolve(__dirname, '..')],
       },

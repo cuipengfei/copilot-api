@@ -1,4 +1,4 @@
-import { getClientVersions } from "~/lib/config/config-store"
+import { getClientVersions } from "@copilot-api/runtime/config/config-store"
 
 /**
  * Build common telemetry properties shared across all events.

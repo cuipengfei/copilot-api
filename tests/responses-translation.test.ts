@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test"
 
-import { getExtraPromptForModel } from "~/lib/config"
+import { getExtraPromptForModel } from "@copilot-api/runtime/config"
 import { requestContext } from "~/lib/http/request-context"
 import { createMcpToolSearchSentinel } from "~/lib/cli/tool-search"
 import type { AnthropicMessagesPayload } from "~/lib/types/anthropic"
@@ -493,7 +493,7 @@ describe("translateAnthropicMessagesToResponsesPayload", () => {
     ])
   })
 
-  it.each<{ system: AnthropicMessagesPayload["system"] }>([
+  it.each<{ system: NonNullable<AnthropicMessagesPayload["system"]> }>([
     { system: "Review carefully." },
     {
       system: [
@@ -507,7 +507,7 @@ describe("translateAnthropicMessagesToResponsesPayload", () => {
       const result = translateAnthropicMessagesToResponsesPayload({
         model: "grok-4",
         max_tokens: 1024,
-        system,
+        system: typeof system === "string" ? system : [...system],
         messages: [{ role: "user", content: "First request" }],
       })
 
@@ -962,7 +962,7 @@ describe("translateAnthropicMessagesToResponsesPayload", () => {
       metadata: {
         user_id: jsonStyleUserId,
       },
-      tools,
+      tools: tools ? [...tools] : undefined,
     })
 
     expect(result).not.toHaveProperty("prompt_cache_key")

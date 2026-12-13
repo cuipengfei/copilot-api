@@ -2,11 +2,11 @@ import { events } from "fetch-event-stream"
 import type { Context } from "hono"
 import { streamSSE } from "hono/streaming"
 
-import { COMPACT_REQUEST } from "~/lib/http/compact"
+import { COMPACT_REQUEST } from "@copilot-api/runtime/http/compact"
 import { createHandlerLogger, debugJson } from "~/lib/logger"
 import { applyForwardableResponseHeaders } from "~/lib/response-headers"
 import { writeSSEIfConnected } from "~/lib/http/sse"
-import type { SubagentMarker } from "~/lib/http/subagent"
+import type { SubagentMarker } from "@copilot-api/runtime/http/subagent"
 import type { AnthropicResponse } from "~/lib/types/anthropic"
 import type {
   ResponseErrorEvent,

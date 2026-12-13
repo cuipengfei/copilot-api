@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import { describe, expect, mock, test } from "bun:test"
 
 const config: { autoDiscovery?: unknown } = {}
-await mock.module("~/lib/config/config-store", () => ({
+await mock.module("@copilot-api/runtime/config/config-store", () => ({
   getConfig: () => config,
 }))
 // Load after installing the config boundary mock so tests never read user configuration.
@@ -16,7 +16,7 @@ const {
   getIntelligenceProbePrompt,
   PREWARM_PROMPT,
   TARGET_CODE_PROMPT,
-} = await import("~/lib/auto-probe-prompts")
+} = await import("~/services/copilot/auto-probe-prompts")
 
 describe("shared probe conditions", () => {
   test("hashes the complete request tuple without altering prompt bytes", () => {

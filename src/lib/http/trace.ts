@@ -5,6 +5,7 @@ import {
   resolveTraceId,
   type RequestContext,
 } from "./request-context"
+import { resolveSubagentMarker } from "@copilot-api/runtime/http/subagent"
 import {
   getRootSessionIdFromHeaders,
   getSessionAffinityFromHeaders,
@@ -45,14 +46,7 @@ export const traceIdMiddleware: MiddlewareHandler = async (c, next) => {
       c.req.header("x-opencode-session-id")?.trim()
       || c.req.header("x-session-affinity")?.trim()
     if (opencodeRootId && currentSessionId) {
-      context.subagent =
-        opencodeRootId === currentSessionId ? null : (
-          {
-            session_id: opencodeRootId,
-            agent_id: currentSessionId,
-            agent_type: "subagent",
-          }
-        )
+      context.subagent = resolveSubagentMarker(opencodeRootId, currentSessionId)
     }
   }
 

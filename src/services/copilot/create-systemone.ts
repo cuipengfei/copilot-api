@@ -1,7 +1,10 @@
-import { copilotBaseUrl, copilotHeaders } from "~/lib/providers/api-config"
+import {
+  copilotBaseUrl,
+  copilotHeaders,
+} from "@copilot-api/runtime/providers/api-config"
 import { HTTPError } from "~/lib/http/error"
 import { attachResponseHeaders } from "~/lib/response-headers"
-import { state } from "~/lib/state"
+import { state } from "@copilot-api/runtime/state"
 import type { DecisionsUsage } from "~/services/copilot/create-decisions"
 
 export interface SystemOneRequest {

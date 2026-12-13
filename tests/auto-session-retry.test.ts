@@ -7,6 +7,7 @@ import {
   mock,
   spyOn,
   test,
+  vi,
 } from "bun:test"
 import { rejects } from "node:assert/strict"
 
@@ -20,14 +21,14 @@ import {
   registerFusionSelection,
   stopProbeScheduler,
   whenProbeSchedulerIdle,
-} from "../src/lib/auto-session"
-import { createProbeCondition } from "../src/lib/auto-probe-prompts"
-import { getConfig } from "../src/lib/config/config-store"
+} from "~/services/copilot/auto-session"
+import { createProbeCondition } from "~/services/copilot/auto-probe-prompts"
+import { getConfig } from "@copilot-api/runtime/config/config-store"
 import {
   HTTPError,
   UpstreamStreamInactivityTimeoutError,
 } from "../src/lib/http/error"
-import { state } from "../src/lib/state"
+import { state, type State } from "@copilot-api/runtime/state"
 import {
   attachAutoSessionToken,
   retryAfterAutoSessionTokenRejection,
@@ -72,8 +73,9 @@ interface SentRequest {
 
 const sent: Array<SentRequest> = []
 let generate: (request: SentRequest) => Response | Promise<Response>
-let discover: (path: string) => Response | Promise<Response>
+let discover: (path: string, init?: RequestInit) => Response | Promise<Response>
 let controlCalls: Array<string> = []
+let controlAuth: Array<string | null> = []
 
 const autoSelection = (
   model = MODEL,
@@ -162,6 +164,7 @@ beforeEach(() => {
   state.interactionId = "retry-interaction-id"
   sent.length = 0
   controlCalls = []
+  controlAuth = []
   generate = () => Response.json({ id: "ok" })
   discover = () =>
     Response.json({ error: { message: SENTINEL } }, { status: 403 })
@@ -171,9 +174,10 @@ beforeEach(() => {
       const path = new globalThis.URL(url).pathname
       if (path === "/auto" || path === "/model/fusion") {
         controlCalls.push(path)
+        controlAuth.push(new Headers(init?.headers).get("authorization"))
         if (controlCalls.length > 32)
           throw new Error("discovery request cap exceeded")
-        return discover(path)
+        return discover(path, init)
       }
       if (path !== "/responses") throw new Error("unexpected upstream endpoint")
       if (sent.length >= 8) throw new Error("generation request cap exceeded")
@@ -1040,6 +1044,660 @@ describe("error body pre-read boundaries", () => {
       expect(forwarded.status).toBe(status)
     },
   )
+})
+
+describe("secondary runtime isolation", () => {
+  const SECONDARY_TOKEN = "secondary-copilot-token"
+  const secondaryRuntime = (copilotToken = SECONDARY_TOKEN): State => ({
+    ...state,
+    copilotToken,
+    githubToken: "secondary-github-token",
+  })
+
+  const fusionResponse = (
+    model: string,
+    token: string,
+    expiresAt = Math.floor(Date.now() / 1000) + 3600,
+  ): Response =>
+    Response.json({
+      plan_version: "2",
+      fusion_pattern: "solo",
+      steps: [{ model_id: model }],
+      session: { token, expires_at: expiresAt },
+    })
+
+  test("a secondary runtime never borrows the startup account's pairings", async () => {
+    registerAuto()
+    registerFusion()
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${SECONDARY_TOKEN}`,
+    }
+
+    await attachAutoSessionToken(
+      headers,
+      MODEL,
+      "/responses",
+      secondaryRuntime(),
+    )
+
+    // On-demand probes now run under the secondary account's own identity.
+    expect(headers["Copilot-Session-Token"]).toBeUndefined()
+    expect(controlCalls).toEqual(["/model/fusion", "/auto"])
+    expect(JSON.stringify(controlAuth)).not.toContain(AUTH_TOKEN)
+    expect(JSON.stringify(controlAuth)).not.toContain(GITHUB_TOKEN)
+    expect((await selectionFor())?.sessionToken).toBe("fusion-token")
+  })
+
+  test("the startup account's own token cannot reach the secondary runtime's request", async () => {
+    registerAuto()
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${AUTH_TOKEN}`,
+    }
+
+    await attachAutoSessionToken(
+      headers,
+      MODEL,
+      "/responses",
+      secondaryRuntime(),
+    )
+
+    expect(headers["Copilot-Session-Token"]).toBeUndefined()
+    expect(controlCalls).toHaveLength(0)
+    expect((await selectionFor())?.sessionToken).toBe("auto-token")
+  })
+
+  test("a tokenless secondary rejection is returned unchanged and never invalidates the startup store", async () => {
+    registerAuto()
+    registerFusion()
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${SECONDARY_TOKEN}`,
+    }
+    await attachAutoSessionToken(
+      headers,
+      MODEL,
+      "/responses",
+      secondaryRuntime(),
+    )
+    generate = () => new Response("secondary rejected", { status: 401 })
+
+    const response = await send(headers)
+
+    expect(response.status).toBe(401)
+    await response.text()
+    expect(sentTokens()).toEqual([null])
+    expect((await selectionFor())?.sessionToken).toBe("fusion-token")
+  })
+
+  test("an explicit startup runtime behaves exactly like the default one", async () => {
+    registerAuto()
+    registerFusion()
+    const headers = headersFor()
+    await attachAutoSessionToken(headers, MODEL, "/responses", { ...state })
+    expect(headers["Copilot-Session-Token"]).toBe("fusion-token")
+    generate = (request) =>
+      request.headers.has("Copilot-Session-Token") ?
+        new Response("token rejected", { status: 401 })
+      : Response.json({ id: "startup-clone-full-price" })
+
+    const response = await send(headers)
+
+    expect(await response.json()).toEqual({ id: "startup-clone-full-price" })
+    expect(sentTokens()).toEqual(["fusion-token", "auto-token", null])
+  })
+
+  test("a secondary account acquires, reuses, and invalidates only its own session token", async () => {
+    const TOKEN = "secondary-acquire-copilot-token"
+    discover = () =>
+      Response.json({
+        plan_version: "2",
+        fusion_pattern: "solo",
+        steps: [{ model_id: MODEL }],
+        session: {
+          token: "secondary-fusion-token",
+          expires_at: Math.floor(Date.now() / 1000) + 3600,
+        },
+      })
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${TOKEN}`,
+    }
+
+    await attachAutoSessionToken(
+      headers,
+      MODEL,
+      "/responses",
+      secondaryRuntime(TOKEN),
+    )
+
+    expect(headers["Copilot-Session-Token"]).toBe("secondary-fusion-token")
+    expect(controlCalls).toEqual(["/model/fusion"])
+    expect(JSON.stringify(controlAuth)).not.toContain(AUTH_TOKEN)
+
+    const reusedHeaders: Record<string, string> = {
+      Authorization: `Bearer ${TOKEN}`,
+    }
+    await attachAutoSessionToken(
+      reusedHeaders,
+      MODEL,
+      "/responses",
+      secondaryRuntime(TOKEN),
+    )
+    expect(reusedHeaders["Copilot-Session-Token"]).toBe(
+      "secondary-fusion-token",
+    )
+    expect(controlCalls).toEqual(["/model/fusion"])
+
+    generate = (request) =>
+      request.headers.has("Copilot-Session-Token") ?
+        new Response("token rejected", { status: 401 })
+      : Response.json({ id: "secondary-full-price-after-rejection" })
+
+    const response = await send(headers)
+
+    expect(await response.json()).toEqual({
+      id: "secondary-full-price-after-rejection",
+    })
+    expect(sentTokens()).toEqual(["secondary-fusion-token", null])
+    expect(await selectionFor()).toBeUndefined()
+
+    // The rejected token stays blocked per-store; a fresh attach cannot re-serve it.
+    const afterRejectionHeaders: Record<string, string> = {
+      Authorization: `Bearer ${TOKEN}`,
+    }
+    await attachAutoSessionToken(
+      afterRejectionHeaders,
+      MODEL,
+      "/responses",
+      secondaryRuntime(TOKEN),
+    )
+    expect(afterRejectionHeaders["Copilot-Session-Token"]).toBeUndefined()
+    expect(await selectionFor()).toBeUndefined()
+  })
+
+  test("concurrent secondary requests share one in-flight probe", async () => {
+    const TOKEN = "secondary-shared-copilot-token"
+    const releaseDiscovery = Promise.withResolvers<Response>()
+    discover = () => releaseDiscovery.promise
+    const firstHeaders: Record<string, string> = {
+      Authorization: `Bearer ${TOKEN}`,
+    }
+    const secondHeaders: Record<string, string> = {
+      Authorization: `Bearer ${TOKEN}`,
+    }
+
+    const first = attachAutoSessionToken(
+      firstHeaders,
+      MODEL,
+      "/responses",
+      secondaryRuntime(TOKEN),
+    )
+    const second = attachAutoSessionToken(
+      secondHeaders,
+      MODEL,
+      "/responses",
+      secondaryRuntime(TOKEN),
+    )
+    releaseDiscovery.resolve(
+      Response.json({
+        plan_version: "2",
+        fusion_pattern: "solo",
+        steps: [{ model_id: MODEL }],
+        session: {
+          token: "secondary-shared-fusion-token",
+          expires_at: Math.floor(Date.now() / 1000) + 3600,
+        },
+      }),
+    )
+    await Promise.all([first, second])
+
+    expect(controlCalls).toEqual(["/model/fusion"])
+    expect(firstHeaders["Copilot-Session-Token"]).toBe(
+      "secondary-shared-fusion-token",
+    )
+    expect(secondHeaders["Copilot-Session-Token"]).toBe(
+      "secondary-shared-fusion-token",
+    )
+  })
+
+  test("a secondary account probes Auto for non-Responses endpoints", async () => {
+    const TOKEN = "secondary-auto-copilot-token"
+    discover = (path) =>
+      path === "/auto" ?
+        Response.json(autoSelection(MODEL, "secondary-auto-token"))
+      : new Response("unused", { status: 404 })
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${TOKEN}`,
+    }
+
+    await attachAutoSessionToken(
+      headers,
+      MODEL,
+      "/chat/completions",
+      secondaryRuntime(TOKEN),
+    )
+
+    expect(headers["Copilot-Session-Token"]).toBe("secondary-auto-token")
+    expect(controlCalls).toEqual(["/auto"])
+  })
+
+  test("a non-target Fusion selection falls back to Auto without changing the business request", async () => {
+    const TOKEN = "secondary-target-fallback-auth"
+    registerFusion()
+    discover = (path) =>
+      path === "/model/fusion" ?
+        fusionResponse("model-b", "secondary-other-fusion")
+      : Response.json(autoSelection(MODEL, "secondary-target-auto"))
+    const headers = headersFor(TOKEN)
+    const runtime = secondaryRuntime(TOKEN)
+    await attachAutoSessionToken(headers, MODEL, "/responses", runtime)
+
+    const response = await send(headers)
+
+    expect(await response.json()).toEqual({ id: "ok" })
+    expect(sentTokens()).toEqual(["secondary-target-auto"])
+    expect(sent[0].payload).toEqual({
+      model: MODEL,
+      input: "keep the requested model",
+    })
+    expect(sent[0].headers.get("Authorization")).toBe(`Bearer ${TOKEN}`)
+    expect(controlCalls).toEqual(["/model/fusion", "/auto"])
+    expect(
+      (
+        await getAutoSessionForModel({
+          model: "model-b",
+          endpoint: "/responses",
+          runtime,
+          waitForDiscovery: false,
+        })
+      )?.sessionToken,
+    ).toBe("secondary-other-fusion")
+    expect((await selectionFor())?.sessionToken).toBe("fusion-token")
+  })
+
+  test("a bounded miss sends full price while its un-aborted late probe remains reusable", async () => {
+    const TOKEN = "secondary-bounded-late-auth"
+    const runtime = secondaryRuntime(TOKEN)
+    const released = Promise.withResolvers<Response>()
+    const started = Promise.withResolvers<void>()
+    let probeSignal: AbortSignal | null | undefined
+    discover = (_path, init) => {
+      probeSignal = init?.signal
+      started.resolve()
+      return released.promise
+    }
+    vi.useFakeTimers()
+    try {
+      const headers = headersFor(TOKEN)
+      let attached = false
+      const attachment = attachAutoSessionToken(
+        headers,
+        MODEL,
+        "/responses",
+        runtime,
+      ).then(() => {
+        attached = true
+      })
+      await started.promise
+      vi.advanceTimersByTime(1_999)
+      await Promise.resolve()
+      expect(attached).toBe(false)
+      vi.advanceTimersByTime(1)
+      await attachment
+      expect(attached).toBe(true)
+      const response = await send(headers)
+      expect(await response.json()).toEqual({ id: "ok" })
+      expect(sentTokens()).toEqual([null])
+      expect(probeSignal?.aborted).toBe(false)
+
+      const laterHeaders = headersFor(TOKEN)
+      const later = attachAutoSessionToken(
+        laterHeaders,
+        MODEL,
+        "/responses",
+        runtime,
+      )
+      released.resolve(fusionResponse(MODEL, "secondary-late-fusion"))
+      await later
+      expect(laterHeaders["Copilot-Session-Token"]).toBe(
+        "secondary-late-fusion",
+      )
+      expect(headers["Copilot-Session-Token"]).toBeUndefined()
+      const cachedHeaders = headersFor(TOKEN)
+      await attachAutoSessionToken(cachedHeaders, MODEL, "/responses", runtime)
+      expect(cachedHeaders["Copilot-Session-Token"]).toBe(
+        "secondary-late-fusion",
+      )
+      expect(controlCalls).toEqual(["/model/fusion"])
+    } finally {
+      released.resolve(fusionResponse(MODEL, "secondary-late-fusion"))
+      await attachAutoSessionToken(
+        headersFor(TOKEN),
+        MODEL,
+        "/responses",
+        runtime,
+      )
+      vi.advanceTimersByTime(3_600_000)
+      await Promise.resolve()
+      vi.useRealTimers()
+    }
+  })
+
+  test.each(["/responses", "/chat/completions"])(
+    "concurrent models and %s do not share target completion or miss cooldown",
+    async (endpoint) => {
+      const TOKEN = `secondary-concurrent-target-${endpoint}`
+      const runtime = secondaryRuntime(TOKEN)
+      const fusion = Promise.withResolvers<Response>()
+      const auto = Promise.withResolvers<Response>()
+      discover = (path) =>
+        path === "/model/fusion" ? fusion.promise : auto.promise
+      const firstHeaders = headersFor(TOKEN)
+      const secondHeaders = headersFor(TOKEN)
+      const missedHeaders = headersFor(TOKEN)
+      const first = attachAutoSessionToken(
+        firstHeaders,
+        MODEL,
+        "/responses",
+        runtime,
+      )
+      const second = attachAutoSessionToken(
+        secondHeaders,
+        "model-b",
+        endpoint,
+        runtime,
+      )
+      const missed = attachAutoSessionToken(
+        missedHeaders,
+        MODEL,
+        "/chat/completions",
+        runtime,
+      )
+      fusion.resolve(fusionResponse(MODEL, "secondary-concurrent-fusion"))
+      auto.resolve(
+        Response.json(autoSelection("model-b", "secondary-concurrent-auto")),
+      )
+      await Promise.all([first, second, missed])
+
+      expect(firstHeaders["Copilot-Session-Token"]).toBe(
+        "secondary-concurrent-fusion",
+      )
+      expect(secondHeaders["Copilot-Session-Token"]).toBe(
+        "secondary-concurrent-auto",
+      )
+      expect(missedHeaders["Copilot-Session-Token"]).toBeUndefined()
+      const usableHeaders = headersFor(TOKEN)
+      await attachAutoSessionToken(
+        usableHeaders,
+        "model-b",
+        "/chat/completions",
+        runtime,
+      )
+      expect(usableHeaders["Copilot-Session-Token"]).toBe(
+        "secondary-concurrent-auto",
+      )
+      expect(
+        controlCalls.filter((path) => path === "/model/fusion"),
+      ).toHaveLength(1)
+      expect(controlCalls.filter((path) => path === "/auto")).toHaveLength(1)
+    },
+  )
+
+  test("concurrent account probes and rejection never share credentials or invalidation", async () => {
+    const FIRST = "secondary-concurrent-first-auth"
+    const SECOND = "secondary-concurrent-second-auth"
+    registerFusion()
+    const firstDiscovery = Promise.withResolvers<Response>()
+    const secondDiscovery = Promise.withResolvers<Response>()
+    discover = (_path, init) =>
+      new Headers(init?.headers).get("authorization") === `Bearer ${FIRST}` ?
+        firstDiscovery.promise
+      : secondDiscovery.promise
+    const firstHeaders = headersFor(FIRST)
+    const secondHeaders = headersFor(SECOND)
+    const first = attachAutoSessionToken(
+      firstHeaders,
+      MODEL,
+      "/responses",
+      secondaryRuntime(FIRST),
+    )
+    const second = attachAutoSessionToken(
+      secondHeaders,
+      MODEL,
+      "/responses",
+      secondaryRuntime(SECOND),
+    )
+    firstDiscovery.resolve(fusionResponse(MODEL, "secondary-first-fusion"))
+    secondDiscovery.resolve(fusionResponse(MODEL, "secondary-second-fusion"))
+    await Promise.all([first, second])
+    generate = (request) =>
+      (
+        request.headers.get("Authorization") === `Bearer ${FIRST}`
+        && request.headers.has("Copilot-Session-Token")
+      ) ?
+        new Response("token rejected", { status: 401 })
+      : Response.json({ id: "account-success" })
+
+    expect(await (await send(firstHeaders)).json()).toEqual({
+      id: "account-success",
+    })
+    expect(await (await send(secondHeaders)).json()).toEqual({
+      id: "account-success",
+    })
+    expect(sentTokens()).toEqual([
+      "secondary-first-fusion",
+      null,
+      "secondary-second-fusion",
+    ])
+    const reused = headersFor(SECOND)
+    await attachAutoSessionToken(
+      reused,
+      MODEL,
+      "/responses",
+      secondaryRuntime(SECOND),
+    )
+    expect(reused["Copilot-Session-Token"]).toBe("secondary-second-fusion")
+    expect(controlAuth).toEqual([`Bearer ${FIRST}`, `Bearer ${SECOND}`])
+    expect((await selectionFor())?.sessionToken).toBe("fusion-token")
+  })
+
+  test.each(["fusion", "auto"] as const)(
+    "rotation during a secondary %s probe cannot commit into either wrong identity",
+    async (source) => {
+      const OLD = `secondary-rotation-${source}-old-auth`
+      const NEW = `secondary-rotation-${source}-new-auth`
+      const runtime = secondaryRuntime(OLD)
+      const pending = Promise.withResolvers<Response>()
+      const started = Promise.withResolvers<void>()
+      discover = (path, init) => {
+        const auth = new Headers(init?.headers).get("authorization")
+        if (auth === `Bearer ${NEW}`)
+          return fusionResponse(MODEL, "secondary-new-identity-session")
+        if (source === "auto" && path === "/model/fusion")
+          return fusionResponse("model-b", "secondary-old-other-model")
+        started.resolve()
+        return pending.promise
+      }
+      const oldHeaders = headersFor(OLD)
+      const oldAttachment = attachAutoSessionToken(
+        oldHeaders,
+        MODEL,
+        "/responses",
+        runtime,
+      )
+      await started.promise
+      runtime.copilotToken = NEW
+      const newHeaders = headersFor(NEW)
+      const newAttachment = attachAutoSessionToken(
+        newHeaders,
+        MODEL,
+        "/responses",
+        runtime,
+      )
+      pending.resolve(
+        source === "fusion" ?
+          fusionResponse(MODEL, "secondary-old-identity-session")
+        : Response.json(autoSelection(MODEL, "secondary-old-identity-session")),
+      )
+      await Promise.all([oldAttachment, newAttachment])
+
+      expect(oldHeaders["Copilot-Session-Token"]).toBeUndefined()
+      expect(newHeaders["Copilot-Session-Token"]).toBe(
+        "secondary-new-identity-session",
+      )
+      expect(
+        await getAutoSessionForModel({
+          model: MODEL,
+          endpoint: "/responses",
+          runtime: secondaryRuntime(OLD),
+          waitForDiscovery: false,
+        }),
+      ).toBeUndefined()
+      expect(
+        (
+          await getAutoSessionForModel({
+            model: MODEL,
+            endpoint: "/responses",
+            runtime,
+            waitForDiscovery: false,
+          })
+        )?.sessionToken,
+      ).toBe("secondary-new-identity-session")
+    },
+  )
+
+  test("secondary 401 and 400 rejection stays Fusion -> Auto -> full price and blocks rediscovery of rejected tokens", async () => {
+    const TOKEN = "secondary-finite-chain-auth"
+    const runtime = secondaryRuntime(TOKEN)
+    discover = (path) =>
+      path === "/model/fusion" ?
+        fusionResponse(MODEL, "secondary-chain-fusion")
+      : Response.json(autoSelection(MODEL, "secondary-chain-auto"))
+    const headers = headersFor(TOKEN)
+    await attachAutoSessionToken(headers, MODEL, "/responses", runtime)
+    const autoHeaders = headersFor(TOKEN)
+    await attachAutoSessionToken(
+      autoHeaders,
+      MODEL,
+      "/chat/completions",
+      runtime,
+    )
+    generate = () =>
+      sent.length < 3 ?
+        Response.json(
+          { error: { message: "Invalid session token" } },
+          { status: sent.length === 1 ? 401 : 400 },
+        )
+      : Response.json({ id: "secondary-chain-full-price" })
+
+    const response = await send(headers)
+
+    expect(await response.json()).toEqual({ id: "secondary-chain-full-price" })
+    expect(sentTokens()).toEqual([
+      "secondary-chain-fusion",
+      "secondary-chain-auto",
+      null,
+    ])
+    const afterRejection = headersFor(TOKEN)
+    await attachAutoSessionToken(afterRejection, MODEL, "/responses", runtime)
+    expect(afterRejection["Copilot-Session-Token"]).toBeUndefined()
+    expect(await selectionFor()).toBeUndefined()
+  })
+
+  test("a rejected secondary token cannot be replayed under the other source", async () => {
+    const TOKEN = "secondary-shared-source-token-auth"
+    const runtime = secondaryRuntime(TOKEN)
+    discover = (path) =>
+      path === "/model/fusion" ?
+        fusionResponse(MODEL, "secondary-same-session")
+      : Response.json(autoSelection(MODEL, "secondary-same-session"))
+    const headers = headersFor(TOKEN)
+    await attachAutoSessionToken(headers, MODEL, "/responses", runtime)
+    await attachAutoSessionToken(
+      headersFor(TOKEN),
+      MODEL,
+      "/chat/completions",
+      runtime,
+    )
+    generate = (request) =>
+      request.headers.has("Copilot-Session-Token") ?
+        new Response("token rejected", { status: 401 })
+      : Response.json({ id: "same-token-full-price" })
+
+    expect(await (await send(headers)).json()).toEqual({
+      id: "same-token-full-price",
+    })
+    expect(sentTokens()).toEqual(["secondary-same-session", null])
+  })
+
+  test("expired secondary pairings and rejected-token barriers permit a fresh server-issued pairing", async () => {
+    const TOKEN = "secondary-expiry-auth"
+    let now = Date.now()
+    spyOn(Date, "now").mockImplementation(() => now)
+    const runtime = secondaryRuntime(TOKEN)
+    let token = "secondary-expiring-session"
+    discover = () => fusionResponse(MODEL, token, Math.floor(now / 1000) + 10)
+    const headers = headersFor(TOKEN)
+    await attachAutoSessionToken(headers, MODEL, "/responses", runtime)
+    generate = (request) =>
+      request.headers.has("Copilot-Session-Token") ?
+        new Response("token rejected", { status: 401 })
+      : Response.json({ id: "expiry-full-price" })
+
+    expect(await (await send(headers)).json()).toEqual({
+      id: "expiry-full-price",
+    })
+    now += 11_000
+    const renewed = headersFor(TOKEN)
+    await attachAutoSessionToken(renewed, MODEL, "/responses", runtime)
+    expect(renewed["Copilot-Session-Token"]).toBe("secondary-expiring-session")
+    now += 11_000
+    token = "secondary-fresh-after-expiry"
+    const expired = headersFor(TOKEN)
+    await attachAutoSessionToken(expired, MODEL, "/responses", runtime)
+    expect(expired["Copilot-Session-Token"]).toBe(
+      "secondary-fresh-after-expiry",
+    )
+    expect(controlCalls).toEqual([
+      "/model/fusion",
+      "/model/fusion",
+      "/model/fusion",
+    ])
+  })
+
+  test("a secondary account pauses fusion after an unavailable signal and falls back to Auto", async () => {
+    const TOKEN = "secondary-fallback-copilot-token"
+    let autoModel = MODEL
+    discover = (path) =>
+      path === "/model/fusion" ?
+        new Response("no fusion", { status: 404 })
+      : Response.json(autoSelection(autoModel, "secondary-fallback-token"))
+
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${TOKEN}`,
+    }
+    await attachAutoSessionToken(
+      headers,
+      MODEL,
+      "/responses",
+      secondaryRuntime(TOKEN),
+    )
+    expect(headers["Copilot-Session-Token"]).toBe("secondary-fallback-token")
+    expect(controlCalls).toEqual(["/model/fusion", "/auto"])
+
+    autoModel = "model-b"
+    const otherHeaders: Record<string, string> = {
+      Authorization: `Bearer ${TOKEN}`,
+    }
+    await attachAutoSessionToken(
+      otherHeaders,
+      "model-b",
+      "/responses",
+      secondaryRuntime(TOKEN),
+    )
+    expect(otherHeaders["Copilot-Session-Token"]).toBe(
+      "secondary-fallback-token",
+    )
+    expect(controlCalls).toEqual(["/model/fusion", "/auto", "/auto"])
+  })
 })
 
 test("background refresh failure cannot terminate the full-price fallback", async () => {

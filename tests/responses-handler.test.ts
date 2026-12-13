@@ -11,8 +11,8 @@ import { Hono, type Context } from "hono"
 import { SSEStreamingApi } from "hono/streaming"
 
 import { attachResponseHeaders } from "../src/lib/response-headers"
-import * as autoSession from "~/lib/auto-session"
-import * as configModule from "~/lib/config"
+import * as autoSession from "~/services/copilot/auto-session"
+import * as configModule from "@copilot-api/runtime/config"
 import { HTTPError } from "~/lib/http/error"
 import { requestEventsMiddleware } from "~/lib/http/request-events"
 import type { TokenUsageEventRecord } from "~/lib/token-usage"
@@ -107,11 +107,11 @@ const createMessagesResponse = (
     usage: { input_tokens: 8, output_tokens: 2 },
   })
 
-const { state } = await import("~/lib/state")
+const { state } = await import("@copilot-api/runtime/state")
 const { closeUsageStore } = await import("~/lib/token-usage")
 const { traceIdMiddleware } = await import("~/lib/http/trace")
 const { tokenUsageRoute } = await import("~/routes/token-usage/route")
-const { responsesHandlerDependencies } =
+const { handleResponses, responsesHandlerDependencies } =
   await import("~/routes/responses/handler")
 const { responsesMessagesDependencies } =
   await import("~/routes/responses/messages-handler")
@@ -282,6 +282,34 @@ afterEach(async () => {
   Object.assign(responsesChatDependencies, defaultResponsesChatDependencies)
   Object.assign(responsesUtilsDependencies, defaultResponsesUtilsDependencies)
   Object.assign(taskTitleDependencies, defaultTaskTitleDependencies)
+})
+
+test("rejects a pre-aborted HTTP request before resolving or sending Responses", async () => {
+  const controller = new AbortController()
+  const reason = new Error("client cancelled before routing")
+  controller.abort(reason)
+  let failure: Error | undefined
+  const app = new Hono()
+  app.use(traceIdMiddleware)
+  app.onError((error) => {
+    failure = error
+    return new Response(null, { status: 499 })
+  })
+  app.post("/v1/responses", handleResponses)
+
+  const response = await app.request("/v1/responses", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "gpt-responses-test", input: "hello" }),
+    signal: controller.signal,
+  })
+
+  expect(response.status).toBe(499)
+  expect(failure).toBe(reason)
+  expect(createResponses).not.toHaveBeenCalled()
+  expect(
+    responsesMessagesDependencies.handleCompletionPayload,
+  ).not.toHaveBeenCalled()
 })
 
 describe("Responses reasoning summary defaults", () => {
@@ -1643,6 +1671,140 @@ describe("responses handler token usage", () => {
     expect(response.status).toBe(200)
     expect(createResponses).not.toHaveBeenCalled()
     expect(handleMessages).toHaveBeenCalledTimes(1)
+  })
+
+  test("routes non-gpt models with native Responses support through the Messages adapter for OpenCode clients without Codex tool tips", async () => {
+    state.models = {
+      object: "list",
+      data: [
+        {
+          capabilities: {
+            family: "grok",
+            limits: { max_prompt_tokens: 128000 },
+            object: "model_capabilities",
+            supports: { tool_calls: true },
+            tokenizer: "o200k_base",
+            type: "chat",
+          },
+          id: "grok-code-fast-1",
+          model_picker_enabled: true,
+          name: "Grok Code Fast 1",
+          object: "model",
+          preview: false,
+          supported_endpoints: ["/responses"],
+          vendor: "xai",
+          version: "test",
+        },
+      ],
+    }
+    const handleMessages = mock(
+      (_context: Context, _payload: AnthropicMessagesPayload) =>
+        Promise.resolve(
+          Response.json({
+            content: [{ type: "text", text: "hi" }],
+            id: "msg-opencode-native",
+            model: "grok-code-fast-1",
+            role: "assistant",
+            stop_reason: "end_turn",
+            stop_sequence: null,
+            type: "message",
+            usage: { input_tokens: 4, output_tokens: 2 },
+          }),
+        ),
+    )
+    responsesMessagesDependencies.handleCompletionPayload = handleMessages
+
+    const response = await createApp().request("/v1/responses", {
+      body: JSON.stringify({
+        model: "grok-code-fast-1",
+        instructions: "Base instructions",
+        input: "hello",
+      }),
+      headers: {
+        "content-type": "application/json",
+        "user-agent": "opencode/2.0.24",
+      },
+      method: "POST",
+    })
+
+    expect(response.status).toBe(200)
+    expect(createResponses).not.toHaveBeenCalled()
+    expect(handleMessages).toHaveBeenCalledTimes(1)
+    expect(handleMessages.mock.calls[0]?.[1].system).toEqual([
+      {
+        type: "text",
+        text: "Base instructions",
+        cache_control: { type: "ephemeral" },
+      },
+    ])
+  })
+
+  test("keeps gpt-prefixed chat fallback working for OpenCode clients when Responses endpoint is unavailable", async () => {
+    state.models = {
+      object: "list",
+      data: [
+        {
+          capabilities: {
+            family: "gpt",
+            limits: { max_prompt_tokens: 128000 },
+            object: "model_capabilities",
+            supports: { tool_calls: true },
+            tokenizer: "o200k_base",
+            type: "chat",
+          },
+          id: "gpt-4.1",
+          model_picker_enabled: true,
+          name: "GPT 4.1",
+          object: "model",
+          preview: false,
+          supported_endpoints: ["/chat/completions"],
+          vendor: "openai",
+          version: "test",
+        },
+      ],
+    }
+    const handleChat = mock((payload: ChatCompletionsPayload) =>
+      Promise.resolve({
+        id: "chatcmpl-opencode-gpt41",
+        object: "chat.completion",
+        created: 0,
+        model: payload.model,
+        choices: [
+          {
+            index: 0,
+            message: { content: "hi", role: "assistant" },
+            finish_reason: "stop",
+            logprobs: null,
+          },
+        ],
+        usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 },
+      } satisfies ChatCompletionResponse),
+    )
+    responsesChatDependencies.createChatCompletions = handleChat
+
+    const response = await createApp().request("/v1/responses", {
+      body: JSON.stringify({
+        model: "gpt-4.1",
+        input: "hello",
+      }),
+      headers: {
+        "content-type": "application/json",
+        "user-agent": "opencode/2.0.24",
+      },
+      method: "POST",
+    })
+
+    expect(response.status).toBe(200)
+    expect(createResponses).not.toHaveBeenCalled()
+    expect(handleChat).toHaveBeenCalledTimes(1)
+    expect(
+      responsesMessagesDependencies.handleCompletionPayload,
+    ).not.toHaveBeenCalled()
+    expect(await response.json()).toMatchObject({
+      model: "gpt-4.1",
+      output_text: "hi",
+      status: "completed",
+    })
   })
 
   test("injects tool call tips into the Messages adapter only for Codex clients", async () => {

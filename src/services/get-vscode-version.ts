@@ -1,4 +1,4 @@
-import { getClientVersions } from "~/lib/config/config-store"
+import { getClientVersions } from "@copilot-api/runtime/config/config-store"
 
 export async function getVSCodeVersion() {
   await Promise.resolve()

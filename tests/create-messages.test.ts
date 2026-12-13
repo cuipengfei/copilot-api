@@ -2,18 +2,21 @@ import { test, expect, mock, spyOn, afterEach, beforeEach } from "bun:test"
 
 import type { AnthropicMessagesPayload } from "../src/lib/types/anthropic"
 
-import * as configModule from "../src/lib/config"
+import * as configModule from "@copilot-api/runtime/config"
 import { getAttachedPremiumInfo } from "../src/lib/logger"
 import { getAttachedResponseHeaders } from "../src/lib/response-headers"
 import { clearSmartAgentCache } from "../src/lib/smart-agent"
-import { state } from "../src/lib/state"
+import { state } from "@copilot-api/runtime/state"
 import { createMessages } from "../src/services/copilot/create-messages"
+import * as runtimeModule from "../src/services/copilot/runtime"
 import * as telemetryModule from "../src/services/telemetry/telemetry"
+import type { TelemetryRequestContext } from "../src/services/telemetry/types"
 
 /* eslint-disable @typescript-eslint/no-non-null-assertion */
 
 // Telemetry mock (captures modelCallId for assertions)
 let capturedModelCallId: string | undefined
+let capturedTelemetryContext: TelemetryRequestContext | undefined
 
 const originalFetch = globalThis.fetch
 const originalTelemetryEnabled = state.copilotTelemetryEnabled
@@ -43,6 +46,7 @@ const getMessagesBody = (): string =>
 
 beforeEach(() => {
   capturedModelCallId = undefined
+  capturedTelemetryContext = undefined
   state.copilotTelemetryEnabled = false
   state.interactionId = "test-interaction-id"
   state.forceAgent = false
@@ -77,6 +81,7 @@ beforeEach(() => {
   // Capture modelCallId using spyOn (can be restored by mock.restore())
   spyOn(telemetryModule, "trackRequestSent").mockImplementation((options) => {
     capturedModelCallId = options.modelCallId
+    capturedTelemetryContext = options.context
   })
   spyOn(telemetryModule, "trackResponseSuccess").mockImplementation(() => {})
   spyOn(telemetryModule, "trackResponseError").mockImplementation(() => {})
@@ -615,4 +620,102 @@ test("X-Interaction-Type equals openai-intent (Wave 1/2)", async () => {
   await createMessages(payload, undefined)
   const headers = getMessagesHeaders()
   expect(headers["x-interaction-type"]).toBe(headers["openai-intent"])
+})
+
+test("uses the resolved runtime for smart-agent initiator resolution", async () => {
+  // Resolver runtime forces agent mode while global state does not:
+  // the header can only be "agent" if buildMessagesHeaders forwarded
+  // the resolved runtime into resolveInitiatorWithSmartAgent.
+  expect(state.forceAgent).toBe(false)
+  const fakeRuntime = {
+    ...state,
+    forceAgent: true,
+    githubToken: "test-github-token",
+  }
+  spyOn(runtimeModule, "resolveCopilotRequestRuntime").mockResolvedValue(
+    fakeRuntime,
+  )
+
+  const payload: AnthropicMessagesPayload = {
+    model: "claude-sonnet-4-20250514",
+    max_tokens: 1024,
+    messages: [{ role: "user", content: "hi" }],
+  }
+  await createMessages(payload, undefined, { initiator: "user" })
+
+  const headers = getMessagesHeaders()
+  expect(headers["x-initiator"]).toBe("agent")
+})
+
+test("derives telemetry identity from the resolved runtime", async () => {
+  // Global state's "test-token" has no tid/sku; only the resolver's runtime
+  // carries them, so this proves createMockRequestContext received it.
+  const fakeRuntime = {
+    ...state,
+    copilotToken: "tid=abc123;exp=9999;sku=copilot_pro:fake",
+  }
+  spyOn(runtimeModule, "resolveCopilotRequestRuntime").mockResolvedValue(
+    fakeRuntime,
+  )
+
+  const payload: AnthropicMessagesPayload = {
+    model: "claude-sonnet-4-20250514",
+    max_tokens: 1024,
+    messages: [{ role: "user", content: "hi" }],
+  }
+  await createMessages(payload, undefined)
+
+  expect(capturedTelemetryContext?.telemetryIdentity).toMatchObject({
+    tid: "abc123",
+    sku: "copilot_pro",
+  })
+})
+
+test("pre-aborted clientSignal short-circuits before token validation", async () => {
+  const originalToken = state.copilotToken
+  state.copilotToken = undefined
+  const controller = new AbortController()
+  controller.abort()
+
+  const payload: AnthropicMessagesPayload = {
+    model: "claude-sonnet-4-20250514",
+    max_tokens: 1024,
+    messages: [{ role: "user", content: "hi" }],
+  }
+
+  try {
+    await createMessages(payload, undefined, {
+      clientSignal: controller.signal,
+    })
+    expect.unreachable("Should have thrown")
+  } catch (error) {
+    // AbortError (not "Copilot token not found") proves the signal fires
+    // inside resolveCopilotRequestRuntime, before the token check.
+    expect((error as Error).name).toBe("AbortError")
+  } finally {
+    // eslint-disable-next-line require-atomic-updates
+    state.copilotToken = originalToken
+  }
+  expect(fetchMock).not.toHaveBeenCalled()
+})
+
+test("pre-aborted clientSignal issues no upstream request", async () => {
+  const controller = new AbortController()
+  controller.abort()
+
+  const payload: AnthropicMessagesPayload = {
+    model: "claude-sonnet-4-20250514",
+    max_tokens: 1024,
+    messages: [{ role: "user", content: "hi" }],
+  }
+
+  try {
+    await createMessages(payload, undefined, {
+      clientSignal: controller.signal,
+    })
+    expect.unreachable("Should have thrown")
+  } catch (error) {
+    expect((error as Error).name).toBe("AbortError")
+  }
+  expect(fetchMock).not.toHaveBeenCalled()
 })

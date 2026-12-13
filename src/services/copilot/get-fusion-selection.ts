@@ -4,15 +4,16 @@ import { z } from "zod"
 import {
   copilotBaseUrl,
   copilotModelsHeaders,
-} from "~/lib/providers/api-config"
+} from "@copilot-api/runtime/providers/api-config"
 import { HTTPError } from "~/lib/http/error"
-import { state } from "~/lib/state"
+import { state, type State } from "@copilot-api/runtime/state"
 
 export type FusionMode = "hydrafusion" | "hydrafusion-max"
 
 export interface FusionSelectionOptions {
   planVersion: "1" | "2"
   fusionMode?: FusionMode
+  runtime?: State
 }
 
 export interface FusionSelectionResponse {
@@ -76,10 +77,11 @@ export const getFusionSelection = async (
   prompt: string,
   options: FusionSelectionOptions = { planVersion: "2" },
 ): Promise<FusionSelectionResponse> => {
-  const response = await fetch(`${copilotBaseUrl(state)}/model/fusion`, {
+  const { runtime = state } = options
+  const response = await fetch(`${copilotBaseUrl(runtime)}/model/fusion`, {
     method: "POST",
     headers: {
-      ...copilotModelsHeaders(state),
+      ...copilotModelsHeaders(runtime),
       "content-type": "application/json",
     },
     body: JSON.stringify({

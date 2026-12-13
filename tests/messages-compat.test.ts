@@ -13,9 +13,9 @@ import {
   HTTPError,
   UpstreamStreamInactivityTimeoutError,
 } from "~/lib/http/error"
-import { state } from "~/lib/state"
+import { state } from "@copilot-api/runtime/state"
 import type { AnthropicMessagesPayload } from "~/lib/types/anthropic"
-import type { Model } from "~/lib/types/models"
+import type { Model } from "@copilot-api/core/types/models"
 import { isThinkingBlockError } from "~/services/copilot/error-body"
 import {
   buildAnthropicBetaHeader,

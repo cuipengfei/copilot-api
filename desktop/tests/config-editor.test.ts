@@ -3,12 +3,12 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-import { PATHS } from '../../src/lib/storage/paths'
+import { PATHS } from '@copilot-api/runtime/storage/paths'
 import {
   defaultConfig,
   invalidateConfigCache,
   writeConfigToDisk,
-} from '../../src/lib/config/config-store'
+} from '@copilot-api/runtime/config/config-store'
 import {
   createAppConfigEditor,
   configEditorReply,
@@ -26,11 +26,11 @@ import {
   serializeConfig,
   setConfigValue,
   validateConfigContent,
-} from '../src/lib/config-editor'
+} from '@copilot-api/core/config-editor'
 import {
   ConfigEditorError,
   unwrapConfigEditorReply,
-} from '../src/lib/config-editor-errors'
+} from '@copilot-api/core/config-editor-errors'
 
 const originalPath = PATHS.CONFIG_PATH
 let directory: string

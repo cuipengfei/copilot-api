@@ -1,8 +1,8 @@
 import { beforeEach, describe, expect, mock, test } from "bun:test"
 
-import type { ModelsResponse } from "../src/lib/types/models"
+import type { ModelsResponse } from "@copilot-api/core/types/models"
 
-import { state } from "../src/lib/state"
+import { state } from "@copilot-api/runtime/state"
 import rawModelsResponse from "./fixtures/copilot-models-raw-response.json"
 
 await mock.module("../src/services/copilot/get-models", () => ({

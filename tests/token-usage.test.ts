@@ -8,11 +8,11 @@ import {
 } from "bun:test"
 import { Hono } from "hono"
 
-import { installModelsDevCatalog } from "~/lib/catalog/models-dev-cache"
+import { installModelsDevCatalog } from "@copilot-api/runtime/catalog/models-dev-cache"
 import { requestContext } from "~/lib/http/request-context"
-import { copilotHeaders } from "~/lib/providers/api-config"
-import type { ResolvedProviderConfig } from "~/lib/types/config"
-import { state } from "~/lib/state"
+import { copilotHeaders } from "@copilot-api/runtime/providers/api-config"
+import type { ResolvedProviderConfig } from "@copilot-api/core/types/config"
+import { state } from "@copilot-api/runtime/state"
 import {
   closeUsageStore,
   createCopilotTokenUsageRecorder,
@@ -40,7 +40,7 @@ import { buildProviderUpstreamHeaders } from "~/services/providers/provider-prox
 import {
   modelsDevCatalogFixture,
   modelsDevProviderCatalogFixture,
-} from "./fixtures/models-dev-catalog"
+} from "@copilot-api/runtime/testing/models-dev-catalog"
 
 const DB_PATH_ENV = "COPILOT_API_SQLITE_DB_PATH"
 
@@ -905,6 +905,34 @@ describe("token usage storage", () => {
       session_id: "delayed-xai-session",
       trace_id: "trace-delayed-xai",
       upstream_credential: "xai-delayed-subject",
+    })
+  })
+
+  test("retains the captured root session id for delayed recorder calls outside requestContext", async () => {
+    const recordUsage = requestContext.run(
+      {
+        parentSessionId: undefined,
+        rootSessionId: "delayed-root-session",
+        sessionAffinity: "delayed-child-session",
+        startTime: Date.now(),
+        traceId: "trace-delayed-root-session",
+        userAgent: "test",
+      },
+      () =>
+        createCopilotTokenUsageRecorder({
+          endpoint: "responses",
+          model: "delayed-root",
+        }),
+    )
+
+    await Promise.resolve()
+    recordUsage({ input_tokens: 6 })
+
+    const page = await fetchEventsPage()
+    expect(page.items[0]).toMatchObject({
+      root_session_id: "delayed-root-session",
+      session_id: "delayed-child-session",
+      trace_id: "trace-delayed-root-session",
     })
   })
 

@@ -6,7 +6,7 @@ import {
   getChatCompletionFailure,
   guardChatCompletionsStream,
 } from "~/lib/http/chat-completions-stream"
-import { COMPACT_REQUEST } from "~/lib/http/compact"
+import { COMPACT_REQUEST } from "@copilot-api/runtime/http/compact"
 import { createHandlerLogger, writeStreamLog } from "~/lib/logger"
 import {
   applyForwardableResponseHeaders,
@@ -14,7 +14,7 @@ import {
   jsonWithForwardedHeaders,
 } from "~/lib/response-headers"
 import { writeSSEIfConnected } from "~/lib/http/sse"
-import type { SubagentMarker } from "~/lib/http/subagent"
+import type { SubagentMarker } from "@copilot-api/runtime/http/subagent"
 import {
   copilotUsageToTokens,
   createCopilotTokenUsageRecorder,
@@ -32,7 +32,7 @@ import type {
   ResponseStreamEvent,
   ResponsesPayload,
 } from "~/lib/types/responses"
-import { isAsyncIterable } from "~/lib/utils"
+import { hasTerminalCompactionTrigger, isAsyncIterable } from "~/lib/utils"
 import {
   CopilotChatCompletionsContextLengthError,
   createChatCompletions,
@@ -48,10 +48,7 @@ import {
   type ChatCompletionToResponsesStreamState,
 } from "./responses-from-chat"
 import { createResponsesStreamTerminalTracker } from "./stream-failure"
-import {
-  compactInputByLatestCompaction,
-  hasTerminalCompactionTrigger,
-} from "./utils"
+import { compactInputByLatestCompaction } from "./utils"
 
 const logger = createHandlerLogger("responses-chat-handler")
 

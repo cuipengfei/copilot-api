@@ -1,9 +1,24 @@
 import { describe, expect, test } from "bun:test"
 import { readdirSync, readFileSync } from "node:fs"
+import { isBuiltin } from "node:module"
 import { dirname, join, relative, resolve } from "node:path"
+
+import bumpConfig, {
+  createBumpConfig,
+  RELEASE_VERSION_FILES,
+  runBunLockfileSync,
+  syncWorkspaceLockfile,
+} from "../bump.config"
 
 const REPO_ROOT = resolve(import.meta.dir, "..")
 const SRC_ROOT = join(REPO_ROOT, "src")
+const TESTS_ROOT = join(REPO_ROOT, "tests")
+const CORE_ROOT = join(REPO_ROOT, "packages/core/src")
+const RUNTIME_ROOT = join(REPO_ROOT, "packages/runtime/src")
+const DESKTOP_SRC_ROOT = join(REPO_ROOT, "desktop/src")
+const DESKTOP_SHARED_ROOT = join(REPO_ROOT, "desktop/shared")
+const DESKTOP_ELECTRON_ROOT = join(REPO_ROOT, "desktop/electron")
+const DESKTOP_TESTS_ROOT = join(REPO_ROOT, "desktop/tests")
 
 const IMPORT_PATTERN =
   /(?:import|export)\s+(?:type\s+)?(?:[^;"']*?\s+from\s+)?["']([^"']+)["']|import\(\s*["']([^"']+)["']\s*\)/g
@@ -25,20 +40,19 @@ function toRepoRelative(filePath: string): string {
   return relative(REPO_ROOT, filePath).replaceAll("\\", "/")
 }
 
-function resolveInternalImport(
-  fromFile: string,
-  specifier: string,
-  srcFiles: Set<string>,
-): string | null {
-  let candidateBase: string
-  if (specifier.startsWith("~/")) {
-    candidateBase = join(SRC_ROOT, specifier.slice(2))
-  } else if (specifier.startsWith(".")) {
-    candidateBase = resolve(dirname(fromFile), specifier)
-  } else {
-    return null
+function extractImportSpecifiers(content: string): Array<string> {
+  const specifiers: Array<string> = []
+  for (const match of content.matchAll(IMPORT_PATTERN)) {
+    const specifier = match[1] ?? match[2]
+    if (specifier) specifiers.push(specifier)
   }
+  return specifiers
+}
 
+function resolveCandidateFile(
+  candidateBase: string,
+  knownFiles: Set<string>,
+): string | null {
   const candidates = [
     candidateBase,
     `${candidateBase}.ts`,
@@ -49,7 +63,7 @@ function resolveInternalImport(
 
   for (const candidate of candidates) {
     const rel = toRepoRelative(candidate)
-    if (srcFiles.has(rel)) {
+    if (knownFiles.has(rel)) {
       return rel
     }
   }
@@ -57,8 +71,29 @@ function resolveInternalImport(
   return null
 }
 
-function buildSourceImportGraph(): Map<string, Set<string>> {
-  const absoluteFiles = collectTsFiles(SRC_ROOT)
+function resolveInternalImport(
+  fromFile: string,
+  specifier: string,
+  knownFiles: Set<string>,
+  aliasRoot?: string,
+): string | null {
+  let candidateBase: string
+  if (aliasRoot && specifier.startsWith("~/")) {
+    candidateBase = join(aliasRoot, specifier.slice(2))
+  } else if (specifier.startsWith(".")) {
+    candidateBase = resolve(dirname(fromFile), specifier)
+  } else {
+    return null
+  }
+
+  return resolveCandidateFile(candidateBase, knownFiles)
+}
+
+function buildImportGraph(
+  rootDir: string,
+  aliasRoot?: string,
+): Map<string, Set<string>> {
+  const absoluteFiles = collectTsFiles(rootDir)
   const fileSet = new Set(absoluteFiles.map(toRepoRelative))
   const graph = new Map<string, Set<string>>()
 
@@ -66,10 +101,13 @@ function buildSourceImportGraph(): Map<string, Set<string>> {
     const from = toRepoRelative(filePath)
     const content = readFileSync(filePath, "utf8")
     const deps = new Set<string>()
-    for (const match of content.matchAll(IMPORT_PATTERN)) {
-      const specifier = match[1] ?? match[2]
-      if (!specifier) continue
-      const resolved = resolveInternalImport(filePath, specifier, fileSet)
+    for (const specifier of extractImportSpecifiers(content)) {
+      const resolved = resolveInternalImport(
+        filePath,
+        specifier,
+        fileSet,
+        aliasRoot,
+      )
       if (resolved && resolved !== from) {
         deps.add(resolved)
       }
@@ -129,16 +167,45 @@ function findStronglyConnectedComponents(
   return components
 }
 
+function findCoreImportViolations(
+  filePath: string,
+  content: string,
+): Array<string> {
+  const from = toRepoRelative(filePath)
+  const violations: Array<string> = []
+  for (const specifier of extractImportSpecifiers(content)) {
+    if (
+      isBuiltin(specifier)
+      || specifier.startsWith("node:")
+      || specifier.startsWith("~/")
+      || specifier === "@copilot-api/runtime"
+      || specifier.startsWith("@copilot-api/runtime/")
+    ) {
+      violations.push(`${from} -> ${specifier}`)
+      continue
+    }
+    if (specifier.startsWith(".")) {
+      const target = toRepoRelative(resolve(dirname(filePath), specifier))
+      if (!target.startsWith("packages/core/src/")) {
+        violations.push(`${from} -> ${specifier}`)
+      }
+    }
+  }
+  return violations
+}
+
 describe("architecture boundaries", () => {
-  const graph = buildSourceImportGraph()
+  const srcGraph = buildImportGraph(SRC_ROOT, SRC_ROOT)
+  const coreGraph = buildImportGraph(CORE_ROOT)
+  const runtimeGraph = buildImportGraph(RUNTIME_ROOT)
 
   test("src has no circular dependencies", () => {
-    expect(findStronglyConnectedComponents(graph)).toEqual([])
+    expect(findStronglyConnectedComponents(srcGraph)).toEqual([])
   })
 
   test("src/lib/types only imports internal modules from src/lib/types", () => {
     const violations: Array<string> = []
-    for (const [from, deps] of graph) {
+    for (const [from, deps] of srcGraph) {
       if (!from.startsWith("src/lib/types/")) continue
       for (const to of deps) {
         if (!to.startsWith("src/lib/types/")) {
@@ -151,7 +218,7 @@ describe("architecture boundaries", () => {
 
   test("src/lib never imports from src/routes", () => {
     const violations: Array<string> = []
-    for (const [from, deps] of graph) {
+    for (const [from, deps] of srcGraph) {
       if (!from.startsWith("src/lib/")) continue
       for (const to of deps) {
         if (to.startsWith("src/routes/")) {
@@ -160,5 +227,248 @@ describe("architecture boundaries", () => {
       }
     }
     expect(violations).toEqual([])
+  })
+
+  test("src/lib never imports from src/services", () => {
+    const violations: Array<string> = []
+    for (const [from, deps] of srcGraph) {
+      if (!from.startsWith("src/lib/")) continue
+      for (const to of deps) {
+        if (to.startsWith("src/services/")) {
+          violations.push(`${from} -> ${to}`)
+        }
+      }
+    }
+    expect(violations).toEqual([])
+  })
+
+  test("packages/core has no circular dependencies", () => {
+    expect(findStronglyConnectedComponents(coreGraph)).toEqual([])
+  })
+
+  test("packages/core/src/types only imports internal modules from packages/core/src/types", () => {
+    const violations: Array<string> = []
+    for (const [from, deps] of coreGraph) {
+      if (!from.startsWith("packages/core/src/types/")) continue
+      for (const to of deps) {
+        if (!to.startsWith("packages/core/src/types/")) {
+          violations.push(`${from} -> ${to}`)
+        }
+      }
+    }
+    expect(violations).toEqual([])
+  })
+
+  test("packages/core stays browser-safe and never imports src, desktop, runtime, or node built-ins", () => {
+    const violations: Array<string> = []
+    for (const filePath of collectTsFiles(CORE_ROOT)) {
+      const content = readFileSync(filePath, "utf8")
+      violations.push(...findCoreImportViolations(filePath, content))
+    }
+    expect(violations).toEqual([])
+  })
+
+  test("packages/core built-in check flags bare built-ins, node: built-ins, and @copilot-api/runtime", () => {
+    const sampleFile = join(CORE_ROOT, "sample.ts")
+    const violations = findCoreImportViolations(
+      sampleFile,
+      [
+        'import path from "path"',
+        'import { readFile } from "fs/promises"',
+        'import { randomUUID } from "node:crypto"',
+        'import { PATHS } from "@copilot-api/runtime/storage/paths"',
+        'import { z } from "zod"',
+        'import { isValidCostAmount } from "./currency"',
+      ].join("\n"),
+    )
+    expect(violations).toEqual([
+      "packages/core/src/sample.ts -> path",
+      "packages/core/src/sample.ts -> fs/promises",
+      "packages/core/src/sample.ts -> node:crypto",
+      "packages/core/src/sample.ts -> @copilot-api/runtime/storage/paths",
+    ])
+  })
+
+  test("packages/runtime has no circular dependencies", () => {
+    expect(findStronglyConnectedComponents(runtimeGraph)).toEqual([])
+  })
+
+  test("packages/runtime never imports from src or desktop", () => {
+    const violations: Array<string> = []
+    for (const filePath of collectTsFiles(RUNTIME_ROOT)) {
+      const from = toRepoRelative(filePath)
+      const content = readFileSync(filePath, "utf8")
+      for (const specifier of extractImportSpecifiers(content)) {
+        if (specifier.startsWith("~/")) {
+          violations.push(`${from} -> ${specifier}`)
+          continue
+        }
+        if (specifier.startsWith(".")) {
+          const target = toRepoRelative(resolve(dirname(filePath), specifier))
+          if (!target.startsWith("packages/runtime/src/")) {
+            violations.push(`${from} -> ${specifier}`)
+          }
+        }
+      }
+    }
+    expect(violations).toEqual([])
+  })
+
+  test("desktop never imports from root src/ or root tests/ anywhere", () => {
+    const violations: Array<string> = []
+    for (const rootDir of [
+      DESKTOP_SRC_ROOT,
+      DESKTOP_SHARED_ROOT,
+      DESKTOP_ELECTRON_ROOT,
+      DESKTOP_TESTS_ROOT,
+    ]) {
+      for (const filePath of collectTsFiles(rootDir)) {
+        const from = toRepoRelative(filePath)
+        const content = readFileSync(filePath, "utf8")
+        for (const specifier of extractImportSpecifiers(content)) {
+          if (specifier.startsWith("~/")) {
+            violations.push(`${from} -> ${specifier}`)
+            continue
+          }
+          if (specifier.startsWith(".")) {
+            const target = toRepoRelative(resolve(dirname(filePath), specifier))
+            if (target.startsWith("src/") || target.startsWith("tests/")) {
+              violations.push(`${from} -> ${specifier}`)
+            }
+          }
+        }
+      }
+    }
+    expect(violations).toEqual([])
+  })
+
+  test("desktop renderer and desktop/shared never import @copilot-api/runtime", () => {
+    const violations: Array<string> = []
+    for (const rootDir of [DESKTOP_SRC_ROOT, DESKTOP_SHARED_ROOT]) {
+      for (const filePath of collectTsFiles(rootDir)) {
+        const from = toRepoRelative(filePath)
+        const content = readFileSync(filePath, "utf8")
+        for (const specifier of extractImportSpecifiers(content)) {
+          if (
+            specifier === "@copilot-api/runtime"
+            || specifier.startsWith("@copilot-api/runtime/")
+          ) {
+            violations.push(`${from} -> ${specifier}`)
+          }
+        }
+      }
+    }
+    expect(violations).toEqual([])
+  })
+
+  test("src, tests, and desktop do not keep pure @copilot-api re-export shims", () => {
+    const pureReexportPattern =
+      /^export\s+(?:type\s+)?\*\s+from\s+["']@copilot-api\/[^"']+["'];?$/
+    const violations: Array<string> = []
+    for (const rootDir of [
+      SRC_ROOT,
+      TESTS_ROOT,
+      DESKTOP_SRC_ROOT,
+      DESKTOP_SHARED_ROOT,
+      DESKTOP_ELECTRON_ROOT,
+      DESKTOP_TESTS_ROOT,
+    ]) {
+      for (const filePath of collectTsFiles(rootDir)) {
+        const nonEmptyLines = readFileSync(filePath, "utf8")
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter(Boolean)
+        if (
+          nonEmptyLines.length === 1
+          && pureReexportPattern.test(nonEmptyLines[0])
+        ) {
+          violations.push(toRepoRelative(filePath))
+        }
+      }
+    }
+    expect(violations).toEqual([])
+  })
+
+  test("root and desktop packages stay version-aligned and share unified tooling pins", () => {
+    const readPackageJson = (relPath: string) =>
+      JSON.parse(readFileSync(join(REPO_ROOT, relPath), "utf8")) as {
+        version?: string
+        private?: boolean
+        devDependencies?: Record<string, string>
+      }
+
+    const rootPkg = readPackageJson("package.json")
+    const desktopPkg = readPackageJson("desktop/package.json")
+    const corePkg = readPackageJson("packages/core/package.json")
+    const runtimePkg = readPackageJson("packages/runtime/package.json")
+
+    expect(rootPkg.version).toBeTruthy()
+    expect(desktopPkg.version).toBe(rootPkg.version)
+    expect(corePkg.private).toBe(true)
+    expect(runtimePkg.private).toBe(true)
+    expect(rootPkg.devDependencies?.prettier).toBe(
+      desktopPkg.devDependencies?.prettier,
+    )
+    expect(rootPkg.devDependencies?.["@types/bun"]).toBe(
+      desktopPkg.devDependencies?.["@types/bun"],
+    )
+  })
+
+  test("bump.config targets root and desktop package.json and adds bun.lock to updatedFiles", () => {
+    expect(bumpConfig.files).toEqual([...RELEASE_VERSION_FILES])
+    expect(typeof bumpConfig.execute).toBe("function")
+
+    const execCalls: Array<{
+      command: string
+      args: Array<string>
+      cwd: string
+    }> = []
+    runBunLockfileSync(REPO_ROOT, ((
+      command: string,
+      args: Array<string>,
+      options: { cwd: string },
+    ) => {
+      execCalls.push({ command, args, cwd: options.cwd })
+      return ""
+    }) as unknown as typeof import("node:child_process").execFileSync)
+    expect(execCalls).toEqual([
+      {
+        command: "bun",
+        args: ["install", "--lockfile-only"],
+        cwd: REPO_ROOT,
+      },
+    ])
+
+    const invokedCwds: Array<string> = []
+    const updates: Array<Array<string>> = []
+    const state = { updatedFiles: ["package.json", "desktop/package.json"] }
+    const operation = {
+      options: { cwd: REPO_ROOT },
+      state,
+      update: (next: { updatedFiles: Array<string> }) => {
+        state.updatedFiles = next.updatedFiles
+        updates.push(next.updatedFiles)
+      },
+    }
+
+    const customConfig = createBumpConfig((cwd) => invokedCwds.push(cwd))
+    expect(typeof customConfig.execute).toBe("function")
+    if (typeof customConfig.execute === "function") {
+      void customConfig.execute(
+        operation as unknown as Parameters<typeof customConfig.execute>[0],
+      )
+    }
+    expect(invokedCwds).toEqual([REPO_ROOT])
+    expect(state.updatedFiles).toEqual([
+      "package.json",
+      "desktop/package.json",
+      "bun.lock",
+    ])
+    expect(updates).toHaveLength(1)
+
+    // Calling again when bun.lock is already tracked does not duplicate it.
+    syncWorkspaceLockfile(operation, (cwd) => invokedCwds.push(cwd))
+    expect(invokedCwds).toEqual([REPO_ROOT, REPO_ROOT])
+    expect(updates).toHaveLength(1)
   })
 })

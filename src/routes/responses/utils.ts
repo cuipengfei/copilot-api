@@ -12,7 +12,10 @@ import type {
   ResponsesTransport,
 } from "~/lib/types/responses"
 
-import { COMPACT_REQUEST, type CompactType } from "~/lib/http/compact"
+import {
+  COMPACT_REQUEST,
+  type CompactType,
+} from "@copilot-api/runtime/http/compact"
 import {
   getModelResponsesApiCompactThreshold as getConfiguredModelResponsesApiCompactThreshold,
   isContextManagementEnabledForMessages as isConfiguredContextManagementEnabledForMessages,
@@ -20,11 +23,13 @@ import {
   isGpt56OrAbove,
   isResponsesApiWebSocketEnabled as isConfiguredResponsesApiWebSocketEnabled,
   supportsAllTurnsReasoningContext,
-} from "~/lib/config"
+} from "@copilot-api/runtime/config"
 import {
   resolveSupportedReasoningEffort,
   type ResponsesReasoningEffort,
 } from "~/lib/catalog/reasoning-effort"
+import { requestContext } from "~/lib/http/request-context"
+import { hasTerminalCompactionTrigger } from "~/lib/utils"
 
 import {
   decodeMessagesCompaction,
@@ -499,7 +504,10 @@ export const applyResponsesApiContextManagement = (
     source: ResponsesApiContextManagementSource
   },
 ): boolean => {
-  if (!payload.model.startsWith("gpt")) {
+  if (
+    requestContext.getStore()?.safeguardsReview
+    || !payload.model.startsWith("gpt")
+  ) {
     return false
   }
 
@@ -541,17 +549,6 @@ const isContextManagementEnabledForSource = (
   }
 
   return responsesUtilsDependencies.isContextManagementEnabledForResponses()
-}
-
-export const hasTerminalCompactionTrigger = (
-  payload: ResponsesPayload,
-): boolean => {
-  const { input } = payload
-  if (!Array.isArray(input) || input.length === 0) {
-    return false
-  }
-
-  return isResponseInputItemType(input.at(-1), "compaction_trigger")
 }
 
 export const compactInputByLatestCompaction = (

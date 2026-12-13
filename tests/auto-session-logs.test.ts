@@ -7,13 +7,13 @@ import {
   spyOn,
   test,
 } from "bun:test"
-import { createProbeCondition } from "../src/lib/auto-probe-prompts"
+import { createProbeCondition } from "~/services/copilot/auto-probe-prompts"
 import consola from "consola"
 
-import type * as AutoSessionModule from "../src/lib/auto-session"
-import { getConfig } from "../src/lib/config/config-store"
+import type * as AutoSessionModule from "~/services/copilot/auto-session"
+import { getConfig } from "@copilot-api/runtime/config/config-store"
 import * as logger from "../src/lib/logger"
-import { state } from "../src/lib/state"
+import { state } from "@copilot-api/runtime/state"
 import type { AutoSelectionResponse } from "../src/services/copilot/get-auto-selection"
 
 const selection = (
@@ -60,7 +60,7 @@ beforeEach(async () => {
   } as typeof state.models
   // Static imports retain scheduler-stop state and discovery metadata between cases.
   sessions = (await import(
-    `../src/lib/auto-session?logs=${Date.now()}-${Math.random()}`
+    `../src/services/copilot/auto-session?logs=${Date.now()}-${Math.random()}`
   )) as typeof AutoSessionModule
   queue = []
 

@@ -9,27 +9,29 @@ import {
   getUpstreamTransportConfig,
   normalizeProviderBaseUrl,
   type ResolvedProviderConfig,
-} from "~/lib/config"
+} from "@copilot-api/runtime/config"
 import { getGrokBuildVersion } from "~/lib/providers/grok-build"
 import {
   getProviderUpstreamCredential,
   rememberUpstreamCredential,
-} from "~/lib/providers/upstream-credential"
-import { XAI_API_BASE_URL } from "~/lib/auth/oauth/xai"
+} from "@copilot-api/runtime/providers/upstream-credential"
+import { XAI_API_BASE_URL } from "@copilot-api/runtime/auth/oauth/xai"
 import {
   requestContext,
   setPluginRequestActualModel,
 } from "~/lib/http/request-context"
 import { createTimeoutDispatcher } from "~/lib/http/timeout-dispatcher"
+import {
+  removeSafeguardsBeta,
+  supportsNativeMessagesSafeguards,
+  withoutMessagesSafeguards,
+} from "~/lib/http/messages-safeguards"
 import type { AnthropicMessagesPayload } from "~/lib/types/anthropic"
 import type { ChatCompletionsPayload } from "~/lib/types/chat-completions"
 import type { ResponsesPayload } from "~/lib/types/responses"
 import type { GoogleModelsResponse } from "~/lib/types/google"
 import { fetchUpstreamWithLifecycle } from "~/services/upstream-http"
-import {
-  executeWithProviderKeyFailover,
-  selectPreferredProviderConfig,
-} from "~/services/upstream-failover"
+import { executeWithProviderKeyFailover } from "~/services/upstream-failover"
 import { recordNativeAlphaSearchUsage } from "~/lib/token-usage/alpha-search"
 
 const OPENCODE_GO_PROVIDER_NAME = "opencode-go"
@@ -42,18 +44,10 @@ const ANTHROPIC_FORWARDABLE_HEADERS = [
   "anthropic-beta",
 ] as const
 
-const STRIPPED_RESPONSE_HEADERS = [
-  "connection",
-  "content-encoding",
-  "content-length",
-  "keep-alive",
-  "proxy-authenticate",
-  "proxy-authorization",
-  "te",
-  "trailer",
-  "transfer-encoding",
-  "upgrade",
-] as const
+export {
+  createProviderProxyResponse,
+  createProviderProxyResponseHeaders,
+} from "~/lib/http/proxy-response"
 
 export function supportsNativeDeepSeekAlphaSearch(
   providerConfig: ResolvedProviderConfig,
@@ -210,29 +204,6 @@ async function applyXaiGrokBuildHeaders(
   headers["x-grok-req-id"] = randomUUID()
 }
 
-export function createProviderProxyResponse(
-  upstreamResponse: Response,
-  body?: ReadableStream<Uint8Array> | null,
-): Response {
-  return new Response(body ?? upstreamResponse.body, {
-    headers: createProviderProxyResponseHeaders(upstreamResponse.headers),
-    status: upstreamResponse.status,
-    statusText: upstreamResponse.statusText,
-  })
-}
-
-export function createProviderProxyResponseHeaders(
-  upstreamHeaders: Headers,
-): Headers {
-  const headers = new Headers(upstreamHeaders)
-
-  for (const headerName of STRIPPED_RESPONSE_HEADERS) {
-    headers.delete(headerName)
-  }
-
-  return headers
-}
-
 export async function forwardProviderMessages(
   providerConfig: ResolvedProviderConfig,
   payload: AnthropicMessagesPayload,
@@ -243,7 +214,10 @@ export async function forwardProviderMessages(
   const session = resolveOpencodeMessagesSession()
   const transportConfig = getUpstreamTransportConfig()
   const url = resolveProviderEndpointUrl(providerConfig, "messages")
-  const body = JSON.stringify(payload)
+  const nativeSafeguards = supportsNativeMessagesSafeguards(url)
+  const body = JSON.stringify(
+    nativeSafeguards ? payload : withoutMessagesSafeguards(payload),
+  )
   setPluginRequestActualModel(payload.model, providerConfig)
   return await executeWithProviderKeyFailover(
     providerConfig,
@@ -252,6 +226,11 @@ export async function forwardProviderMessages(
         attemptConfig,
         requestHeaders,
       )
+      if (!nativeSafeguards) {
+        const beta = removeSafeguardsBeta(headers["anthropic-beta"])
+        if (beta) headers["anthropic-beta"] = beta
+        else delete headers["anthropic-beta"]
+      }
       applyOpencodeSessionHeader(attemptConfig, headers, session)
       return await fetchUpstreamWithLifecycle(
         url,
@@ -267,7 +246,11 @@ export async function forwardProviderMessages(
         },
       )
     },
-    { clientSignal: options.clientSignal, sessionId: session },
+    {
+      clientSignal: options.clientSignal,
+      sessionId: session,
+      quotaTarget: { model: payload.model },
+    },
   )
 }
 
@@ -305,7 +288,11 @@ export async function forwardProviderChatCompletions(
         },
       )
     },
-    { clientSignal: options.clientSignal, sessionId: session },
+    {
+      clientSignal: options.clientSignal,
+      sessionId: session,
+      quotaTarget: { model: payload.model },
+    },
   )
 }
 
@@ -344,7 +331,14 @@ export async function forwardProviderResponses(
         },
       )
     },
-    { clientSignal: options.clientSignal, sessionId: session },
+    {
+      clientSignal: options.clientSignal,
+      sessionId: session,
+      quotaTarget: {
+        model: payload.model,
+        serviceTier: payload.service_tier ?? undefined,
+      },
+    },
   )
 }
 
@@ -479,7 +473,7 @@ export async function forwardProviderAlphaSearch(
         },
       )
     },
-    { clientSignal: options.clientSignal },
+    { clientSignal: options.clientSignal, quotaTarget: { model: searchModel } },
   )
   await recordNativeAlphaSearchUsage(response, {
     providerName: providerConfig.name,
@@ -496,43 +490,51 @@ export async function forwardProviderImages(
   request: Request,
   operation: "generations" | "edits",
 ): Promise<Response> {
-  const selectedProvider = selectPreferredProviderConfig(providerConfig)
-  const headers = buildProviderUpstreamHeaders(
-    selectedProvider,
-    request.headers,
-  )
-  const contentType = request.headers.get("content-type")
-  if (contentType) {
-    headers["content-type"] = contentType
-  } else if (operation === "edits") {
-    delete headers["content-type"]
-  }
-
-  const init: RequestInit & { duplex: "half" } = {
-    method: "POST",
-    headers,
-    body: request.body,
-    duplex: "half",
-    signal: AbortSignal.any([
-      request.signal,
-      AbortSignal.timeout(PROVIDER_IMAGES_TIMEOUT_MS),
-    ]),
-  }
-
   const upstreamUrl = resolveProviderRequestUrl(
     providerConfig,
     request.url,
     `/v1/images/${operation}`,
   )
+  let attempted = false
+  const response = await executeWithProviderKeyFailover(
+    providerConfig,
+    async (selectedProvider) => {
+      attempted = true
+      const headers = buildProviderUpstreamHeaders(
+        selectedProvider,
+        request.headers,
+      )
+      const contentType = request.headers.get("content-type")
+      if (contentType) {
+        headers["content-type"] = contentType
+      } else if (operation === "edits") {
+        delete headers["content-type"]
+      }
 
-  if (typeof Bun !== "undefined") {
-    return await fetch(upstreamUrl, init)
-  }
+      const init: RequestInit & { duplex: "half" } = {
+        method: "POST",
+        headers,
+        body: request.body,
+        duplex: "half",
+        signal: AbortSignal.any([
+          request.signal,
+          AbortSignal.timeout(PROVIDER_IMAGES_TIMEOUT_MS),
+        ]),
+      }
 
-  // Node's global fetch keeps Undici's shorter default headers/body timeouts.
-  // Use an explicit dispatcher so the documented 15-minute cap applies there.
-  return (await undiciFetch(upstreamUrl, {
-    ...init,
-    dispatcher: providerImagesDispatcher,
-  } as unknown as UndiciRequestInit)) as unknown as Response
+      if (typeof Bun !== "undefined") {
+        return await fetch(upstreamUrl, init)
+      }
+
+      // Node's global fetch keeps Undici's shorter default headers/body timeouts.
+      // Use an explicit dispatcher so the documented 15-minute cap applies there.
+      return (await undiciFetch(upstreamUrl, {
+        ...init,
+        dispatcher: providerImagesDispatcher,
+      } as unknown as UndiciRequestInit)) as unknown as Response
+    },
+    { maxAttempts: 1, clientSignal: request.signal },
+  )
+  if (!attempted) await request.body?.cancel().catch(() => {})
+  return response
 }

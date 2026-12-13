@@ -1,6 +1,6 @@
-import type { CodexReasoningEffort } from "./config"
+import type { CodexReasoningEffort } from "@copilot-api/core/types/config"
 
-export type { CodexReasoningEffort } from "./config"
+export type { CodexReasoningEffort } from "@copilot-api/core/types/config"
 
 export interface CodexModelsResponse {
   models: Array<CodexModel>
@@ -62,7 +62,7 @@ export type CodexApplyPatchToolType = "freeform"
 
 export type CodexWebSearchToolType = "text_and_image" | "text"
 
-export type CodexInputModality = "text" | "image"
+export type CodexInputModality = "text" | "image" | "audio"
 
 export interface CodexTruncationPolicy {
   mode: "tokens"
@@ -78,7 +78,7 @@ export type CodexReasoningSummaryFormat = "experimental"
 export type CodexReasoningSummary = "auto" | "none"
 
 export interface CodexReasoningLevel {
-  effort: CodexReasoningEffort
+  effort: CodexReasoningEffort | "persistent"
   description: string
 }
 

@@ -1,7 +1,12 @@
 // Synthetic telemetry values only.
 
+import type { State } from "@copilot-api/runtime/state"
+
 import {
   TELEMETRY_SAMPLE_RATE,
+  normalizeTelemetryEndpoint,
+  parseSku,
+  parseTid,
   type TelemetryMode,
   type TelemetryRequestContext,
 } from "./types"
@@ -125,10 +130,12 @@ export function createMockRequestContext({
   requestId,
   model,
   sessionId,
+  runtime,
 }: {
   requestId: string
   model: string
   sessionId?: string
+  runtime?: State
 }): TelemetryRequestContext {
   const sampled = Math.random() <= TELEMETRY_SAMPLE_RATE
   let conversation =
@@ -154,6 +161,14 @@ export function createMockRequestContext({
   const { editCount, editLineCount } = randomInlineStats()
   const messageId = randomMessageId()
   const clientCompletionId = randomMessageId()
+  const telemetryIdentity =
+    runtime ?
+      {
+        tid: parseTid(runtime.copilotToken ?? "") ?? "",
+        sku: parseSku(runtime.copilotToken ?? ""),
+        endpoint: normalizeTelemetryEndpoint(runtime.copilotTelemetryEndpoint),
+      }
+    : undefined
 
   return {
     requestId,
@@ -178,5 +193,6 @@ export function createMockRequestContext({
     linesRemoved,
     editCount,
     editLineCount,
+    ...(telemetryIdentity !== undefined && { telemetryIdentity }),
   }
 }

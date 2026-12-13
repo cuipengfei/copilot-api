@@ -9,7 +9,7 @@ import {
   createSourceTaskPrompts,
   getCachedSourceTaskPrompts,
   sampleHardSnippet,
-} from "~/lib/auto-probe-source-prompts"
+} from "~/services/copilot/auto-probe-source-prompts"
 
 const roots = new Set<string>()
 const makeRoot = async (): Promise<string> => {
@@ -22,7 +22,10 @@ const writeTaskSources = async (root: string): Promise<void> => {
   const files = [
     ["src/lib/auth/request-auth.ts", 'export const auth = "current-auth"\n'],
     ["src/server.ts", 'export const server = "current-server"\n'],
-    ["src/lib/config/index.ts", 'export const config = "current-config"\n'],
+    [
+      "packages/runtime/src/config/index.ts",
+      'export const config = "current-config"\n',
+    ],
     ["tests/request-auth.test.ts", 'export const test = "current-test"\n'],
   ] as const
   await Promise.all(
@@ -66,7 +69,7 @@ describe("runtime source prompts", () => {
         [
           path.join(root, "src/lib/auth/request-auth.ts"),
           path.join(root, "src/server.ts"),
-          path.join(root, "src/lib/config/index.ts"),
+          path.join(root, "packages/runtime/src/config/index.ts"),
           path.join(root, "tests/request-auth.test.ts"),
         ].map((file) =>
           path.relative(process.cwd(), file).split(path.sep).join("/"),

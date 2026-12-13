@@ -68,7 +68,9 @@ services:
           # can live in an OAuth app subdirectory such as
           # `opencode/github_token`. Match the name suffix so neither the
           # enterprise prefix nor the app directory can be missed.
-          for token in /data/*github_token /data/*/*github_token; do
+          for token in /data/*github_token /data/*/*github_token \
+            /data/*github_token.accounts.json /data/*/*github_token.accounts.json \
+            /data/ent_github_token.*.accounts.json /data/*/ent_github_token.*.accounts.json; do
             if [ -f "$$token" ]; then
               chown bun:bun "$$(dirname "$$token")"
               chown bun:bun "$$token"
@@ -131,7 +133,7 @@ services:
         bind:
           create_host_path: false
     healthcheck:
-      test: ["CMD", "wget", "--spider", "-q", "-T", "4", "-Y", "off", "http://127.0.0.1:4141/"]
+      test: ["CMD", "wget", "--spider", "-q", "-T", "4", "-Y", "off", "http://127.0.0.1:4141/health"]
       interval: 30s
       timeout: 5s
       start_period: 20s
