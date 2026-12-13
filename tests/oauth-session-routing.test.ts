@@ -1265,7 +1265,6 @@ test.each([
       userName: "route-user-1",
       models: { object: "list", data: [finalModel] },
       tokenBasedBilling,
-      forceAgent: false,
       vsCodeVersion: "1.0",
       vsCodeSessionId: "session",
       macMachineId: "machine",

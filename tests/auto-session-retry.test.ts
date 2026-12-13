@@ -51,7 +51,6 @@ const originalState = {
   copilotToken: state.copilotToken,
   vsCodeVersion: state.vsCodeVersion,
   accountType: state.accountType,
-  forceAgent: state.forceAgent,
   models: state.models,
   interactionId: state.interactionId,
 }
@@ -153,7 +152,6 @@ beforeEach(() => {
   state.copilotToken = AUTH_TOKEN
   state.vsCodeVersion = "1.0.0"
   state.accountType = "individual"
-  state.forceAgent = false
   state.models = {
     object: "list",
     data: [

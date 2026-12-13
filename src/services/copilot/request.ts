@@ -7,6 +7,7 @@ import { fetchUpstreamWithLifecycle } from "~/services/upstream-http"
 export interface CopilotHttpRequestOptions {
   headers: Record<string, string>
   payload: { model: string }
+  body?: string
   clientSignal?: AbortSignal
   transportConfig: Pick<
     Required<UpstreamTransportConfig>,
@@ -19,6 +20,7 @@ export const sendCopilotHttpRequest = (
   {
     headers,
     payload,
+    body,
     clientSignal,
     transportConfig,
   }: CopilotHttpRequestOptions,
@@ -27,7 +29,7 @@ export const sendCopilotHttpRequest = (
     () =>
       fetchUpstreamWithLifecycle(
         url,
-        { method: "POST", headers, body: JSON.stringify(payload) },
+        { method: "POST", headers, body: body ?? JSON.stringify(payload) },
         {
           clientSignal,
           headersTimeoutMs: transportConfig.headersTimeoutMs,

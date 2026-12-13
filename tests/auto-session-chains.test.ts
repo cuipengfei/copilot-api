@@ -54,7 +54,6 @@ const originalState = {
   copilotToken: state.copilotToken,
   vsCodeVersion: state.vsCodeVersion,
   accountType: state.accountType,
-  forceAgent: state.forceAgent,
   models: state.models,
   interactionId: state.interactionId,
 }
@@ -338,7 +337,6 @@ beforeEach(() => {
   state.copilotTelemetryEnabled = false
   state.vsCodeVersion = "1.0.0"
   state.accountType = "individual"
-  state.forceAgent = false
   state.models = {
     object: "list",
     data: [
@@ -1163,65 +1161,55 @@ describe("auto-session token injection across chains", () => {
   })
 
   test.each([
-    { forceAgent: false, expectedInitiator: "user" },
-    { forceAgent: true, expectedInitiator: "agent" },
-  ])(
-    "chat fallback preserves forceAgent=$forceAgent initiator",
-    async ({ forceAgent, expectedInitiator }) => {
-      const previousDecision = state.smartAgentDecision
-      const previousCacheTimestamp = state.smartAgentCacheTimestamp
-      state.forceAgent = forceAgent
-      if (forceAgent) {
-        state.smartAgentDecision = {
-          forceAgent: true,
-          reason: "over_budget",
-          remaining: 0,
-          expected: 1,
-          idealDaily: 1,
-        }
-        state.smartAgentCacheTimestamp = Date.now()
+    { role: "user", expectedInitiator: "user" },
+    { role: "assistant", expectedInitiator: "agent" },
+  ] as const)(
+    "chat fallback preserves $expectedInitiator initiator from the last $role message",
+    async ({ role, expectedInitiator }) => {
+      const payload: ChatCompletionsPayload = {
+        ...createChatPayload,
+        messages: [
+          ...createChatPayload.messages,
+          { role, content: "continue" },
+        ],
       }
-      try {
-        registerAutoSelection(
-          queuedAutoSelection("gpt-5.3-codex", "session-stale", [
-            "/chat/completions",
-          ]),
-          createProbeCondition({
-            source: "auto",
-            tier: "balance",
-            prompt: "hello",
-          }),
+      registerAutoSelection(
+        queuedAutoSelection("gpt-5.3-codex", "session-stale", [
+          "/chat/completions",
+        ]),
+        createProbeCondition({
+          source: "auto",
+          tier: "balance",
+          prompt: "hello",
+        }),
+      )
+      let attempts = 0
+      const fetchMock = wireFetchMock(() =>
+        ++attempts === 1 ?
+          createOpaqueTokenRejection(401)
+        : createChatSuccess("chat-role-initiator"),
+      )
+      expect(await createChatCompletions(payload)).toMatchObject({
+        id: "chat-role-initiator",
+      })
+      const calls = getFinalCallSnapshots("/chat/completions")
+      expect(calls.map(([, init]) => getSessionHeader(init))).toEqual([
+        "session-stale",
+        undefined,
+      ])
+      for (const [, init] of calls) {
+        expect(new Headers(init.headers).get("x-initiator")).toBe(
+          expectedInitiator,
         )
-        let attempts = 0
-        const fetchMock = wireFetchMock(() =>
-          ++attempts === 1 ?
-            createOpaqueTokenRejection(401)
-          : createChatSuccess("chat-force-agent"),
-        )
-        expect(await createChatCompletions(createChatPayload)).toMatchObject({
-          id: "chat-force-agent",
-        })
-        const calls = getFinalCallSnapshots("/chat/completions")
-        expect(calls.map(([, init]) => getSessionHeader(init))).toEqual([
-          "session-stale",
-          undefined,
-        ])
-        for (const [, init] of calls) {
-          expect(new Headers(init.headers).get("x-initiator")).toBe(
-            expectedInitiator,
-          )
-          const body = JSON.parse(requestBodyText(init)) as { model: unknown }
-          expect(body.model).toBe("gpt-5.3-codex")
-        }
-        expect(
-          fetchMock.mock.calls.filter(([url]) =>
-            String(url).includes("copilot_internal/user"),
-          ),
-        ).toHaveLength(0)
-      } finally {
-        state.smartAgentDecision = previousDecision
-        state.smartAgentCacheTimestamp = previousCacheTimestamp
+        const body = JSON.parse(requestBodyText(init)) as ChatCompletionsPayload
+        expect(body.model).toBe("gpt-5.3-codex")
+        expect(body.messages).toEqual(payload.messages)
       }
+      expect(
+        fetchMock.mock.calls.filter(([url]) =>
+          String(url).includes("copilot_internal/user"),
+        ),
+      ).toHaveLength(0)
     },
   )
 

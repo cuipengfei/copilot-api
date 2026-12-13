@@ -44,7 +44,6 @@ import { attachPremiumInfo, getPremiumInfoFromHeaders } from "~/lib/logger"
 import { getResponsesContinuationSession } from "~/lib/responses-continuation"
 import { setPluginRequestActualModel } from "~/lib/http/request-context"
 import { attachResponseHeaders } from "~/lib/response-headers"
-import { resolveInitiatorWithSmartAgent } from "~/lib/smart-agent"
 import { hasTerminalCompactionTrigger } from "~/lib/utils"
 import { state, type State } from "@copilot-api/runtime/state"
 import {
@@ -64,6 +63,7 @@ import {
 import { createContinuableResponsesWebSocketStream } from "~/services/responses-websocket-continuation"
 import {
   captureStreamResponseModel,
+  isTelemetrySampled,
   trackRequestSent,
   trackResponseError,
 } from "~/services/telemetry/telemetry"
@@ -144,16 +144,12 @@ export const createResponses = async (
 
   const modelCallId = randomUUID()
 
-  // Determine X-Initiator value
-  const { initiator: effectiveInitiator } =
-    await resolveInitiatorWithSmartAgent(initiator, undefined, runtime)
-
   // Capture baseUrl alongside the auth headers so fallback never pairs an old
   // token with a refreshed host.
   const baseUrl = copilotBaseUrl(runtime)
   const headers: Record<string, string> = {
     ...copilotHeaders(runtime, requestedRequestId, vision),
-    "x-initiator": effectiveInitiator,
+    "x-initiator": initiator,
   }
 
   prepareInteractionHeaders(sessionId, Boolean(subagentMarker), headers)
@@ -549,12 +545,14 @@ const createHttpResponses = async (
 
   const result = (await response.json()) as ResponsesResult
   const finishReason = result.incomplete_details?.reason ?? "stop"
-  const serialized = JSON.stringify(result)
   emitCopilotResponseSuccessTelemetry(successTelemetry, {
     finishReason,
     promptTokens: result.usage?.input_tokens,
     completionTokens: result.usage?.output_tokens,
-    bytesReceived: serialized.length,
+    bytesReceived:
+      isTelemetrySampled(successTelemetry.telemetryContext) ?
+        JSON.stringify(result).length
+      : undefined,
     modelInvoked: result.model,
   })
   return attachResponseHeaders(

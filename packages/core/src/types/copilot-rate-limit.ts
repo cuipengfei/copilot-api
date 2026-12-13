@@ -13,13 +13,3 @@ export interface CopilotQuotaSnapshot {
   overage_count: number
   reset_date: string
 }
-export type SmartAgentReason = "over_budget" | "hysteresis" | "error"
-
-export interface SmartAgentDecision {
-  forceAgent: boolean
-  remaining?: number
-  expected?: number
-  idealDaily?: number
-  error?: string
-  reason?: SmartAgentReason
-}

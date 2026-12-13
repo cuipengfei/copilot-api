@@ -19,6 +19,7 @@ export interface EnsureChatCompletionOkResponseOptions {
   url: string
   response: Response
   payload: ChatCompletionsPayload
+  getRetryPayload?: () => ChatCompletionsPayload
   headers: Record<string, string>
   start: number
   requestId?: string
@@ -50,6 +51,7 @@ export const ensureChatCompletionOkResponse = async ({
   url,
   response,
   payload,
+  getRetryPayload,
   headers,
   start,
   requestId,
@@ -93,7 +95,9 @@ export const ensureChatCompletionOkResponse = async ({
       )
       const retryResponse = await sendCopilotHttpRequest(url, {
         headers,
-        payload: stripReasoningFields(payload),
+        payload: stripReasoningFields(
+          getRetryPayload ? getRetryPayload() : payload,
+        ),
         clientSignal,
         transportConfig: getUpstreamTransportConfig(),
       })

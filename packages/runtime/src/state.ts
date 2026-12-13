@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto"
 
 import type { ModelsResponse } from "@copilot-api/core/types/models"
-import type { SmartAgentDecision } from "@copilot-api/core/types/copilot-rate-limit"
 
 export interface State {
   interactionId: string
@@ -32,12 +31,7 @@ export interface State {
   showToken: boolean
 
   verbose: boolean
-  forceAgent: boolean
   nativeMessages: boolean
-
-  // Smart agent cache (TTL: 3 minutes)
-  smartAgentDecision?: SmartAgentDecision | null
-  smartAgentCacheTimestamp?: number
 
   tokenBasedBilling?: boolean
 
@@ -50,7 +44,6 @@ export const state: State = {
   accountType: "individual",
   showToken: false,
   verbose: false,
-  forceAgent: false,
   nativeMessages: false,
   vsCodeDeviceId: randomUUID(),
   responsesReplayLearned: new Set(),

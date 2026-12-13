@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "bun:test"
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test"
 import type { Server } from "bun"
 import { rejects } from "node:assert/strict"
 
@@ -27,6 +27,11 @@ beforeAll(() => {
           { error: { message: "signature rejected" } },
           { status: 400, headers: { "x-request-id": "local-error" } },
         )
+      }
+      if (url.pathname === "/raw") {
+        return new Response(await request.text(), {
+          headers: { "x-request-id": "local-raw" },
+        })
       }
       return Response.json(
         {
@@ -88,6 +93,47 @@ test("共享入口保留协议错误，由协议模块决定是否重试", async
   })
   expect(requestCount - before).toBe(1)
 })
+
+test.each([
+  {
+    label: "formatted JSON",
+    body: '{\n  "model": "local-model", "input": "保留空白"\n}',
+  },
+  { label: "empty body", body: "" },
+])(
+  "共享入口原样透传预序列化 $label，不重新序列化 payload",
+  async ({ body }) => {
+    const before = requestCount
+    const payload = {
+      model: "local-model",
+      toJSON() {
+        throw new Error("A supplied body must not serialize the payload")
+      },
+    }
+    const stringifySpy = spyOn(JSON, "stringify")
+    try {
+      const response = await sendCopilotRequest(
+        new URL("/raw", server.url).href,
+        {
+          headers: { "content-type": "application/json" },
+          payload,
+          body,
+          transportConfig,
+        },
+      )
+
+      expect(response.status).toBe(200)
+      expect(response.headers.get("x-request-id")).toBe("local-raw")
+      expect(await response.text()).toBe(body)
+      expect(
+        stringifySpy.mock.calls.filter(([value]) => value === payload),
+      ).toHaveLength(0)
+      expect(requestCount - before).toBe(1)
+    } finally {
+      stringifySpy.mockRestore()
+    }
+  },
+)
 
 test("取消的请求不会发送到本地 HTTP server", async () => {
   const before = requestCount

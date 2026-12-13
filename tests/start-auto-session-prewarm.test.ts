@@ -7,6 +7,9 @@ import {
   spyOn,
   test,
 } from "bun:test"
+import consola from "consola"
+
+import type * as StartModule from "../src/start"
 
 import * as tokens from "@copilot-api/runtime/auth/token"
 import * as autoSession from "~/services/copilot/auto-session"
@@ -67,9 +70,10 @@ describe("runServer auto-session prewarm order", () => {
   })
 
   test("runs prewarmAutoSession after cacheModels", async () => {
+    // A static import would run before the startup dependency mocks are installed.
     const startModule = (await import(
       `../src/start?test=${Date.now()}-${Math.random()}`
-    )) as typeof import("../src/start")
+    )) as typeof StartModule
 
     await startModule.runServer({
       port: 4141,
@@ -86,16 +90,16 @@ describe("runServer auto-session prewarm order", () => {
   })
 
   test.each([{ flag: false }, { flag: true }])(
-    "applies CLI -F to state.forceAgent (flag=$flag)",
+    "treats CLI -F as a deprecated no-op (flag=$flag)",
     async ({ flag }) => {
+      // A static import would run before the startup dependency mocks are installed.
       const startModule = (await import(
         `../src/start?test=${Date.now()}-${Math.random()}`
-      )) as typeof import("../src/start")
-      const { state } = await import("@copilot-api/runtime/state")
+      )) as typeof StartModule
+      const warn = spyOn(consola, "warn").mockImplementation(
+        Object.assign(() => {}, { raw: () => {} }),
+      )
 
-      const originalForceAgent = state.forceAgent
-      // 预置为与本次 flag 相反：只有 runServer 真正赋值才会得到 flag
-      state.forceAgent = !flag
       try {
         await startModule.runServer({
           port: 4141,
@@ -107,9 +111,16 @@ describe("runServer auto-session prewarm order", () => {
           forceAgent: flag,
           nativeMessages: false,
         })
-        expect(state.forceAgent).toBe(flag)
+
+        const deprecationWarnings = warn.mock.calls.filter(
+          ([message]) =>
+            typeof message === "string"
+            && message.includes("-F")
+            && message.includes("deprecated"),
+        )
+        expect(deprecationWarnings).toHaveLength(flag ? 1 : 0)
       } finally {
-        state.forceAgent = originalForceAgent
+        warn.mockRestore()
       }
     },
   )

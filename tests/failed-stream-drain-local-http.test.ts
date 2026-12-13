@@ -24,7 +24,6 @@ import {
   GatewayPlugins,
   type GatewayPluginEvents,
 } from "~/lib/plugins/gateway-plugins"
-import { clearSmartAgentCache } from "~/lib/smart-agent"
 import { state } from "@copilot-api/runtime/state"
 import type { ModelsResponse } from "@copilot-api/core/types/models"
 import { createServer } from "~/server"
@@ -161,7 +160,6 @@ const originalState = {
   copilotApiUrl: state.copilotApiUrl,
   copilotTelemetryEnabled: state.copilotTelemetryEnabled,
   copilotToken: state.copilotToken,
-  forceAgent: state.forceAgent,
   githubToken: state.githubToken,
   interactionId: state.interactionId,
   models: state.models,
@@ -734,12 +732,10 @@ beforeEach(() => {
   state.accountType = "individual"
   state.vsCodeVersion = "1.0.0"
   state.interactionId = "test-interaction-id"
-  state.forceAgent = false
   state.nativeMessages = false
   state.tokenBasedBilling = false
   state.copilotTelemetryEnabled = false
   state.models = createTestModels()
-  clearSmartAgentCache()
 
   spyOn(autoSession, "getAutoSessionForModel").mockResolvedValue(undefined)
   spyOn(telemetryModule, "trackRequestSent").mockImplementation(() => {})
@@ -760,14 +756,12 @@ afterEach(() => {
   state.copilotApiUrl = originalState.copilotApiUrl
   state.copilotTelemetryEnabled = originalState.copilotTelemetryEnabled
   state.copilotToken = originalState.copilotToken
-  state.forceAgent = originalState.forceAgent
   state.githubToken = originalState.githubToken
   state.interactionId = originalState.interactionId
   state.models = originalState.models
   state.nativeMessages = originalState.nativeMessages
   state.tokenBasedBilling = originalState.tokenBasedBilling
   state.vsCodeVersion = originalState.vsCodeVersion
-  clearSmartAgentCache()
   writeConfigToDisk(originalConfig)
   reloadConfig()
 })

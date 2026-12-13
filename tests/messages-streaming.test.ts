@@ -31,6 +31,9 @@ const logger = {
 
 const captureStreamLogs = () => {
   const writes: Array<string> = []
+  // Keep captured stream bursts inside one throttle window.
+  const now = Date.now()
+  const clockSpy = spyOn(Date, "now").mockImplementation(() => now)
   const spy = spyOn(process.stdout, "write").mockImplementation(
     (chunk: string | Uint8Array) => {
       writes.push(
@@ -44,7 +47,10 @@ const captureStreamLogs = () => {
       writes
         .filter((write) => write.startsWith("\x1b[2K\r"))
         .map((write) => write.slice("\x1b[2K\r".length)),
-    restore: () => spy.mockRestore(),
+    restore: () => {
+      spy.mockRestore()
+      clockSpy.mockRestore()
+    },
   }
 }
 
@@ -166,10 +172,9 @@ describe("messages Chat Completions stream log", () => {
     }
 
     const entries = logs.entries()
-    expect(entries).toHaveLength(3)
+    expect(entries).toHaveLength(2)
     expect(entries[0].endsWith(" 1")).toBe(true)
-    expect(entries[1].endsWith(" 2")).toBe(true)
-    expect(entries[2].endsWith(" 2 ✓\n")).toBe(true)
+    expect(entries[1].endsWith(" 2 ✓\n")).toBe(true)
   })
 
   test("does not mark completion when the stream ends without finishing", async () => {
@@ -232,10 +237,10 @@ describe("messages Chat Completions stream log", () => {
     }
 
     const entries = logs.entries()
-    expect(entries).toHaveLength(3)
-    expect(entries[1].endsWith(" 2")).toBe(true)
-    expect(entries[2]).not.toContain("✓")
-    expect(entries[2].endsWith(" 2\n")).toBe(true)
+    expect(entries).toHaveLength(2)
+    expect(entries[0].endsWith(" 1")).toBe(true)
+    expect(entries[1]).not.toContain("✓")
+    expect(entries[1].endsWith(" 2\n")).toBe(true)
   })
 
   test.each(["finish_reason", "top_level"] as const)(
@@ -438,10 +443,9 @@ describe("messages native Messages stream log", () => {
     }
 
     const entries = logs.entries()
-    expect(entries).toHaveLength(4)
+    expect(entries).toHaveLength(2)
     expect(entries[0].endsWith(" 1")).toBe(true)
-    expect(entries[2].endsWith(" 3")).toBe(true)
-    expect(entries[3].endsWith(" 3 ✓\n")).toBe(true)
+    expect(entries[1].endsWith(" 3 ✓\n")).toBe(true)
   })
 
   test("does not mark completion for an error terminal event", async () => {
@@ -489,10 +493,10 @@ describe("messages native Messages stream log", () => {
     }
 
     const entries = logs.entries()
-    expect(entries).toHaveLength(3)
-    expect(entries[1].endsWith(" 2")).toBe(true)
-    expect(entries[2]).not.toContain("✓")
-    expect(entries[2].endsWith(" 2\n")).toBe(true)
+    expect(entries).toHaveLength(2)
+    expect(entries[0].endsWith(" 1")).toBe(true)
+    expect(entries[1]).not.toContain("✓")
+    expect(entries[1].endsWith(" 2\n")).toBe(true)
   })
 
   test("does not mark completion when the request signal aborts mid-stream", async () => {
@@ -622,9 +626,9 @@ describe("messages Responses stream log", () => {
     }
 
     const entries = logs.entries()
-    expect(entries).toHaveLength(3)
-    expect(entries[1].endsWith(" 2")).toBe(true)
-    expect(entries[2].endsWith(" 2 ✓\n")).toBe(true)
+    expect(entries).toHaveLength(2)
+    expect(entries[0].endsWith(" 1")).toBe(true)
+    expect(entries[1].endsWith(" 2 ✓\n")).toBe(true)
   })
 
   test("does not mark completion for response.failed", async () => {
@@ -663,10 +667,10 @@ describe("messages Responses stream log", () => {
     }
 
     const entries = logs.entries()
-    expect(entries).toHaveLength(3)
-    expect(entries[1].endsWith(" 2")).toBe(true)
-    expect(entries[2]).not.toContain("✓")
-    expect(entries[2].endsWith(" 2\n")).toBe(true)
+    expect(entries).toHaveLength(2)
+    expect(entries[0].endsWith(" 1")).toBe(true)
+    expect(entries[1]).not.toContain("✓")
+    expect(entries[1].endsWith(" 2\n")).toBe(true)
   })
 
   test("does not mark completion when the request signal aborts mid-stream", async () => {

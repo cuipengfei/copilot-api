@@ -21,7 +21,6 @@ const originalState = {
   copilotTelemetryEnabled: state.copilotTelemetryEnabled,
   vsCodeVersion: state.vsCodeVersion,
   accountType: state.accountType,
-  forceAgent: state.forceAgent,
   models: state.models,
 }
 const model = "fixture-discount-model"
@@ -97,7 +96,6 @@ beforeEach(() => {
   state.copilotTelemetryEnabled = false
   state.vsCodeVersion = "1.0.0"
   state.accountType = "business"
-  state.forceAgent = false
   state.models = {
     object: "list",
     data: [

@@ -26,7 +26,7 @@
 - 每个监听端口拥有独立历史目录，每个 runtime 或 tester writer 拥有各自的 `conditions.json` 与按 UTC 日期记录的 JSONL。条件保存完整题面，观察记录只保存条件 ID、实际模型、评分和授权生成结果。历史不保存凭据与 session token。重启后重新发送保存的条件取得当前 token，历史命中不计为当前有效覆盖。
 - 各来源独立判定探测失败：429 与 Fusion 5xx 的有效 `Retry-After` 优先于退避，网络失败与其余 5xx 按 1 秒起步 30 秒封顶随机退避，持续请求格式类 400 记为待处理。Fusion 的退避截止在有界轮次结束后仍保留，后续请求不得早于该时间发送。401 视为身份异常并暂停两个来源的探测，待凭据变化恢复。403、`model_pool_not_eligible` 或端点不支持等权限拒绝只暂停当前凭据下被拒绝的选择路由；Max 被拒绝不阻止 High、Standard 或普通 Auto。
 - 每个模型分别缓存 Fusion 与 Auto 候选；有效 Fusion 始终优先。已有有效 Auto 而 Fusion 正在取得或续期时，前台立即使用 10%，不等待 30%；新的有效 Fusion 登记后下一请求立即优先，无需重启。无任何配对时，配置目标共享补采最多等待 2 秒，之后按原价发送。
-- 每条候选按各自上游 `expires_at` 在到期前 5 分钟刷新（同来源同点共享在途）。Fusion 到期时删除过期候选并按保存的成功题面重新取得，即使 Auto 仍有效也不跳过；Auto 到期后按来源补采。Copilot 凭据变化立即使旧配对失效，并在 token 与账号元数据全部落位后按来源重新补采；种子、在途探测、共享轮次及轮次结束后的重启都等待该就绪条件，旧身份下启动的结果和迟到响应不能登记到新身份或覆盖较新候选。折扣查表与 `state.forceAgent` 内部标志无关。
+- 每条候选按各自上游 `expires_at` 在到期前 5 分钟刷新（同来源同点共享在途）。Fusion 到期时删除过期候选并按保存的成功题面重新取得，即使 Auto 仍有效也不跳过；Auto 到期后按来源补采。Copilot 凭据变化立即使旧配对失效，并在 token 与账号元数据全部落位后按来源重新补采；种子、在途探测、共享轮次及轮次结束后的重启都等待该就绪条件，旧身份下启动的结果和迟到响应不能登记到新身份或覆盖较新候选。折扣查表直接依据当前身份的有效配对。
 - 持续取得、刷新与补采 Fusion 配对，不使用促销日期常量、日期开关或按日期失效缓存；官方公布的优惠日期仅作参考，不参与运行时启停，缓存有效期只取服务端 token expiry。
 - 启动汇总输出一次 `wanted`，`obtained` 是当前身份下至少有一个有效候选的模型并集，`missing` 是 `wanted` 中没有有效候选的模型；另输出 `fusion_obtained`、`auto_obtained`、`fusion_missing`、`auto_missing` 展示各来源覆盖。等待预算到期输出快照，最终列表未变化时不重复输出；启动结果与快照保留完整双来源列表。单来源轮次开始时只输出 source、reason 与该来源 missing，结束时只输出 source、该来源本轮新增的 added 与 missing，added 不包含另一来源。两个来源分别判断目标是否完成。
 - 首次取得某模型与来源的有效候选、10% 升至 30%、失效、过期或拒绝后的重新取得、定时器或显式刷新成功使用 `consola.info`；后台补采重复覆盖尚有效的同来源候选只记 `consola.debug`，仍更新 token、到期时间与刷新定时器，有效候选登记成功后才输出续期 INFO。逐请求日志由 HTTP 与 WebSocket 共用的 `logAutoSessionSelection` 输出，字段限于模型 ID、source（`fusion`/`auto`/`none`）、expected_discount、升级时的 previous_discount、endpoint、transport 与固定 reason；WebSocket 不传 selection，记录 `transport=websocket`。常规模型 ID 去除外围双引号，异常模型 ID 保留 JSON 引号与安全转义，控制字符按 JSON 转义保持单行；仅在 TTY 且启用颜色时正常模型 ID 与 IN 同色、命中绿色、未命中黄色，`NO_COLOR` 或非 TTY 为纯文本。取得日志表示候选已登记，逐请求日志表示本次携带 token 的预期折扣，不宣称账单已确认。真实费用直接使用上游 `copilot_usage`，不按 30%/10% 二次计算。日志不输出 token、header 对象、题面、源码、原始响应或原始错误消息。
@@ -50,7 +50,7 @@
 - 用量页面的模型与 Session 明细同时保留 `Copilot AIU Cost` 和通用 `Total Cost`；只有 AIU 的历史记录继续显示 AIU 费用，名称与费用提示内容经过 HTML 转义。
 - [auto-session-chains.test.ts](../tests/auto-session-chains.test.ts)：三个公开 service 的折扣会话注入链路。
 - [auto-session-retry.test.ts](../tests/auto-session-retry.test.ts)：Fusion→Auto→原价每链最多三次业务发送、刷新失败不阻断原价、`belong` 交回兼容路径，以及 413 重新进入的独立计数。
-- [auto-session-discovery.test.ts](../tests/auto-session-discovery.test.ts)、[auto-session.test.ts](../tests/auto-session.test.ts)：双来源启动探测、升级、退避分类、逐候选到期刷新、凭据轮换、预算与冷却，以及 `forceAgent` 无关性。
+- [auto-session-discovery.test.ts](../tests/auto-session-discovery.test.ts)、[auto-session.test.ts](../tests/auto-session.test.ts)：双来源启动探测、升级、退避分类、逐候选到期刷新、凭据轮换、预算与冷却。
 - [auto-session-logs.test.ts](../tests/auto-session-logs.test.ts)：info 安全字段与日志隐私。
 - [get-fusion-selection.test.ts](../tests/get-fusion-selection.test.ts)：Fusion 网络边界的 solo、单步、token、expiry 与端点校验。
 - [fusion-discount-local-http.test.ts](../tests/fusion-discount-local-http.test.ts)：Standard 30% 与保存为 10% 的条件都能经真实本机 HTTP 取得配对并成功生成；High 与 Max 权限拒绝分别处理。
@@ -74,7 +74,7 @@
 - 仅匹配已有 `400` effort 或 thinking 错误时执行对应的单次兼容重试；首次请求保留完整 thinking 内容。
 - 保留模型专属 header 条件、请求标识、错误响应以及 Telemetry 的调用顺序。
 - 完整 Claude metadata 的 Messages proxy 使用 GitHub token、客户端 API version 和每次请求的新 request ID；该 ID 同时用于 Telemetry。图像标记、请求来源、interaction/compact 信息与匹配的 Auto session token 在身份准备后保留。
-- 最后一条 user 消息包含非 `tool_result` 内容时，默认请求来源为 `user`；工具结果与 assistant 续写默认为 `agent`，显式选项及 smart-agent 规则继续生效。
+- 最后一条 user 消息包含非 `tool_result` 内容时，默认请求来源为 `user`；仅含工具结果的 user 消息与 assistant 续写默认为 `agent`，显式 initiator 选项优先。随后按既有规则处理 compact 与子 agent 请求头，不根据账号配额覆盖 initiator。
 
 **本地实现**：[messages-compat.ts](../src/services/copilot/messages-compat.ts) 承载 headers、payload 准备与协议错误重试。
 
@@ -93,7 +93,7 @@
 
 **必须保留的行为**：
 
-- 最后一条消息的角色决定原始 initiator，再按既有 smart-agent 规则处理。
+- 最后一条消息为 assistant 或 tool 时，默认 initiator 为 `agent`，其他情况为 `user`；compact 与子 agent 请求头按既有规则处理，不根据账号配额覆盖 initiator。
 - 首次发送保持请求内容；仅 `400` 且错误内容包含 `signature` 或 `cannot be modified` 时触发兼容重试，匹配不区分大小写。
 - 重试只移除 assistant 的 `reasoning_opaque`、`reasoning_text`，保留工具调用与其他消息；不修改原始 payload 对象。
 - 成功、失败及重试后的 Telemetry、premium 信息、原始响应 headers、HTTPError 和 JSON/SSE 返回形式保持一致。
@@ -153,18 +153,18 @@
 - [chat-to-responses.test.ts](../tests/responses/chat-to-responses.test.ts)、[chat-to-responses-stream.test.ts](../tests/responses/chat-to-responses-stream.test.ts)。
 - [responses-local-behavior.test.ts](../tests/responses-local-behavior.test.ts)：endpoint 判定、effort 保留、413 图片处理和原始错误传播。
 
-## 6. 配额决策、用量与成本展示
+## 6. 请求来源、用量与成本展示
 
-**使用场景**：根据账号配额与配置决定 initiator，并在请求日志和用量展示中保留实际 token、缓存及成本信息。
+**使用场景**：按请求内容与显式选项确定 initiator，并在请求日志和用量展示中保留实际 token、缓存及成本信息。
 
 **必须保留的行为**：
 
-- smart-agent 沿用现有配置、配额判断和缓存，状态仍以共享 `state` 为来源。
+- 三个 Copilot service 保留各自的 initiator 判定、compact 和子 agent 请求头规则；不再为请求来源判断同步查询 `/copilot_internal/user`。
 - upstream headers 与 premium 信息分别通过现有 metadata 机制传递。
 - route 层保留实际响应头转发；用量统计和成本展示沿用实际返回字段。
 - token 响应由 [token-metadata.ts](../src/lib/token-metadata.ts) 的 `applyCopilotTokenExchange` 设置 token 与 endpoint，更新 Auto-session、账号与组织元数据，随后初始化 Telemetry；[token.ts](../src/lib/auth/token.ts) 保留调用入口和导出。
 
-**本地实现**：[smart-agent.ts](../src/lib/smart-agent.ts)、[response-headers.ts](../src/lib/response-headers.ts)。
+**本地实现**：[response-headers.ts](../src/lib/response-headers.ts)。
 
 **必要的上游接入**：
 
@@ -174,7 +174,7 @@
 
 **验证入口**：
 
-- [should-use-agent-mode.test.ts](../tests/should-use-agent-mode.test.ts)、[resolve-initiator.test.ts](../tests/resolve-initiator.test.ts)。
+- [create-chat-completions.test.ts](../tests/create-chat-completions.test.ts)、[create-messages.test.ts](../tests/create-messages.test.ts) 与 [create-responses.test.ts](../tests/create-responses.test.ts)：各入口的上游 initiator headers 与请求行为。
 - [token-usage.test.ts](../tests/token-usage.test.ts)、[logger.test.ts](../tests/logger.test.ts) 与 [logger-local.test.ts](../tests/logger-local.test.ts)。
 - [api-config.test.ts](../tests/api-config.test.ts)、[api-config-local.test.ts](../tests/api-config-local.test.ts)、[token-copilot-url.test.ts](../tests/token-copilot-url.test.ts) 与 [token-metadata-apply.test.ts](../tests/token-metadata-apply.test.ts)。
 - [token-lifecycle.test.ts](../tests/token-lifecycle.test.ts)：直接验证凭据装载、账户选择、后台刷新成功与失败、禁用状态、登录错误及凭据持久化，使用临时目录隔离用户数据。
@@ -209,11 +209,11 @@
 
 ## 9. compact 请求的小模型选择
 
-**行为**：Messages handler 识别 compact 与 auto-continue 请求后，按 `compactUseSmallModel` 配置选择 `getSmallModel()`。该配置默认开启。启用 `forceAgent` 时，`prepareForCompact` 保留 smart-agent 已确定的 initiator。
+**行为**：Messages handler 识别 compact 与 auto-continue 请求后，按 `compactUseSmallModel` 配置选择 `getSmallModel()`。该配置默认开启。compact 与 auto-continue 请求将 initiator 设为 `agent`；非 OpenCode OAuth 的 compact 请求同时设置 `X-Interaction-Type: conversation-compaction` 与 `OpenAI-Intent: conversation-agent`，不受 CLI `-F` 影响。
 
 **源码与接入**：[Messages handler](../src/routes/messages/handler.ts)、[model-policy.ts](../src/lib/config/model-policy.ts)、[config-store.ts](../src/lib/config/config-store.ts)、[api-config.ts](../src/lib/providers/api-config.ts) 与 [start.ts](../src/start.ts)。
 
-**验证范围**：现有配置样本使用 `compactUseSmallModel`；功能清单调查未找到独立覆盖模型替换条件的测试。
+**验证范围**：现有配置样本使用 `compactUseSmallModel`；功能清单调查未找到独立覆盖模型替换条件的测试。compact 请求头规则见 [api-config.test.ts](../tests/api-config.test.ts) 与 [api-config-local.test.ts](../tests/api-config-local.test.ts)。
 
 ## 10. Claude Code billing header 归一化
 
@@ -225,7 +225,7 @@
 
 ## 11. 请求与翻译日志
 
-**行为**：请求入口记录原始模型、目标模型、实际发送的 effort 与来源；模型明确不支持配置 effort 时记录 `unsupported (config)`。Messages 路由使用自己的 IN/OUT 日志。流式响应每收到一个 chunk 在同一行覆盖输出 `\x1b[2K\r↪ <model> <N>` 进度；上游正常完成且客户端连接有效时追加 `✓` 并换行，`failed`/`incomplete` 终态、抛错或提前取消只结束进度行。Chat 非流式响应记录 `0 ✓`。Chat、Messages 与 Responses 路由共用该格式，premium 信息只读取当前响应附带的数据，缺少数据时省略配额标记。JSON/SSE 内容、`[DONE]`、响应 headers、用量记录和清理路径保持原有行为。协议转换和 provider 转发保留 thinking block、thinking config 的移除数量与原因记录。
+**行为**：请求入口记录原始模型、目标模型、实际发送的 effort 与来源；模型明确不支持配置 effort 时记录 `unsupported (config)`。Messages 路由使用自己的 IN/OUT 日志。流式响应收到首个 chunk 时在同一行覆盖输出 `\x1b[2K\r↪ <model> <N>` 进度；后续进度输出按 150ms 节流，终态与换行输出不受节流限制；上游正常完成且客户端连接有效时追加 `✓` 并换行，`failed`/`incomplete` 终态、抛错或提前取消只结束进度行。Chat 非流式响应记录 `0 ✓`。Chat、Messages 与 Responses 路由共用该格式，premium 配额标记 `[xxx left]` 只读取当前响应附带的数据，缺少数据时省略该标记。JSON/SSE 内容、`[DONE]`、响应 headers、用量记录和清理路径保持原有行为。协议转换和 provider 转发保留 thinking block、thinking config 的移除数量与原因记录。
 
 stdout 同步写入失败时省略该条进度日志，继续原有响应与流关闭流程。
 
@@ -285,12 +285,12 @@ Responses 的 Chat fallback 持续发送内容与工具调用事件，整体 `re
 
 ## 18. CLI 参数接口与当前限制
 
-- `-F` / `--force-agent` 会被 CLI 接受并传入 `runServer`；`runServer` 初始化时将 `-F` 赋给 `state.forceAgent`。`-M` / `--native-messages` 旧限制仍在：仅被接受与传入，尚未经该启动路径赋给 `state`。
-- `state.forceAgent` 与 `state.nativeMessages` 的初始值均为 `false`（以 [state.ts](../src/lib/state.ts) 默认值为准）。Messages API 的启用条件通过 `isMessagesApiEnabled()` 读取 `useMessagesApi` 配置。
+- `-F` / `--force-agent` 为兼容现有启动配置保留为空操作；仅在启用时打印一次单行弃用告警，不改变 initiator、compact 请求头或运行时状态。
+- `state.nativeMessages` 的初始值为 `false`（以 [state.ts](../src/lib/state.ts) 默认值为准）。Messages API 的启用条件通过 `isMessagesApiEnabled()` 读取 `useMessagesApi` 配置。
 
-**源码与接入**：[start.ts](../src/start.ts)、[state.ts](../src/lib/state.ts)、[config-store.ts](../src/lib/config/config-store.ts) 与 [Messages handler](../src/routes/messages/handler.ts)。`runServer` 将 CLI 的 `-F` 参数写入共享 `state.forceAgent`；Messages API 启用条件继续由现有配置控制。
+**源码与接入**：[start.ts](../src/start.ts)、[state.ts](../src/lib/state.ts)、[config-store.ts](../src/lib/config/config-store.ts) 与 [Messages handler](../src/routes/messages/handler.ts)。`runServer` 仅在启用 CLI `-F` 时输出弃用告警；Messages API 启用条件继续由现有配置控制。
 
-**验证入口**：[start-auto-session-prewarm.test.ts](../tests/start-auto-session-prewarm.test.ts)（`runServer` 启动参数与 `state.forceAgent` 映射）。
+**验证入口**：[start-auto-session-prewarm.test.ts](../tests/start-auto-session-prewarm.test.ts)（启用 `-F` 时的一次弃用告警、未启用时不告警及正常启动行为）。
 
 ## 19. Copilot Gemini 的 Chat 上游缓存标记
 

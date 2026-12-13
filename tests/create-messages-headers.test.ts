@@ -37,7 +37,6 @@ const originalState = {
   vsCodeSessionId: state.vsCodeSessionId,
   macMachineId: state.macMachineId,
   models: state.models,
-  forceAgent: state.forceAgent,
   tokenBasedBilling: state.tokenBasedBilling,
   copilotTelemetryEnabled: state.copilotTelemetryEnabled,
 }
@@ -140,7 +139,6 @@ beforeEach(async () => {
     vsCodeSessionId: "vscode-session-1",
     macMachineId: "machine-1",
     models: undefined,
-    forceAgent: false,
     tokenBasedBilling: false,
     copilotTelemetryEnabled: false,
   })

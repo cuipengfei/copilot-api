@@ -15,6 +15,7 @@ import * as autoSession from "~/services/copilot/auto-session"
 import * as configModule from "@copilot-api/runtime/config"
 import { HTTPError } from "~/lib/http/error"
 import { requestEventsMiddleware } from "~/lib/http/request-events"
+import { resetStreamLogThrottle } from "~/lib/logger"
 import type { TokenUsageEventRecord } from "~/lib/token-usage"
 import type {
   AnthropicMessagesPayload,
@@ -194,6 +195,7 @@ const captureStreamLogs = () => {
 }
 
 beforeEach(async () => {
+  resetStreamLogThrottle()
   process.env[DB_PATH_ENV] = ":memory:"
   await closeUsageStore()
 
@@ -3782,10 +3784,7 @@ describe("responses handler upstream header forwarding across fallbacks", () => 
     }
 
     const entries = stdout.entries().map((entry) => entry.trim())
-    expect(entries.slice(0, 2)).toEqual([
-      "↪ chat-fallback-test 1",
-      "↪ chat-fallback-test 2",
-    ])
+    expect(entries[0]).toBe("↪ chat-fallback-test 1")
     expect(entries.at(-1)?.startsWith("↪ chat-fallback-test 3 ✓")).toBe(true)
     expect(entries.filter((entry) => entry.includes("✓"))).toHaveLength(1)
   })
@@ -4245,10 +4244,7 @@ describe("responses handler native stream logging", () => {
     }
 
     const entries = stdout.entries().map((entry) => entry.trim())
-    expect(entries.slice(0, 2)).toEqual([
-      "↪ gpt-responses-test 1",
-      "↪ gpt-responses-test 2",
-    ])
+    expect(entries[0]).toBe("↪ gpt-responses-test 1")
     expect(entries.at(-1)?.startsWith("↪ gpt-responses-test 3 ✓")).toBe(true)
     expect(entries.filter((entry) => entry.includes("✓"))).toHaveLength(1)
   })

@@ -1,10 +1,21 @@
-import { describe, expect, test } from "bun:test"
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  setSystemTime,
+  spyOn,
+  test,
+} from "bun:test"
 
 import {
   attachPremiumInfo,
   formatStreamLog,
   getAttachedPremiumInfo,
   getPremiumInfoFromHeaders,
+  resetStreamLogThrottle,
+  writeStreamLog,
 } from "../src/lib/logger"
 import {
   attachResponseHeaders,
@@ -146,4 +157,89 @@ describe("formatStreamLog", () => {
     expect(log).not.toContain("106.567")
     expect(log).toContain("left")
   })
+})
+
+describe("writeStreamLog throttling", () => {
+  beforeEach(() => {
+    setSystemTime()
+    mock.restore()
+    resetStreamLogThrottle()
+  })
+
+  afterEach(() => {
+    setSystemTime()
+    mock.restore()
+    resetStreamLogThrottle()
+  })
+
+  test("writes the first chunk immediately", () => {
+    const write = spyOn(process.stdout, "write").mockImplementation(() => true)
+    setSystemTime(new Date(1_000))
+
+    writeStreamLog({ model: "gpt-5-mini", chunks: 1, done: false })
+
+    expect(write).toHaveBeenCalledTimes(1)
+    expect(write.mock.calls[0]?.[0]).toContain(" 1")
+  })
+
+  test("suppresses dense progress until the 150ms window expires", () => {
+    const write = spyOn(process.stdout, "write").mockImplementation(() => true)
+    setSystemTime(new Date(1_000))
+    writeStreamLog({ model: "gpt-5-mini", chunks: 1, done: false })
+
+    setSystemTime(new Date(1_001))
+    writeStreamLog({ model: "gpt-5-mini", chunks: 2, done: false })
+    setSystemTime(new Date(1_149))
+    writeStreamLog({ model: "gpt-5-mini", chunks: 3, done: false })
+    expect(write).toHaveBeenCalledTimes(1)
+
+    setSystemTime(new Date(1_150))
+    writeStreamLog({ model: "gpt-5-mini", chunks: 4, done: false })
+    expect(write).toHaveBeenCalledTimes(2)
+    expect(write.mock.calls[1]?.[0]).toContain(" 4")
+  })
+
+  test.each([
+    { done: true, appendNewline: false },
+    { done: false, appendNewline: true },
+  ])(
+    "writes and resets immediately for done=$done appendNewline=$appendNewline",
+    ({ done, appendNewline }) => {
+      const write = spyOn(process.stdout, "write").mockImplementation(
+        () => true,
+      )
+      setSystemTime(new Date(1_000))
+      writeStreamLog({ model: "gpt-5-mini", chunks: 1, done: false })
+
+      setSystemTime(new Date(1_010))
+      writeStreamLog(
+        {
+          model: "gpt-5-mini",
+          chunks: 2,
+          done,
+          premium: { remaining: 106.5, total: 300 },
+        },
+        appendNewline,
+      )
+      expect(write).toHaveBeenCalledTimes(2)
+      const output = String(write.mock.calls[1]?.[0])
+      if (done) {
+        expect(output).toContain(" 2 ✓")
+        expect(output).toContain("[")
+        expect(output).toContain("106.5")
+        expect(output).toContain("left")
+        expect(output).toContain("]")
+      }
+      expect(output.endsWith("\n")).toBe(appendNewline)
+
+      // The next stream may first log progress after its first chunk.
+      writeStreamLog({ model: "gpt-4.1", chunks: 2, done: false })
+      expect(write).toHaveBeenCalledTimes(3)
+      expect(write.mock.calls[2]?.[0]).toContain(" 2")
+
+      writeStreamLog({ model: "gpt-5-mini", chunks: 1, done: false })
+      expect(write).toHaveBeenCalledTimes(4)
+      expect(write.mock.calls[3]?.[0]).toContain(" 1")
+    },
+  )
 })

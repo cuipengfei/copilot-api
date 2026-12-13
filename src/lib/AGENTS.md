@@ -2,7 +2,7 @@
 
 ## Overview
 
-`src/lib/` 承载跨路由共享之基础设施：状态、配置、日志、错误、限流、路径、token 生命周期，与暗渡门下之决断，俱从此出。
+`src/lib/` 承载跨路由共享基础设施：状态、配置、日志、错误、限流、路径与 token 生命周期。
 
 ## Where To Look
 
@@ -12,7 +12,6 @@
 | Rate limit / approval / copilot-rate-limit | `rate-limit.ts`, `approval.ts`, `copilot-rate-limit.ts` | `-r` / `-w` 与手动确认；copilot-rate-limit 管理 Copilot 上游 429 响应的冷却逻辑 |
 | Response header forwarding | `response-headers.ts` | 统一附着/提取 upstream headers，剥离 hop-by-hop headers，并提供 JSON/SSE 回包 helper |
 | Logging / debug / models log | `logger.ts`, `models-log.ts` | stream log、debug dump、models 输出；三路路由共用 `getAttachedPremiumInfo()` / `formatStreamLog()` |
-| 暗渡之门策略 | `smart-agent.ts` | forceAgent / 配额决断与缓存 |
 | API request config | `api-config.ts` | 统一组装 Copilot headers / host / UA / compact 前处理 |
 | Compact 标记 | `compact.ts` | compact request / auto-continue prompt 常量 |
 | Subagent 标记类型 | `subagent.ts` | `__SUBAGENT_MARKER__` 前缀常量与类型；真正解析在 `src/routes/messages/subagent-marker.ts` |
@@ -37,9 +36,8 @@
 - `auto-session.ts` 的目标读取统一使用 `getWantedModels()`；Auto 与 Fusion 分别补采缺失来源，额外有效模型保留配对供同模型请求使用。单飞标识包含当前身份与完整条件 ID；每轮普通 Auto 各档最多 10 次、合计最多 40 次；Fusion 按当轮去重候选总数补采，目标齐备立即结束，后续轮次继续轮换起始条件，90 秒冷却结束后自主恢复。启动重放完整历史条件以取得当前 token，历史观察不计入当前覆盖。等待者最多等待 2 秒并持有进入时的凭据快照；凭据轮换和 stop 唤醒等待者，旧身份迟到响应不登记或学习。生产启动传入监听实例 ID，退出时等待当前工作与历史保存。
 - 探测条件以 expectedDiscount 区分 10% 与 30% 配对来源，source 仅表示实际选模接口；Standard 只使用 balance、intelligence、fast，Max 只使用 plan_version=1。403 仅暂停当前凭据的选模通路；动态连续 100 行源码和四道跨文件源码题供 Auto、Fusion 共用。
 - `Copilot-Session-Token` 可能与生成它时的 Copilot auth/account context 绑定；改 `token.ts`、认证刷新或账户切换逻辑时，要检查 auto-session cache 是否需要失效，避免旧 session token 搭配新 auth token。
-- `smart-agent.ts` 只缓存 `forceAgent=true` 之决断；“尚在预算之内”不作缓存之项
 - `api-config.ts` 组装请求头后被三个 `create-*` service 共享调用，不要在 service 内重复构造 header
-- `logger.ts` 的 `getAttachedPremiumInfo()` / `formatStreamLog()` 被 chat-completions、messages、responses 三条路由共用；配额展示只读取当前响应附带的数据，progress log 保持 SSE/JSON 内容与清理行为
+- `logger.ts` 的 `getAttachedPremiumInfo()` / `formatStreamLog()` 被 chat-completions、messages、responses 三条路由共用；配额展示只读取当前响应附带的数据，progress log 保持 SSE/JSON 内容与清理行为；流式进度输出按时间节流，完成或换行立即输出
 - `response-headers.ts` 负责另一条元数据链：upstream response headers。premium info 与 response headers 不可混作同一概念；service 附着 headers，route 再决定如何转发
 - 任何上游 response header 往客户端透传前，都必须先经过 `cloneForwardableResponseHeaders()` 的 hop-by-hop 过滤；不要在 handler 里手写 `Object.fromEntries(response.headers)`
 - `rate-limit.ts` 只有在 `rateLimitSeconds` 为 finite number 时才启用等待；脏配置视为未启用，而不是隐式 sleep / retry

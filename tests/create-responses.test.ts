@@ -13,7 +13,10 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 
-import type { ResponsesPayload } from "~/lib/types/responses"
+import type {
+  ResponsesPayload,
+  CreateResponsesReturn,
+} from "~/lib/types/responses"
 import type { TelemetryRequestContext } from "~/services/telemetry/types"
 
 import { getAttachedPremiumInfo } from "~/lib/logger"
@@ -41,6 +44,7 @@ import {
   prepareResponsesWebSocketRequest,
 } from "~/services/copilot/create-responses"
 import { hasStrippableReasoningItem } from "~/services/copilot/responses-compat"
+import * as autoSession from "~/services/copilot/auto-session"
 import * as runtimeModule from "~/services/copilot/runtime"
 import * as telemetryModule from "~/services/telemetry/telemetry"
 
@@ -57,7 +61,6 @@ let configDir: string
 const originalState = {
   accountType: state.accountType,
   copilotToken: state.copilotToken,
-  forceAgent: state.forceAgent,
   interactionId: state.interactionId,
   macMachineId: state.macMachineId,
   vsCodeDeviceId: state.vsCodeDeviceId,
@@ -149,7 +152,6 @@ beforeEach(() => {
   delete process.env.COPILOT_API_OAUTH_APP
   state.accountType = "individual"
   state.copilotToken = "test-token"
-  state.forceAgent = false
   state.interactionId = "test-interaction-id"
   state.macMachineId = "machine-1"
   state.vsCodeDeviceId = "device-1"
@@ -198,7 +200,6 @@ afterEach(() => {
   }
   state.accountType = originalState.accountType
   state.copilotToken = originalState.copilotToken
-  state.forceAgent = originalState.forceAgent
   state.interactionId = originalState.interactionId
   state.macMachineId = originalState.macMachineId
   state.vsCodeDeviceId = originalState.vsCodeDeviceId
@@ -207,7 +208,7 @@ afterEach(() => {
   ;(globalThis as unknown as { fetch: typeof fetch }).fetch = originalFetch
 })
 
-// ── X-Initiator tests (原有 3 个测试，保持逻辑不变) ──────────────────────
+// ── X-Initiator tests ───────────────────────────────────────────────────────
 
 test("sets X-Initiator to user when initiator is user", async () => {
   const payload = {
@@ -220,6 +221,9 @@ test("sets X-Initiator to user when initiator is user", async () => {
     fetchMock.mock.calls[0][1] as { headers: Record<string, string> }
   ).headers
   expect(headers["x-initiator"]).toBe("user")
+  expect(
+    fetchMock.mock.calls.some(([url]) => url.includes("copilot_internal/user")),
+  ).toBe(false)
 })
 
 test("sets X-Initiator to agent when initiator is agent", async () => {
@@ -228,20 +232,6 @@ test("sets X-Initiator to agent when initiator is agent", async () => {
     input: [{ role: "user" as const, content: "hi" }],
   }
   await createResponses(payload, { vision: false, initiator: "agent" })
-  const callIndex = fetchMock.mock.calls.length - 1
-  const headers = (
-    fetchMock.mock.calls[callIndex][1] as { headers: Record<string, string> }
-  ).headers
-  expect(headers["x-initiator"]).toBe("agent")
-})
-
-test("forces X-Initiator to agent when state.forceAgent is true", async () => {
-  state.forceAgent = true
-  const payload = {
-    model: "gpt-test",
-    input: [{ role: "user" as const, content: "hi" }],
-  }
-  await createResponses(payload, { vision: false, initiator: "user" })
   const callIndex = fetchMock.mock.calls.length - 1
   const headers = (
     fetchMock.mock.calls[callIndex][1] as { headers: Record<string, string> }
@@ -266,11 +256,9 @@ test("pre-aborted requests stop during runtime resolution", async () => {
   expect(fetchMock).not.toHaveBeenCalled()
 })
 
-test("uses the resolved runtime for smart-agent and telemetry", async () => {
-  state.forceAgent = true
+test("uses the resolved runtime for session and telemetry", async () => {
   const runtime = {
     ...state,
-    forceAgent: false,
     copilotToken: "tid=abc123;exp=9999;sku=copilot_pro:responses-runtime",
   }
   spyOn(runtimeModule, "resolveCopilotRequestRuntime").mockResolvedValue(
@@ -329,6 +317,58 @@ test("uses the resolved runtime for smart-agent and telemetry", async () => {
     sku: "copilot_pro",
   })
 })
+
+test.each([false, true])(
+  "non-stream telemetry only serializes sampled responses (sampled=%s)",
+  async (sampled) => {
+    const upstreamBody = {
+      id: "resp-sampling-test",
+      model: "gpt-test",
+      output: [
+        {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "保留回复" }],
+        },
+      ],
+      usage: { input_tokens: 10, output_tokens: 5 },
+      incomplete_details: null,
+      error: null,
+    }
+    const serializedResponse = JSON.stringify(upstreamBody)
+    fetchMock.mockResolvedValue(
+      new Response(serializedResponse, {
+        headers: { "content-type": "application/json" },
+      }),
+    )
+    spyOn(autoSession, "getAutoSessionForModel").mockResolvedValue(undefined)
+    spyOn(telemetryModule, "isTelemetrySampled").mockReturnValue(sampled)
+    const successSpy = spyOn(telemetryModule, "trackResponseSuccess")
+    const stringifySpy = spyOn(JSON, "stringify")
+
+    const result = await createResponses(
+      { model: "gpt-test", input: "hi", stream: false },
+      { vision: false, initiator: "user" },
+    )
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(new URL(fetchMock.mock.calls[0][0]).pathname).toBe("/responses")
+    expect(result).toEqual(upstreamBody as unknown as CreateResponsesReturn)
+    const responseSerializations = stringifySpy.mock.calls.filter(
+      ([value]) =>
+        (value as { id?: string } | undefined)?.id === upstreamBody.id,
+    )
+    expect(responseSerializations).toHaveLength(sampled ? 1 : 0)
+    expect(successSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        apiType: "responses",
+        modelInvoked: "gpt-test",
+        finishReason: "stop",
+        bytesReceived: sampled ? serializedResponse.length : undefined,
+      }),
+    )
+  },
+)
 
 // ── Interaction headers tests ─────────────────────────────────────────────
 

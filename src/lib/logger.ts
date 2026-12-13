@@ -382,14 +382,32 @@ export interface StreamLogOptions {
   premium?: { remaining: number; total: number } | null
 }
 
+const STREAM_LOG_THROTTLE_MS = 150
+let lastStreamProgressWriteAt = 0
+
+export const resetStreamLogThrottle = (): void => {
+  lastStreamProgressWriteAt = 0
+}
+
 export const writeStreamLog = (
   options: StreamLogOptions,
   appendNewline = false,
 ): void => {
-  const output = formatStreamLog(options)
-  if (!output) {
-    return
+  if (options.done || appendNewline) {
+    lastStreamProgressWriteAt = 0
+  } else {
+    const now = Date.now()
+    if (
+      options.chunks > 1
+      && lastStreamProgressWriteAt > 0
+      && now - lastStreamProgressWriteAt < STREAM_LOG_THROTTLE_MS
+    ) {
+      return
+    }
+    lastStreamProgressWriteAt = now
   }
+
+  const output = formatStreamLog(options)
 
   try {
     process.stdout.write(appendNewline ? `${output}\n` : output)

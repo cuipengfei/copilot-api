@@ -203,11 +203,8 @@ const originalState = {
   copilotApiUrl: state.copilotApiUrl,
   copilotTelemetryEnabled: state.copilotTelemetryEnabled,
   copilotToken: state.copilotToken,
-  forceAgent: state.forceAgent,
   interactionId: state.interactionId,
   models: state.models,
-  smartAgentCacheTimestamp: state.smartAgentCacheTimestamp,
-  smartAgentDecision: state.smartAgentDecision,
   vsCodeVersion: state.vsCodeVersion,
 }
 
@@ -234,11 +231,8 @@ describe("Copilot Chat error body read failures over local loopback HTTP", () =>
     state.accountType = "individual"
     state.copilotToken = "local-loopback-copilot-token"
     state.copilotTelemetryEnabled = false
-    state.forceAgent = false
     state.interactionId = "local-loopback-interaction"
     state.models = createModels()
-    state.smartAgentDecision = undefined
-    state.smartAgentCacheTimestamp = undefined
     state.vsCodeVersion = "1.0.0"
 
     spyOn(autoSession, "getAutoSessionForModel").mockResolvedValue(undefined)
@@ -258,11 +252,8 @@ describe("Copilot Chat error body read failures over local loopback HTTP", () =>
     state.copilotApiUrl = originalState.copilotApiUrl
     state.copilotTelemetryEnabled = originalState.copilotTelemetryEnabled
     state.copilotToken = originalState.copilotToken
-    state.forceAgent = originalState.forceAgent
     state.interactionId = originalState.interactionId
     state.models = originalState.models
-    state.smartAgentCacheTimestamp = originalState.smartAgentCacheTimestamp
-    state.smartAgentDecision = originalState.smartAgentDecision
     state.vsCodeVersion = originalState.vsCodeVersion
   })
 

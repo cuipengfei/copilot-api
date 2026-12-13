@@ -83,7 +83,6 @@ const originalFetch = globalThis.fetch
 const originalAutoDiscovery = getConfig().autoDiscovery
 const originalToken = state.copilotToken
 const originalModels = state.models
-const originalForceAgent = state.forceAgent
 const modules: Array<AutoSessionModule> = []
 
 const installProbeClock = (initialNow: number) => {
@@ -231,7 +230,6 @@ describe("auto-session", () => {
     }
     state.copilotToken = originalToken
     state.models = originalModels
-    state.forceAgent = originalForceAgent
     globalThis.fetch = originalFetch
     delete (globalThis as TestGlobal).__AUTO_SESSION_QUEUE__
     mock.restore()
@@ -626,42 +624,6 @@ describe("auto-session", () => {
         })
       )?.sessionToken,
     ).toBe("token-claude")
-  })
-
-  test("lookup result is independent of the forceAgent flag", async () => {
-    const { getAutoSessionForModel, registerAutoSelection } =
-      await loadAutoSessionModule()
-
-    registerAutoSelection(
-      selection("gpt-5.3-codex", "token-flag", {
-        supportedEndpoints: ["/responses"],
-      }),
-      createProbeCondition({
-        source: "auto",
-        tier: "balance",
-        prompt: "hello",
-      }),
-    )
-
-    state.forceAgent = true
-    expect(
-      (
-        await getAutoSessionForModel({
-          model: "gpt-5.3-codex",
-          endpoint: "/responses",
-        })
-      )?.sessionToken,
-    ).toBe("token-flag")
-
-    state.forceAgent = false
-    expect(
-      (
-        await getAutoSessionForModel({
-          model: "gpt-5.3-codex",
-          endpoint: "/responses",
-        })
-      )?.sessionToken,
-    ).toBe("token-flag")
   })
 
   test("invalidate clears every pairing", async () => {

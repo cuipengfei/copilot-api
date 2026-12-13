@@ -107,7 +107,6 @@ const originalState = {
   copilotApiUrl: state.copilotApiUrl,
   copilotTelemetryEnabled: state.copilotTelemetryEnabled,
   copilotToken: state.copilotToken,
-  forceAgent: state.forceAgent,
   macMachineId: state.macMachineId,
   models: state.models,
   nativeMessages: state.nativeMessages,
@@ -217,7 +216,6 @@ beforeEach(async () => {
   state.copilotToken = TEST_TOKEN
   state.copilotApiUrl = serverUrl
   state.copilotTelemetryEnabled = false
-  state.forceAgent = false
   state.accountType = "individual"
   state.nativeMessages = false
   state.tokenBasedBilling = false

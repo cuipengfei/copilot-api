@@ -244,7 +244,6 @@ beforeEach(() => {
   state.accountType = "individual"
   state.organizationList = undefined
   state.enterpriseList = undefined
-  state.forceAgent = false
 
   initTelemetry("tid=test-user;exp=9999999999;sku=test_sku")
 })

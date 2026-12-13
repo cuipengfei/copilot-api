@@ -9,11 +9,13 @@ import {
   type Mock,
 } from "bun:test"
 
-import type { ChatCompletionsPayload } from "~/lib/types/chat-completions"
+import type {
+  ChatCompletionResponse,
+  ChatCompletionsPayload,
+} from "~/lib/types/chat-completions"
 import type { Model } from "@copilot-api/core/types/models"
 import type { ResponsesPayload } from "~/lib/types/responses"
 
-import * as smartAgentModule from "~/lib/smart-agent"
 import { isCopilotGeminiModel } from "~/services/copilot/context-cache"
 import * as runtimeModule from "~/services/copilot/runtime"
 import * as autoSession from "~/services/copilot/auto-session"
@@ -39,7 +41,11 @@ state.vsCodeVersion = "1.0.0"
 state.accountType = "individual"
 
 // Track calls for assertions
-let fetchCalls: Array<{ url: string; headers: Record<string, string> }> = []
+let fetchCalls: Array<{
+  url: string
+  headers: Record<string, string>
+  body?: string
+}> = []
 let trackPanelRequestCalls = 0
 let trackGhostTextShownCalls = 0
 
@@ -53,29 +59,30 @@ const createFetchMock = (usageResponse?: {
     quota_reset_date: string
   }
 }) => {
-  return mock((url: string, opts: { headers: Record<string, string> }) => {
-    fetchCalls.push({ url, headers: opts.headers })
+  return mock(
+    (url: string, opts: { headers: Record<string, string>; body?: string }) => {
+      fetchCalls.push({ url, headers: opts.headers, body: opts.body })
 
-    // Usage API call
-    if (url.includes("copilot_internal/user")) {
-      if (usageResponse?.ok) {
-        return Promise.resolve(Response.json(usageResponse.data))
+      // Usage API call
+      if (url.includes("copilot_internal/user")) {
+        if (usageResponse?.ok) {
+          return Promise.resolve(Response.json(usageResponse.data))
+        }
+        return Promise.resolve(new Response(null, { status: 500 }))
       }
-      return Promise.resolve(new Response(null, { status: 500 }))
-    }
 
-    // Chat completions call
-    return Promise.resolve(
-      Response.json({ id: "123", object: "chat.completion", choices: [] }),
-    )
-  })
+      // Chat completions call
+      return Promise.resolve(
+        Response.json({ id: "123", object: "chat.completion", choices: [] }),
+      )
+    },
+  )
 }
 
 describe("Interaction headers", () => {
   beforeEach(() => {
     fetchCalls = []
     state.interactionId = "test-interaction-id"
-    state.forceAgent = false
     trackPanelRequestCalls = 0
     trackGhostTextShownCalls = 0
 
@@ -102,6 +109,42 @@ describe("Interaction headers", () => {
     mock.restore()
   })
 
+  test("serializes a normal chat request once and sends that body", async () => {
+    const payload: ChatCompletionsPayload = {
+      model: "gpt-test",
+      messages: [{ role: "user", content: "serialize once" }],
+      reasoning_effort: "high",
+      stream: false,
+    }
+    const expectedBody = JSON.stringify(payload)
+    const stringifySpy = spyOn(JSON, "stringify")
+    const parseSpy = spyOn(JSON, "parse")
+    spyOn(globalThis, "fetch").mockImplementation(
+      createFetchMock() as unknown as typeof fetch,
+    )
+
+    await createChatCompletions(payload)
+
+    const chatCalls = fetchCalls.filter((call) =>
+      call.url.includes("chat/completions"),
+    )
+    expect(chatCalls).toHaveLength(1)
+    expect(chatCalls[0]?.body).toBe(expectedBody)
+    const requestSerializations = stringifySpy.mock.calls.filter(([value]) => {
+      const candidate = value as Partial<ChatCompletionsPayload> | undefined
+      return (
+        candidate?.model === payload.model && Array.isArray(candidate.messages)
+      )
+    })
+    expect(requestSerializations).toHaveLength(1)
+    expect(
+      parseSpy.mock.calls.filter(([value]) => value === expectedBody),
+    ).toHaveLength(0)
+    expect(
+      fetchCalls.some((call) => call.url.includes("copilot_internal/user")),
+    ).toBe(false)
+  })
+
   test("forwards a pre-aborted client signal to runtime resolution", async () => {
     const controller = new AbortController()
     controller.abort()
@@ -123,20 +166,11 @@ describe("Interaction headers", () => {
   test("uses the resolved account for initiator, session, and telemetry", async () => {
     const runtime = {
       ...state,
-      forceAgent: true,
       githubToken: "secondary-github-token",
       copilotToken: "tid=abc123;exp=9999;sku=copilot_pro:fake",
     }
     spyOn(runtimeModule, "resolveCopilotRequestRuntime").mockResolvedValue(
       runtime,
-    )
-    const initiatorSpy = spyOn(
-      smartAgentModule,
-      "resolveInitiatorWithSmartAgent",
-    ).mockImplementation((base, _now, selectedRuntime) =>
-      Promise.resolve({
-        initiator: selectedRuntime?.forceAgent ? "agent" : base,
-      }),
     )
     const telemetrySpy = spyOn(telemetryModule, "trackRequestSent")
     spyOn(globalThis, "fetch").mockImplementation(
@@ -148,18 +182,10 @@ describe("Interaction headers", () => {
       model: "gpt-test",
     })
 
-    expect(initiatorSpy).toHaveBeenCalledWith(
-      "user",
-      undefined,
-      expect.objectContaining({
-        githubToken: runtime.githubToken,
-        forceAgent: true,
-      }),
-    )
     const chatCall = fetchCalls.find((call) =>
       call.url.includes("chat/completions"),
     )
-    expect(chatCall?.headers["x-initiator"]).toBe("agent")
+    expect(chatCall?.headers["x-initiator"]).toBe("user")
     expect(new Headers(chatCall?.headers).get("authorization")).toBe(
       `Bearer ${runtime.copilotToken}`,
     )
@@ -322,7 +348,6 @@ describe("modelCallId telemetry alignment", () => {
     trackPanelRequestCalls = 0
     trackGhostTextShownCalls = 0
     state.interactionId = "test-interaction-id"
-    state.forceAgent = false
 
     spyOn(autoSession, "getAutoSessionForModel").mockResolvedValue({
       sessionToken: "test-session-token",
@@ -359,6 +384,51 @@ describe("modelCallId telemetry alignment", () => {
   afterEach(() => {
     mock.restore()
   })
+
+  test.each([false, true])(
+    "non-stream telemetry only serializes sampled responses (sampled=%s)",
+    async (sampled) => {
+      const upstreamBody = {
+        id: "chatcmpl-sampling-test",
+        object: "chat.completion",
+        model: "gpt-test",
+        choices: [
+          {
+            index: 0,
+            finish_reason: "stop",
+            message: { role: "assistant", content: "保留回复" },
+          },
+        ],
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+      }
+      const serializedResponse = JSON.stringify(upstreamBody)
+      const response = new Response(serializedResponse, {
+        headers: { "content-type": "application/json" },
+      })
+      spyOn(globalThis, "fetch").mockResolvedValue(response)
+      spyOn(telemetryModule, "isTelemetrySampled").mockReturnValue(sampled)
+      const stringifySpy = spyOn(JSON, "stringify")
+
+      const result = await createChatCompletions({
+        model: "gpt-test",
+        messages: [{ role: "user", content: "hi" }],
+        stream: false,
+      })
+
+      expect(result).toEqual(upstreamBody as unknown as ChatCompletionResponse)
+      const responseSerializations = stringifySpy.mock.calls.filter(
+        ([value]) =>
+          (value as { id?: string } | undefined)?.id === upstreamBody.id,
+      )
+      expect(responseSerializations).toHaveLength(sampled ? 1 : 0)
+      expect(capturedSuccessOpts).toMatchObject({
+        model: "gpt-test",
+        modelInvoked: "gpt-test",
+        finishReason: "stop",
+        bytesReceived: sampled ? serializedResponse.length : undefined,
+      })
+    },
+  )
 
   test("non-stream success passes modelCallId to trackResponseSuccess", async () => {
     // @ts-expect-error - Mock fetch
@@ -512,7 +582,6 @@ describe("Initiator detection (last-message role)", () => {
   beforeEach(() => {
     fetchCalls = []
     state.interactionId = "test-interaction-id"
-    state.forceAgent = false
 
     spyOn(autoSession, "getAutoSessionForModel").mockResolvedValue({
       sessionToken: "test-session-token",
@@ -642,7 +711,6 @@ describe("default reasoning effort injection", () => {
       ],
     }
     state.interactionId = "test-interaction-id"
-    state.forceAgent = false
 
     spyOn(configModule, "getReasoningEffortForModel").mockImplementation(
       (model) =>
@@ -1430,7 +1498,6 @@ describe("non-streaming chat completion object normalization", () => {
 
   beforeEach(() => {
     state.interactionId = "test-interaction-id"
-    state.forceAgent = false
     state.models = undefined
 
     spyOn(autoSession, "getAutoSessionForModel").mockResolvedValue(undefined)

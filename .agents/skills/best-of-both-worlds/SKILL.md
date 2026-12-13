@@ -143,7 +143,7 @@ git status --short
 
 1. **冲突块盘点**：读取所有 unmerged 文件中的每个冲突 hunk，梳理 `dev` 侧保留的功能意图、`czy-all` 侧引入的新能力或重构，以及两边如何组合（Best of Both Worlds）。
 2. **无冲突伴随文件核对（Companion Check，必做）**：Git 自动合并成功的文件仍可能因跨文件契约变化而断裂。必须检查：
-   - `git diff dev...czy-all -- src/` 中被上游修改函数签名、移动或删除的导出符号，用 `lsp references` 或 `grep` 检查本仓库 `dev` 独有模块与测试（如 `auto-session*`、`smart-agent*`、`subagent-marker*`、`decisions*`、`responses-local-*`）中的所有调用点；
+   - `git diff dev...czy-all -- src/` 中被上游修改函数签名、移动或删除的导出符号，用 `lsp references` 或 `grep` 检查本仓库 `dev` 独有模块与测试（如 `auto-session*`、`subagent-marker*`、`decisions*`、`responses-local-*`）中的所有调用点；
    - 上游在 handler 中替换辅助函数时，是否顺带删掉了 `dev` 原有的调用入口（如子 agent marker 解析、流式收尾记账、上游响应头转发）；
    - 流式生成器和延迟回调中新增的上下文读取，是否在创建流时捕获了快照（避免在 `requestContext.run` 外部消费时丢失 `AsyncLocalStorage`）。
 

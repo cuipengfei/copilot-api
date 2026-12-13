@@ -84,7 +84,7 @@ pre-commit hook 只跑 `lint-staged`（仅暂存文件的 lint）。安装项目
 常用启动标志：
 
 - `-M`：Claude 模型走原生 `/v1/messages`
-- `-F`：启用暗渡之门（按配额转圜流向，详情参见 `src/lib/smart-agent.ts`）
+- `-F` / `--force-agent`：已废弃的空操作，仅打印一行警告
 - `-a business`：指定账户类型
 - `--manual`：手动审批每个请求
 - `--proxy-env`：从环境变量读取代理配置
@@ -102,7 +102,7 @@ pre-commit hook 只跑 `lint-staged`（仅暂存文件的 lint）。安装项目
 | 目录 | 职责 |
 |:-----|:-----|
 | `src/` | 网关 CLI、server 与 route 代码 |
-| `src/lib/` | 网关编排与工具（auth、token metadata、smart-agent、SQLite） |
+| `src/lib/` | 网关编排与工具（auth、token metadata、SQLite） |
 | `src/services/` | provider 集成（copilot、providers、telemetry） |
 | `src/routes/` | HTTP 路由（messages、chat-completions、responses、models、provider 等） |
 | `packages/core/` | 私有 `@copilot-api/core` workspace：浏览器安全的协议类型、配置验证与客户端预设 |
@@ -137,7 +137,7 @@ pre-commit hook 只跑 `lint-staged`（仅暂存文件的 lint）。安装项目
 ## 目录导航
 
 - `src/AGENTS.md` - 运行时代码总览：CLI、server、routes、services、shared state
-- `src/lib/AGENTS.md` - `state.ts`、`config.ts`、`token.ts`、`smart-agent.ts` 等共享基础设施约束
+- `src/lib/AGENTS.md` - `state.ts`、`config.ts`、`token.ts` 等共享基础设施约束
 - `src/routes/messages/AGENTS.md` - Anthropic `/v1/messages`、native messages、streaming 约束
 - `src/routes/chat-completions/AGENTS.md` - OpenAI chat completions 路由与 stream/non-stream 分支
 - `src/routes/models/AGENTS.md` - `/v1/models` 过滤、排序与增强字段
@@ -169,7 +169,6 @@ pre-commit hook 只跑 `lint-staged`（仅暂存文件的 lint）。安装项目
 ## 近期高价值变更提示
 
 - Claude `-M` 原生 messages 分支别有上游约束；相关兼容逻辑集中在 `src/services/copilot/create-messages.ts`。
-- 暗渡之门（`-F`）之取舍，并 token / usage 判别之机，俱归 `src/lib/smart-agent.ts` 与相关 usage service 收束。
 - Provider-scoped 路由、Responses API、`/v1/models` 增强能力都已有现成实现；改动前先读对应目录 AGENTS。
 - Responses 已支持三路分支（原生 / messages fallback / chat fallback）；双向翻译模块 `src/routes/responses/responses-from-messages.ts` 与 `responses-from-chat.ts` 含 monotonic `sequence_number` 与 output item 生命周期。
 - Gemini 支持已完全移除（`src/routes/generate-content/`、`GEMINI.md`、`tests/generate-content/` 不再存在）；quota/rate-limit headers 收束为跨目录契约：`src/services/copilot/*` 附着 headers，`src/lib/response-headers.ts` 过滤转发，`src/routes/*` 最终回包。

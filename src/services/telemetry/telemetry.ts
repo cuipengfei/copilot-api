@@ -177,6 +177,10 @@ export function initTelemetry(copilotToken: string, endpoint?: string): void {
   acceptedCounts.clear()
 }
 
+export const isTelemetrySampled = (
+  context: Pick<TelemetryRequestContext, "sampled">,
+): boolean => getConfig().telemetry === true && context.sampled
+
 function trackEventWithOptions(options: {
   eventName: string
   properties: Record<string, string>

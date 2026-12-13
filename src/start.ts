@@ -53,7 +53,7 @@ interface RunServerOptions {
   githubToken?: string
   showToken: boolean
   proxyEnv: boolean
-  forceAgent: boolean
+  forceAgent?: boolean
   nativeMessages: boolean
   consoleSetup?: boolean
 }
@@ -197,7 +197,11 @@ export async function runServer(options: RunServerOptions): Promise<void> {
   }
 
   state.showToken = options.showToken
-  state.forceAgent = options.forceAgent
+  if (options.forceAgent) {
+    consola.warn(
+      "CLI flag -F / --force-agent is deprecated and ignored (no-op under GitHub AI Credits billing).",
+    )
+  }
   state.nativeMessages = options.nativeMessages
 
   await ensurePaths()
@@ -333,7 +337,8 @@ export const start = defineCommand({
       alias: "F",
       type: "boolean",
       default: false,
-      description: "Force 'agent' mode",
+      description:
+        "Deprecated no-op flag retained for CLI compatibility under AI Credits billing",
     },
     "native-messages": {
       alias: "M",

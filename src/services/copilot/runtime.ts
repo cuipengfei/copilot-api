@@ -197,7 +197,6 @@ export async function prepareCopilotRuntime(
   const runtime: State = {
     accountType: state.accountType,
     interactionId: randomUUID(),
-    forceAgent: state.forceAgent,
     nativeMessages: state.nativeMessages,
     responsesReplayLearned: state.responsesReplayLearned,
     macMachineId: state.macMachineId,

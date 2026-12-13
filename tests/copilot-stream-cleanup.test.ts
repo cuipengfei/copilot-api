@@ -20,7 +20,6 @@ import {
 } from "@copilot-api/runtime/config"
 import { getAttachedPremiumInfo } from "~/lib/logger"
 import { getAttachedResponseHeaders } from "~/lib/response-headers"
-import { clearSmartAgentCache } from "~/lib/smart-agent"
 import { state } from "@copilot-api/runtime/state"
 import type { AnthropicMessagesPayload } from "~/lib/types/anthropic"
 import type { ResponsesPayload } from "~/lib/types/responses"
@@ -48,7 +47,6 @@ const originalState = {
   copilotApiUrl: state.copilotApiUrl,
   copilotTelemetryEnabled: state.copilotTelemetryEnabled,
   copilotToken: state.copilotToken,
-  forceAgent: state.forceAgent,
   githubToken: state.githubToken,
   interactionId: state.interactionId,
   models: state.models,
@@ -322,10 +320,8 @@ beforeEach(() => {
   state.accountType = "individual"
   state.vsCodeVersion = "1.0.0"
   state.interactionId = "test-interaction-id"
-  state.forceAgent = false
   state.models = undefined
   state.copilotTelemetryEnabled = false
-  clearSmartAgentCache()
 
   successTelemetryCalls = []
   panelTelemetryCalls = 0
@@ -363,12 +359,10 @@ afterEach(() => {
   state.copilotApiUrl = originalState.copilotApiUrl
   state.copilotTelemetryEnabled = originalState.copilotTelemetryEnabled
   state.copilotToken = originalState.copilotToken
-  state.forceAgent = originalState.forceAgent
   state.githubToken = originalState.githubToken
   state.interactionId = originalState.interactionId
   state.models = originalState.models
   state.vsCodeVersion = originalState.vsCodeVersion
-  clearSmartAgentCache()
   writeConfigToDisk(originalConfig)
   reloadConfig()
 })

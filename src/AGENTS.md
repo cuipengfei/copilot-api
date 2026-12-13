@@ -18,7 +18,7 @@
 
 ## Nested Guides
 
-- `lib/AGENTS.md` - `state.ts`、`config.ts`、`token.ts`、`smart-agent.ts` 的共享基础设施约束
+- `lib/AGENTS.md` - `state.ts`、`config.ts`、`token.ts` 的共享基础设施约束
 - `routes/messages/AGENTS.md` - Anthropic messages / native messages 分支细节
 - `routes/chat-completions/AGENTS.md` - OpenAI chat completions 路由约束、stream/non-stream 分支与 service 边界
 - `routes/models/AGENTS.md` - `/v1/models` 过滤、排序与增强字段映射规则
@@ -34,7 +34,7 @@
 
 | Task | Location | Notes |
 |------|----------|-------|
-| CLI flags / startup | `start.ts`, `main.ts` | `-M`、`-F`、`--proxy-env`、Claude Code env script |
+| CLI flags / startup | `start.ts`, `main.ts` | `-M`、`--proxy-env`、Claude Code env script；`-F` / `--force-agent` 为已废弃的空操作，仅打印一行警告 |
 | Global middleware / route mount | `server.ts` | messages logger 例外、CORS、auth、双前缀注册 |
 | Shared runtime state | `lib/state.ts` | 唯一真相源；不要复制缓存 |
 | Config defaults / prompts | `lib/config.ts` | `extraPrompts`、`smallModel`、`modelReasoningEfforts` |

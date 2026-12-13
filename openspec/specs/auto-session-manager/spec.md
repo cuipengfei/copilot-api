@@ -1,7 +1,7 @@
 # auto-session-manager Specification
 
 ## Purpose
-在保持请求模型 ID 与传输选择不变的前提下，服务通过上游 `/auto` 与 `/model/fusion` 端点分别发现模型与会话令牌配对：有效 Fusion 配对预期 30% 折扣，有效 Auto 配对预期 10% 折扣。请求优先使用 Fusion，其次 Auto，都不可用时按原价发送；未命中的请求保持原有行为。CLI `-F` 在 `runServer` 初始化时赋值 `state.forceAgent`；折扣查表与该标志无关。
+在保持请求模型 ID 与传输选择不变的前提下，服务通过上游 `/auto` 与 `/model/fusion` 端点分别发现模型与会话令牌配对：有效 Fusion 配对预期 30% 折扣，有效 Auto 配对预期 10% 折扣。请求优先使用 Fusion，其次 Auto，都不可用时按原价发送；未命中的请求保持原有行为。折扣查表不依赖已废弃的 CLI `-F` 空操作标志。
 
 ## Requirements
 

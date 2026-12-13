@@ -33,7 +33,6 @@ const originalUpstreamBaseUrl = process.env.GITHUB_COPILOT_PROVIDER_BASE_URL
 const proxyState: State = {
   interactionId: "interaction-1",
   accountType: "individual",
-  forceAgent: false,
   nativeMessages: false,
   copilotApiUrl: "https://api.individual.githubcopilot.com",
   githubToken: "test-github-token",

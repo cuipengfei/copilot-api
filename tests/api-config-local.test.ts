@@ -9,14 +9,12 @@ import {
   prepareForCompact,
 } from "@copilot-api/runtime/providers/api-config"
 import { COMPACT_REQUEST } from "@copilot-api/runtime/http/compact"
-import { state } from "@copilot-api/runtime/state"
 
 const baseState = (): State => ({
   interactionId: "test-interaction-id",
   accountType: "individual",
   showToken: false,
   verbose: false,
-  forceAgent: false,
   nativeMessages: false,
   responsesReplayLearned: new Set<string>(),
   vsCodeDeviceId: "test-device-id",
@@ -123,17 +121,10 @@ describe("copilotBaseUrl", () => {
   })
 })
 
-test("prepareForCompact respects forceAgent (-F) priority", () => {
-  const original = state.forceAgent
-  state.forceAgent = true
-  try {
-    const headers: Record<string, string> = { "x-initiator": "user" }
-    prepareForCompact(headers, COMPACT_REQUEST)
-    // -F priority: compact must NOT override smart-agent's decision
-    expect(headers["x-initiator"]).toBe("user")
-    expect(headers["x-interaction-type"]).toBeUndefined()
-    expect(headers["openai-intent"]).toBeUndefined()
-  } finally {
-    state.forceAgent = original
-  }
+test("prepareForCompact sets agent initiator and compaction headers for compact requests", () => {
+  const headers: Record<string, string> = { "x-initiator": "user" }
+  prepareForCompact(headers, COMPACT_REQUEST)
+  expect(headers["x-initiator"]).toBe("agent")
+  expect(headers["x-interaction-type"]).toBe("conversation-compaction")
+  expect(headers["openai-intent"]).toBe("conversation-agent")
 })

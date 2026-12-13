@@ -839,11 +839,9 @@ describe("namespaced model ids fall through to the default lookup", () => {
     const originalModels = state.models
     const originalGithubToken = state.githubToken
     const originalCopilotApiUrl = state.copilotApiUrl
-    const originalForceAgent = state.forceAgent
     const originalTelemetryEnabled = state.copilotTelemetryEnabled
     state.githubToken = undefined
     state.copilotApiUrl = "https://copilot.example"
-    state.forceAgent = false
     state.copilotTelemetryEnabled = false
 
     state.copilotToken = copilotToken
@@ -892,7 +890,6 @@ describe("namespaced model ids fall through to the default lookup", () => {
       state.models = originalModels
       state.githubToken = originalGithubToken
       state.copilotApiUrl = originalCopilotApiUrl
-      state.forceAgent = originalForceAgent
       state.copilotTelemetryEnabled = originalTelemetryEnabled
     }
   })

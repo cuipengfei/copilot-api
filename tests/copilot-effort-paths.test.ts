@@ -64,7 +64,6 @@ const originalState = {
   copilotApiUrl: state.copilotApiUrl,
   copilotTelemetryEnabled: state.copilotTelemetryEnabled,
   copilotToken: state.copilotToken,
-  forceAgent: state.forceAgent,
   macMachineId: state.macMachineId,
   models: state.models,
   verbose: state.verbose,
@@ -320,7 +319,6 @@ beforeEach(async () => {
   state.copilotToken = TEST_TOKEN
   state.copilotApiUrl = serverUrl
   state.copilotTelemetryEnabled = false
-  state.forceAgent = false
   state.accountType = "individual"
   state.verbose = false
   state.macMachineId = "machine-local"
@@ -348,7 +346,6 @@ afterEach(async () => {
   state.copilotApiUrl = originalState.copilotApiUrl
   state.copilotTelemetryEnabled = originalState.copilotTelemetryEnabled
   state.copilotToken = originalState.copilotToken
-  state.forceAgent = originalState.forceAgent
   state.macMachineId = originalState.macMachineId
   state.models = originalState.models
   state.verbose = originalState.verbose

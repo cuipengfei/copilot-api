@@ -24,7 +24,6 @@ const originalState = {
   accountType: state.accountType,
   copilotApiUrl: state.copilotApiUrl,
   copilotToken: state.copilotToken,
-  forceAgent: state.forceAgent,
   copilotTelemetryEnabled: state.copilotTelemetryEnabled,
   models: state.models,
   vsCodeDeviceId: state.vsCodeDeviceId,
@@ -149,7 +148,6 @@ test.each([
     state.copilotApiUrl = serverUrl
     state.copilotToken = "ws-local-fake-token"
     state.copilotTelemetryEnabled = false
-    state.forceAgent = false
     state.vsCodeDeviceId = "device-1"
     state.vsCodeVersion = "1.120.0"
     state.models = {

@@ -10,7 +10,6 @@ import type { State } from "../state"
 
 import { getCachedOpencodeVersion } from "./opencode"
 import { requestContext } from "../http/request-context-store"
-import { state } from "../state"
 import { rememberCopilotCredential } from "./upstream-credential"
 
 export const isOpencodeOauthApp = (): boolean => {
@@ -108,10 +107,6 @@ export const prepareForCompact = (
   headers: Record<string, string>,
   compactType?: CompactType,
 ) => {
-  // -F flag (forceAgent) takes priority over compact: smart-agent has already
-  // set x-initiator/x-interaction-type via prepareInteractionHeaders;
-  // do not let compact override it.
-  if (state.forceAgent) return
   if (compactType) {
     headers["x-initiator"] = "agent"
     if (!isOpencodeOauthApp() && compactType === COMPACT_REQUEST) {

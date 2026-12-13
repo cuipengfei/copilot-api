@@ -534,7 +534,11 @@ describe("chat completions handler logging", () => {
           RATE_LIMIT_HEADER,
         )
         expect(streamClosed).toBe(true)
-        expect(failedWrites).toBe(phase === "progress" ? 3 : 1)
+        if (phase === "completion") {
+          expect(failedWrites).toBe(1)
+        } else {
+          expect(failedWrites).toBeGreaterThanOrEqual(1)
+        }
       } finally {
         stdout.mockRestore()
         await server.stop(true)
@@ -792,7 +796,7 @@ describe("chat completions handler logging", () => {
     }
   })
 
-  test("increments one stdout line per streamed chunk and finishes once", async () => {
+  test("throttles dense stdout progress within 150ms and finishes with all chunks", async () => {
     installFetch(
       mock(() =>
         Promise.resolve(
@@ -830,23 +834,16 @@ describe("chat completions handler logging", () => {
       ).toBe(true)
 
       const logs = streamLogWrites(stdout.writes)
-      expect(logs).toHaveLength(4)
       const progress = logs.slice(0, -1)
       const final = logs.at(-1) as string
-      expect(progress.map((write) => write.includes("✓"))).toEqual([
-        false,
-        false,
-        false,
-      ])
-      expect(progress.map((write) => write.endsWith("\n"))).toEqual([
-        false,
-        false,
-        false,
-      ])
+      expect(progress.length).toBeLessThanOrEqual(3)
+      expect(progress[0]).toStartWith("\x1b[2K\r↪ gpt-test 1")
+      expect(progress.every((write) => !write.includes("✓"))).toBe(true)
+      expect(progress.every((write) => !write.endsWith("\n"))).toBe(true)
       const counts = progress.map((write) =>
         Number(/↪ gpt-test (\d+)/.exec(write)?.[1]),
       )
-      expect(counts).toEqual([1, 2, 3])
+      expect(counts[0]).toBe(1)
       expect(final).toStartWith("\x1b[2K\r↪ gpt-test 3 ✓")
       expect(final).toContain("left")
       expect(final.endsWith("\n")).toBe(true)

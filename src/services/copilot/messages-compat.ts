@@ -17,7 +17,6 @@ import {
 } from "@copilot-api/runtime/config"
 import { HTTPError } from "~/lib/http/error"
 import { requestContext } from "~/lib/http/request-context"
-import { resolveInitiatorWithSmartAgent } from "~/lib/smart-agent"
 import { state, type State } from "@copilot-api/runtime/state"
 import { attachAutoSessionToken } from "~/services/copilot/auto-session-retry"
 import {
@@ -270,16 +269,13 @@ export const buildEnhancedPayload = (
 const resolveMessagesInitiator = (
   payload: AnthropicMessagesPayload,
   explicitInitiator: CreateMessagesOptions["initiator"],
-  runtime: State = state,
-) => {
+): "agent" | "user" => {
   const lastMessage = payload.messages.at(-1)
   const isInitiateRequest =
     lastMessage?.role === "user"
     && (typeof lastMessage.content === "string"
       || lastMessage.content.some((block) => block.type !== "tool_result"))
-  const defaultInitiator =
-    explicitInitiator ?? (isInitiateRequest ? "user" : "agent")
-  return resolveInitiatorWithSmartAgent(defaultInitiator, undefined, runtime)
+  return explicitInitiator ?? (isInitiateRequest ? "user" : "agent")
 }
 
 export const buildMessagesHeaders = async (
@@ -288,11 +284,7 @@ export const buildMessagesHeaders = async (
   runtime: State = state,
 ): Promise<Record<string, string>> => {
   const enableVision = hasImageContent(payload)
-  const { initiator } = await resolveMessagesInitiator(
-    payload,
-    options.initiator,
-    runtime,
-  )
+  const initiator = resolveMessagesInitiator(payload, options.initiator)
   const headers = copilotHeaders(runtime, options.requestId, enableVision)
   // Claude proxy identity comes from the native Claude request context only;
   // metadata or a legacy subagent marker never trigger it.
