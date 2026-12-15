@@ -11,7 +11,7 @@ description: "Use when testing GitHub Copilot upstream APIs directly, comparing 
 
 - 区分本地代理、Copilot 上游和 GitHub usage API 三个层次。
 - Auto 本次可选模型以同一实例的上游 `POST /auto` 响应为准。
-- Fusion 本次选模以同一账户的上游 `POST /model/fusion` 响应为准，与 Auto 结果分开报告。
+- Fusion 本次选模包含同一账户的上游 `POST /model/fusion`（High `hydrafusion` v1/v2）和 `POST /auto` 携带 `fusion: true`（Standard `balance`/`intelligence`/`fast`），与普通 Auto（10%）结果分开报告。
 - 不把 `/v1/models`、本地模型缓存或模型命名规则当作 Auto 结果。
 - 不猜模型名、账户类型、版本号、端点或响应字段；从运行进程、仓库源码和本次响应读取。
 - 所有报告脱敏：不得打印 GitHub token、Copilot token、session token 或完整 Authorization header。
@@ -51,13 +51,13 @@ description: "Use when testing GitHub Copilot upstream APIs directly, comparing 
 
 ### 条件和请求预算
 
-- `createVarietyCases()` 把 `getProbeConditions()` 的共享固定条件和真实源码条件放进同一个数组。Auto 保留同一题面的四个 tier，因为它们的 `condition.id` 不同。Fusion 按 `condition.id` 去重，并在每个题面下交错执行 `--plan-version` 选择的版本。
+- `createVarietyCases()` 把 `getProbeConditions()` 的共享固定条件和真实源码条件放进同一个数组。Auto 保留同一题面的四个 tier，因为它们的 `condition.id` 不同。Fusion 先按 `condition.id` 去重并在每个题面下交错执行 `--plan-version` 选择的 High（`hydrafusion`）版本，再对非 `efficiency` 档条件执行 Fusion Standard（`POST /auto` 携带 `fusion: true`）。
 - 真实源码条件保持不变。四个 task 题读取 `src/lib/request-auth.ts`、`src/server.ts`、`src/lib/config.ts`、`tests/request-auth.test.ts` 的完整当前内容。四个 hard 题分别采样连续 100 行真实 TypeScript 源码，再追加 `HARD_QUESTION`。脚本不打印这些正文。
 - `expected_cases` 是去重后的条件数乘以 `--repeat`，不是已发请求数。`auto_requests`、`fusion_requests` 和 `generation_requests` 分别记录实际请求。token exchange 不计入这些字段。
 - `--repeat <n>` 重复当前条件集，默认 `1`。只有这个选项允许同一 `condition.id` 在一轮计划中重复。
 - `--interval-ms <n>` 设置条件之间的间隔，默认 `0`。
 - `--budget-ms <n>` 设置包含认证、历史读写和生成的总时限，默认 `60000`。
-- `--max-requests <n>` 设置选择与生成共用的请求上限，默认 `128`。Fusion 的 v1 和 v2 共用这一上限。带生成时按每个 Auto 条件最多三次请求、每个 Fusion v1 条件 `1 + 2 × step 数量` 次请求、每个 Fusion v2 条件最多三次请求估算预算。选择请求的 `429` 或 `5xx` 重试另计一次。
+- `--max-requests <n>` 设置选择与生成共用的请求上限，默认 `128`。Fusion 的 High（v1/v2）和 Standard 共用这一上限（Standard 计入 `auto_requests`，High 计入 `fusion_requests`）。带生成时按每个 Auto 或 Fusion Standard 条件最多三次请求、每个 Fusion v1 条件 `1 + 2 × step 数量` 次请求、每个 Fusion v2 条件最多三次请求估算预算。选择请求的 `429` 或 `5xx` 重试另计一次。
 - 选择请求遇到 `429` 或 `5xx` 时按 `Retry-After` 或一秒退避，最多重试一次。`401` 和 `403` 设置 `identity_halt` 并停止。无效响应、超时、预算耗尽和历史写入错误都产生非零退出，不伪造成功条件。
 
 ### 实例历史和精确重放
@@ -71,7 +71,7 @@ description: "Use when testing GitHub Copilot upstream APIs directly, comparing 
 
 runtime 使用 `runtime` 写者。每次 tester 运行使用新的 `tester-<UUID>` 写者，不覆盖 runtime 或其他 tester 的文件。`--proxy-url` 的端口决定 `listen-<PORT>`，因此重放时必须选择原实例端口。`--history-root <path>` 可显式指定历史根目录。
 
-- `--replay` 重放历史中符合当前 source 和 `--plan-version` 的全部条件。
+- `--replay` 按配对来源重放历史条件：Auto 只重放普通 Auto（10%），Fusion 重放符合 `--plan-version` 的 High（仅 `hydrafusion`，不重放已退役的 `hydrafusion-max`）与 Fusion Standard（30%）。
 - `--replay-date YYYY-MM-DD` 只重放该 UTC 日期有观察记录的条件，并把该日期与本次 UTC 日期比较。
 - 重放从 `conditions.json` 取得当时的完整 prompt 和全部实际请求参数，再执行新的 token exchange。历史不保存或恢复 Copilot token、session token、Authorization header 或上游完整响应。
 - `coverage` 只用本次选择响应计算 `wanted`、`observed`、`missing` 和 `extra`。`wanted` 只读 `getWantedModels()`，脚本不写配置，也不把 extra 追加为目标。历史模型不计入今天的覆盖。
@@ -113,8 +113,8 @@ bun .agents/skills/copilot-backend-tester/scripts/test-fusion-select.mjs \
 
 只有用户明确授权真实计费时才能加 `--with-inference`。variety 模式下，脚本对每个选中模型发送带 session token 和不带 session token 的两个最小请求。两个请求使用相同模型和固定输入 `Reply with exactly: hi`，输出上限为 64。
 
-- Auto 使用响应中第一个非 WebSocket endpoint。缺失或不支持的 endpoint 会记录为无法验证。
-- Fusion 使用 `/responses`。v1 对每个有序 step 分别发送请求，包括重复模型 role；不会执行 cascade 全文，也不会把客户端 model 改成另一个模型。
+- Auto 与 Fusion Standard 使用 `/auto` 响应中第一个非 WebSocket endpoint。缺失或不支持的 endpoint 会记录为无法验证。
+- Fusion High 使用 `/responses`。v1 对每个有序 step 分别发送请求，包括重复模型 role；不会执行 cascade 全文，也不会把客户端 model 改成另一个模型。
 - `accepted` 只表示对应生成请求被接受。任一生成 HTTP 失败都会使 `complete: false` 并非零退出。带 token 的请求返回 `401` 或 `403` 时设置 `identity_halt`，不发送对照请求或后续条件。其他生成失败在保留对照结果后停止。
 - `expected_discount_percent` 是路由预期，Fusion 为 30，Auto 为 10。`measured_discount_percent` 只从本次 `copilot_usage.token_details` 计算。
 - 实测逻辑按相同 `token_type` 比较 `cost_per_batch / batch_size`。只有两侧所有 token type 都有有效字段，而且各类型折扣一致时才填写总实测折扣。`total_nano_aiu` 仅列为观察值，不能在 token 数不同或缺少单价字段时直接相除得出折扣。
@@ -173,7 +173,7 @@ curl -sS https://api.github.com/copilot_internal/user \
 
 所有脚本均为 `.mjs`，由 Bun 直接运行（`bun <script>.mjs`）。脚本共享 `copilot-auth.mjs`（token exchange、经 getClientVersions() 与源码实时读取版本与协议常量、凭证优先级），输出辅助共享 `probe-common.mjs`（脱敏、响应头过滤、SSE 透传）。不要为单次探针重新实现 `/token` 或硬编码旧版本。
 
-Fusion 探测使用 `test-fusion-select.mjs`，默认执行去重后的共享条件及真实源码条件，`--runtime-seeds` 只选择原始四题。输出始终是单个脱敏 JSON 报告。
+Fusion 探测使用 `test-fusion-select.mjs`，默认执行去重后的 High（`hydrafusion` v1/v2）与 Fusion Standard（`/auto` + `fusion: true`）共享及真实源码条件，`--runtime-seeds` 只选择原始四题的 High 与 Standard。输出始终是单个脱敏 JSON 报告。
 
 ### Messages
 
@@ -224,7 +224,7 @@ matrix：<expected_cases 个条件逐一列出 condition_id、prompt_id、tier �
 限制：<失败条件、未确认可选的模型、stop_reason>
 ```
 
-Fusion 报告使用相同元数据与限制说明。`matrix` 还列出有序 `steps`、`fusion_pattern` 和 `expires_at`，请求数写 `fusion=<实际 /model/fusion 请求数>`。Auto 和 Fusion 的模型集合不得合并成一个未注明来源的列表。
+Fusion 报告使用相同元数据与限制说明。`matrix` 对 High 列出有序 `steps`、`fusion_pattern`、`plan_version` 和 `expires_at`，对 Standard 列出 `tier`、`fusion: true` 和 `expires_at`；请求数写 `fusion=<实际 /model/fusion 请求数>，auto=<实际 Fusion Standard /auto 请求数>`。Auto 和 Fusion 的模型集合不得合并成一个未注明来源的列表。
 
 - `observed_models` 只报告为对应来源在本次观测到的模型并集；未出现不等于已下架或不可用。`/v1/models` 结果单独标为静态兼容层模型列表，不与 Auto 或 Fusion 观测混同。
 - 报告中禁止出现 token、session token、完整 Authorization header、完整私密响应。失败时报告实际状态码和脱敏错误类别，不用“应该”“大概”“可能支持”替代探针。

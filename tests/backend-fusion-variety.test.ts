@@ -17,6 +17,9 @@ const varietyCases = await createVarietyCases()
 const fusionPrompts = [
   ...new Set(varietyCases.map((varietyCase) => varietyCase.prompt)),
 ]
+const standardCases = varietyCases.filter(
+  (varietyCase) => varietyCase.tier !== "efficiency",
+)
 const runtimeSeedPrompts = [
   ...new Set(
     getProbeConditions()
@@ -38,7 +41,12 @@ interface RecordedRequest {
 interface FusionResult {
   prompt_id: string
   condition_id: string
-  plan_version: string
+  pairing_source: string
+  expected_discount_percent: number
+  fusion: boolean
+  fusion_mode: string | null
+  tier: string | null
+  plan_version: string | null
   status: number | null
   attempts: number
   selected_model: string | null
@@ -47,6 +55,7 @@ interface FusionResult {
   fusion_pattern: string | null
   expires_at: string | null
   hydra_scores: Record<string, number> | null
+  discounted_costs: Record<string, number> | null
   prompt_sha256: string
   error?: string
   source?: { file: string; startLine: number; lineCount: number }
@@ -63,6 +72,7 @@ interface FusionOutput {
   complete: boolean
   stop_reason: string | null
   identity_halt: boolean
+  auto_requests: number
   fusion_requests: number
   generation_requests: number
   results: Array<FusionResult>
@@ -197,11 +207,16 @@ const fusionBodies = (run: CliRun): Array<Record<string, unknown>> =>
     .filter((request) => request.url === `${run.upstreamBase}/model/fusion`)
     .map((request) => request.body as Record<string, unknown>)
 
+const standardBodies = (run: CliRun): Array<Record<string, unknown>> =>
+  run.requests
+    .filter((request) => request.url === `${run.upstreamBase}/auto`)
+    .map((request) => request.body as Record<string, unknown>)
+
 const expectSanitized = (run: CliRun): void => {
   expect(run.stdout).not.toContain(fixtureGithubToken)
   expect(run.stdout).not.toContain(fixtureSessionToken)
   expect(run.stderr).not.toContain(fixtureSessionToken)
-  for (const body of fusionBodies(run)) {
+  for (const body of [...fusionBodies(run), ...standardBodies(run)]) {
     if (typeof body.prompt === "string") {
       expect(run.stdout).not.toContain(body.prompt)
       expect(run.stderr).not.toContain(body.prompt)
@@ -216,35 +231,52 @@ afterEach(() => {
 })
 
 describe("backend Fusion variety CLI", () => {
-  test("v2 sends the merged shared profile and reports solo scores", () => {
+  test("v2 sends High solo and Fusion Standard profiles together", () => {
     const run = runFusionCli(["--plan-version", "2"], "fusionOk")
     const output = parseOutput(run)
+    const expectedCases = fusionPrompts.length + standardCases.length
     expect(run.exitCode).toBe(0)
     expect(output.complete).toBe(true)
-    expect(output.expected_cases).toBe(fusionPrompts.length)
+    expect(output.expected_cases).toBe(expectedCases)
     expect(output.fusion_requests).toBe(fusionPrompts.length)
-    expect(output.results).toHaveLength(fusionPrompts.length)
+    expect(output.auto_requests).toBe(standardCases.length)
+    expect(output.results).toHaveLength(expectedCases)
     expect(
       new Set(output.results.map((result) => result.condition_id)).size,
-    ).toBe(fusionPrompts.length)
+    ).toBe(expectedCases)
     expect(output.plan_versions).toEqual(["2"])
     expect(output.observed_models).toEqual([
       "gpt-5.6-sol",
+      "gpt-6-astra",
       "gpt-6-luna",
       "gpt-6-sol",
     ])
     expect(output.coverage.missing).toEqual(["wanted-but-missing"])
-    expect(output.coverage.extra).toEqual(["gpt-6-luna", "gpt-6-sol"])
-    expect(run.requests).toHaveLength(fusionPrompts.length + 1)
+    expect(output.coverage.extra).toEqual([
+      "gpt-6-astra",
+      "gpt-6-luna",
+      "gpt-6-sol",
+    ])
+    expect(run.requests).toHaveLength(expectedCases + 1)
 
-    const bodies = fusionBodies(run)
-    for (const [index, body] of bodies.entries()) {
-      const result = output.results[index]
+    const highResults = output.results.filter(
+      (result) => result.fusion_mode === "hydrafusion",
+    )
+    const standardResults = output.results.filter(
+      (result) => result.fusion_mode === null,
+    )
+    expect(highResults).toHaveLength(fusionPrompts.length)
+    expect(standardResults).toHaveLength(standardCases.length)
+
+    for (const [index, body] of fusionBodies(run).entries()) {
+      const result = highResults[index]
       expect(body).toMatchObject({
         fusion_mode: "hydrafusion",
         plan_version: "2",
       })
       expect(result?.status).toBe(200)
+      expect(result?.pairing_source).toBe("fusion")
+      expect(result?.expected_discount_percent).toBe(30)
       expect(result?.fusion_pattern).toBe("solo")
       expect(result?.steps).toHaveLength(1)
       if (result?.selected_model == null) throw new Error("missing v2 model")
@@ -268,23 +300,54 @@ describe("backend Fusion variety CLI", () => {
         expect(body.prompt).toBe(`${sourceText}\n\n${HARD_QUESTION}`)
       }
     }
+    for (const [index, body] of standardBodies(run).entries()) {
+      const result = standardResults[index]
+      expect(body).toMatchObject({
+        has_image: false,
+        fusion: true,
+        hydra_rl_multi_turn: {},
+      })
+      expect(body.tier).not.toBe("efficiency")
+      expect(result).toMatchObject({
+        status: 200,
+        pairing_source: "fusion",
+        expected_discount_percent: 30,
+        fusion: true,
+        fusion_mode: null,
+        plan_version: null,
+        tier: body.tier,
+      })
+      if (result?.selected_model == null)
+        throw new Error("missing Fusion Standard model")
+      expect(result.models).toEqual([result.selected_model])
+      expect(result.discounted_costs).toEqual({ [result.selected_model]: 0.3 })
+      expect(result.prompt_sha256).toBe(
+        createHash("sha256").update(String(body.prompt)).digest("hex"),
+      )
+    }
     expectSanitized(run)
   })
 
-  test("both versions share one budget and v1 preserves every ordered repeated role", () => {
+  test("both versions and Fusion Standard share one budget and v1 preserves ordered roles", () => {
     const run = runFusionCli([], "fusionOk")
     const output = parseOutput(run)
+    const expectedCases = fusionPrompts.length * 2 + standardCases.length
     expect(run.exitCode).toBe(0)
     expect(output.plan_versions).toEqual(["1", "2"])
-    expect(output.expected_cases).toBe(fusionPrompts.length * 2)
+    expect(output.expected_cases).toBe(expectedCases)
     expect(output.fusion_requests).toBe(fusionPrompts.length * 2)
+    expect(output.auto_requests).toBe(standardCases.length)
     expect(
       new Set(output.results.map((result) => result.condition_id)).size,
-    ).toBe(fusionPrompts.length * 2)
+    ).toBe(expectedCases)
     const v1 = output.results.filter((result) => result.plan_version === "1")
     const v2 = output.results.filter((result) => result.plan_version === "2")
+    const standard = output.results.filter(
+      (result) => result.plan_version === null && result.fusion,
+    )
     expect(v1).toHaveLength(fusionPrompts.length)
     expect(v2).toHaveLength(fusionPrompts.length)
+    expect(standard).toHaveLength(standardCases.length)
     for (const result of v1) {
       expect(result.fusion_pattern).toBe("cascade")
       expect(result.selected_model).toBeNull()
@@ -296,6 +359,7 @@ describe("backend Fusion variety CLI", () => {
       expect(result.models).toEqual(["gpt-6-luna", "gpt-6.1-sol", "gpt-6-luna"])
     }
     expect(output.observed_models).toContain("gpt-6.1-sol")
+    expect(output.observed_models).toContain("gpt-6-astra")
     expect(fusionBodies(run)[0]?.plan_version).toBe("1")
     expect(fusionBodies(run)[1]?.plan_version).toBe("2")
     expectSanitized(run)
@@ -308,11 +372,24 @@ describe("backend Fusion variety CLI", () => {
     )
     const output = parseOutput(run)
     expect(run.exitCode).toBe(0)
-    expect(output.expected_cases).toBe(4)
-    expect(output.results.map((result) => result.prompt_id)).toEqual([
+    expect(output.expected_cases).toBe(16)
+    expect(output.fusion_requests).toBe(4)
+    expect(output.auto_requests).toBe(12)
+    expect(
+      output.results.slice(0, 4).map((result) => result.prompt_id),
+    ).toEqual(["seed:0", "seed:1", "seed:2", "seed:3"])
+    expect(output.results.slice(4).map((result) => result.prompt_id)).toEqual([
+      "seed:0",
+      "seed:0",
       "seed:0",
       "seed:1",
+      "seed:1",
+      "seed:1",
       "seed:2",
+      "seed:2",
+      "seed:2",
+      "seed:3",
+      "seed:3",
       "seed:3",
     ])
     for (const [index, body] of fusionBodies(run).entries()) {
@@ -322,6 +399,114 @@ describe("backend Fusion variety CLI", () => {
         plan_version: "2",
       })
     }
+    expect(standardBodies(run)).toEqual(
+      runtimeSeedPrompts.flatMap((prompt) =>
+        ["balance", "intelligence", "fast"].map((tier) => ({
+          prompt,
+          tier,
+          has_image: false,
+          fusion: true,
+          hydra_rl_multi_turn: {},
+        })),
+      ),
+    )
+  })
+
+  test("dated replay includes Fusion Standard, skips ordinary Auto and legacy Max, and verifies 30% discount", async () => {
+    const homeDir = fusionTempDir()
+    const proxyUrl = `http://127.0.0.1:${randomLocalPort()}`
+    const instanceId = `listen-${new URL(proxyUrl).port}`
+    const root = path.join(homeDir, "probe-history")
+    const highCondition = createProbeCondition({
+      source: "fusion",
+      planVersion: "1",
+      fusionMode: "hydrafusion",
+      prompt: "Replay High v1 condition.",
+    })
+    const standardCondition = createProbeCondition({
+      source: "auto",
+      tier: "intelligence",
+      fusion: true,
+      prompt: "Replay Fusion Standard condition.",
+    })
+    const legacyMaxCondition = createProbeCondition({
+      source: "fusion",
+      planVersion: "1",
+      fusionMode: "hydrafusion-max",
+      prompt: "Legacy Max condition must not replay.",
+    })
+    const ordinaryAutoCondition = createProbeCondition({
+      source: "auto",
+      tier: "balance",
+      prompt: "Ordinary Auto condition must not replay in Fusion.",
+    })
+    const previousDate = new Date(Date.now() - 86_400_000)
+      .toISOString()
+      .slice(0, 10)
+    const history = await openProbeHistory({
+      instanceId,
+      writer: "tester-previous",
+      root,
+    })
+    for (const condition of [
+      highCondition,
+      standardCondition,
+      legacyMaxCondition,
+      ordinaryAutoCondition,
+    ]) {
+      await history.record({
+        condition,
+        observedAt: `${previousDate}T12:00:00.000Z`,
+        outcome: "selected",
+        modelIds: ["gpt-old"],
+      })
+    }
+    await history.flush()
+
+    const run = runFusionCli(
+      ["--replay-date", previousDate, "--with-inference"],
+      "fusionInference",
+      { homeDir, proxyUrl },
+    )
+    const output = parseOutput(run)
+    expect(run.exitCode).toBe(0)
+    expect(output.complete).toBe(true)
+    expect(output.expected_cases).toBe(2)
+    expect(output.fusion_requests).toBe(1)
+    expect(output.auto_requests).toBe(1)
+    expect(output.generation_requests).toBe(8)
+    expect(
+      new Set(output.results.map((result) => result.condition_id)),
+    ).toEqual(new Set([highCondition.id, standardCondition.id]))
+    expect(fusionBodies(run)).toEqual([
+      {
+        prompt: highCondition.prompt,
+        fusion_mode: "hydrafusion",
+        plan_version: "1",
+      },
+    ])
+    expect(standardBodies(run)).toEqual([
+      {
+        prompt: standardCondition.prompt,
+        tier: "intelligence",
+        has_image: false,
+        fusion: true,
+        hydra_rl_multi_turn: {},
+      },
+    ])
+    const standardGeneration = output.generation_observations.find(
+      (row) => row.condition_id === standardCondition.id,
+    )
+    expect(standardGeneration).toMatchObject({
+      model_id: "gpt-6-astra",
+      step_index: null,
+      endpoint: "/responses",
+      accepted: true,
+      control_accepted: true,
+      expected_discount_percent: 30,
+    })
+    expect(standardGeneration?.measured_discount_percent).toBeCloseTo(30, 10)
+    expectSanitized(run)
   })
 
   test("dated v1 replay generates once per ordered step with a no-token control", async () => {
@@ -497,8 +682,11 @@ describe("backend Fusion variety CLI", () => {
     const run = runFusionCli(["--max-requests", "3"], "fusionOk")
     const output = parseOutput(run)
     expect(run.exitCode).toBe(1)
-    expect(output.expected_cases).toBe(fusionPrompts.length * 2)
+    expect(output.expected_cases).toBe(
+      fusionPrompts.length * 2 + standardCases.length,
+    )
     expect(output.fusion_requests).toBe(3)
+    expect(output.auto_requests).toBe(0)
     expect(output.results).toHaveLength(3)
     expect(output.stop_reason).toBe("request_budget")
   })

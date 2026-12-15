@@ -29,6 +29,7 @@ const RUNTIME_SEED_PROMPTS = [
   TARGET_CODE_PROMPT,
   getIntelligenceProbePrompt(),
 ]
+const STANDARD_TIERS = ["balance", "intelligence", "fast"]
 
 export const VARIETY_DEFAULTS = {
   repeat: 1,
@@ -106,12 +107,35 @@ function fusionCase(autoCase, planVersion) {
   }
 }
 
+function fusionStandardCase(autoCase) {
+  return {
+    ...autoCase,
+    condition: createProbeCondition({
+      source: "auto",
+      tier: autoCase.condition.tier,
+      fusion: true,
+      prompt: autoCase.condition.prompt,
+    }),
+  }
+}
+
+function matchesSelectionScope(condition, options) {
+  if (pairingSourceForProbe(condition) !== options.source) return false
+  if (condition.source === "fusion") {
+    return (
+      condition.fusionMode === "hydrafusion"
+      && options.planVersions.includes(condition.planVersion)
+    )
+  }
+  return true
+}
+
 async function buildCases(options) {
   const autoCases = await createVarietyCases({ sourceRoot: SOURCE_ROOT })
   if (options.source === "auto") return autoCases
   const versions = options.planVersions
   const seen = new Set()
-  const cases = autoCases
+  const highCases = autoCases
     .flatMap((autoCase) =>
       versions.map((version) => fusionCase(autoCase, version)),
     )
@@ -120,10 +144,18 @@ async function buildCases(options) {
       seen.add(entry.condition.id)
       return true
     })
-  if (!options.runtimeSeeds) return cases
-  return RUNTIME_SEED_PROMPTS.flatMap((prompt, seedIndex) =>
+  const standardCases = autoCases
+    .filter((autoCase) => autoCase.condition.tier !== "efficiency")
+    .map((autoCase) => fusionStandardCase(autoCase))
+    .filter((entry) => {
+      if (seen.has(entry.condition.id)) return false
+      seen.add(entry.condition.id)
+      return true
+    })
+  if (!options.runtimeSeeds) return [...highCases, ...standardCases]
+  const seedHigh = RUNTIME_SEED_PROMPTS.flatMap((prompt, seedIndex) =>
     versions.map((version) => {
-      const match = cases.find(
+      const match = highCases.find(
         (entry) =>
           entry.condition.planVersion === version
           && entry.condition.prompt === prompt,
@@ -132,6 +164,18 @@ async function buildCases(options) {
       return { ...match, id: `seed:${seedIndex}` }
     }),
   )
+  const seedStandard = RUNTIME_SEED_PROMPTS.flatMap((prompt, seedIndex) =>
+    STANDARD_TIERS.map((tier) => {
+      const match = standardCases.find(
+        (entry) =>
+          entry.condition.tier === tier && entry.condition.prompt === prompt,
+      )
+      if (!match)
+        throw new Error("shared runtime seed standard condition is missing")
+      return { ...match, id: `seed:${seedIndex}` }
+    }),
+  )
+  return [...seedHigh, ...seedStandard]
 }
 
 function replayCases(history, options) {
@@ -144,12 +188,7 @@ function replayCases(history, options) {
           .map((observation) => observation.condition.id),
       )
   return history.conditions
-    .filter((condition) => condition.source === options.source)
-    .filter(
-      (condition) =>
-        options.source === "auto"
-        || options.planVersions.includes(condition.planVersion),
-    )
+    .filter((condition) => matchesSelectionScope(condition, options))
     .filter((condition) => ids === null || ids.has(condition.id))
     .map((condition) => ({
       id: `replay:${condition.id.slice(0, 12)}`,
@@ -653,10 +692,7 @@ export async function runSelectionVariety(options) {
     })
     report.history_writer = writer
     previous = history.observations.filter(
-      ({ condition }) =>
-        condition.source === options.source
-        && (condition.source !== "fusion"
-          || options.planVersions.includes(condition.planVersion)),
+      ({ condition }) => matchesSelectionScope(condition, options),
     )
     stage = "cases"
     const baseCases =

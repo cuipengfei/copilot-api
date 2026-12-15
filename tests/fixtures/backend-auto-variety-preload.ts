@@ -80,6 +80,7 @@ const jsonResponse = (body: unknown, status = 200): Response =>
 
 const autoIndex = { current: 0 }
 const modelCycle = ["gpt-5.1-codex", "claude-sonnet-5", "unknown-exp-model-9"]
+const fusionStandardModelCycle = ["gpt-6-astra", "gpt-5.6-sol"]
 
 const handleAuto = async (init?: RequestInit): Promise<Response> => {
   const index = autoIndex.current++
@@ -153,22 +154,6 @@ const handleAuto = async (init?: RequestInit): Promise<Response> => {
       }, 10)
     })
   }
-  const id =
-    scenario === "autoInference" ? "gpt-5.1-codex" : (
-      (modelCycle[index % modelCycle.length] ?? "unknown-exp-model-9")
-    )
-  // noEndpoints：上游合法模型省略 supported_endpoints，CLI 必须原样继续观测
-  const selectedModel: {
-    id: string
-    vendor: string
-    supported_endpoints?: Array<string>
-  } = { id, vendor: "test" }
-  if (scenario !== "noEndpoints") {
-    selectedModel.supported_endpoints = [
-      "/chat/completions",
-      "ws:/chat/completions",
-    ]
-  }
   if (scenario === "intervalHang" && index === 0) {
     realSetTimeout(() => {
       const fire = savedDeadlineCallback
@@ -186,6 +171,28 @@ const handleAuto = async (init?: RequestInit): Promise<Response> => {
     || typeof requestBody.prompt !== "string"
   )
     throw new Error("invalid fixture prompt")
+  const isFusionStandard =
+    "fusion" in requestBody && requestBody.fusion === true
+  const id =
+    isFusionStandard ?
+      scenario === "fusionInference" ?
+        "gpt-6-astra"
+      : (fusionStandardModelCycle[index % fusionStandardModelCycle.length]
+        ?? "gpt-6-astra")
+    : scenario === "autoInference" ? "gpt-5.1-codex"
+    : (modelCycle[index % modelCycle.length] ?? "unknown-exp-model-9")
+  // noEndpoints：上游合法模型省略 supported_endpoints，CLI 必须原样继续观测
+  const selectedModel: {
+    id: string
+    vendor: string
+    supported_endpoints?: Array<string>
+  } = { id, vendor: "test" }
+  if (scenario !== "noEndpoints") {
+    selectedModel.supported_endpoints =
+      isFusionStandard ?
+        ["/responses", "ws:/responses"]
+      : ["/chat/completions", "ws:/chat/completions"]
+  }
   return jsonResponse({
     selected_model: selectedModel,
     session_token: fixtureSessionToken,
@@ -199,7 +206,7 @@ const handleAuto = async (init?: RequestInit): Promise<Response> => {
     discounted_costs:
       scenario === "badDiscountedCosts" ?
         { diagnostic: requestBody.prompt }
-      : { [id]: 0.1 },
+      : { [id]: isFusionStandard ? 0.3 : 0.1 },
   })
 }
 

@@ -8,14 +8,15 @@ import {
 
 const HELP_TEXT = `Usage: test-fusion-select.mjs [options]
 
-Probes POST /model/fusion and prints one sanitized JSON report.
+Probes POST /model/fusion (High) and POST /auto with fusion: true (Standard)
+and prints one sanitized JSON report.
 
 Options:
   --proxy-url <url>       Local proxy URL used for credentials and instance identity
                           (default: http://localhost:4141)
   --business              Expect a business account upstream
-  --plan-version <value>  1 | 2 | both (default: both)
-  --runtime-seeds         Use only the four original runtime seed prompts
+  --plan-version <value>  High plan_version: 1 | 2 | both (default: both)
+  --runtime-seeds         Use only the four original runtime seed prompts (High + Standard)
   --with-inference        Run billed generation pairs for every ordered step model
   --repeat <n>            Repeat the selected conditions (default: 1)
   --interval-ms <n>       Delay between conditions (default: 0)

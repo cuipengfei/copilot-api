@@ -497,6 +497,17 @@ describe("backend-auto-variety CLI", () => {
       outcome: "selected",
       modelIds: ["gpt-old"],
     })
+    await history.record({
+      condition: createProbeCondition({
+        source: "auto",
+        tier: "intelligence",
+        fusion: true,
+        prompt: "Fusion Standard history excluded from ordinary Auto replay.",
+      }),
+      observedAt: `${previousDate}T12:00:00.000Z`,
+      outcome: "selected",
+      modelIds: ["gpt-fusion-standard-only"],
+    })
     await history.flush()
 
     const run = runVarietyCli(
@@ -519,6 +530,7 @@ describe("backend-auto-variety CLI", () => {
       condition.id,
     ])
     expect(output.date_comparison.previous_date).toBe(previousDate)
+    expect(output.date_comparison.conditions).toHaveLength(1)
     expect(output.date_comparison.conditions[0]).toMatchObject({
       condition_id: condition.id,
       previous_models: ["gpt-old"],
