@@ -1,7 +1,15 @@
 import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  spyOn,
+  test,
+} from "bun:test"
 import { z } from "zod"
 
 import type { ProbeObservation } from "~/services/copilot/auto-probe-history"
@@ -15,8 +23,11 @@ await mock.module("@copilot-api/runtime/config/config-store", () => ({
 // Load after installing the config boundary mock so tests never read user configuration.
 const { createProbeCondition, getWantedModels } =
   await import("~/services/copilot/auto-probe-prompts")
-const { openProbeHistory, getRankedProbeConditions } =
-  await import("~/services/copilot/auto-probe-history")
+const {
+  DEFAULT_PROBE_HISTORY_RETENTION_DAYS,
+  openProbeHistory,
+  getRankedProbeConditions,
+} = await import("~/services/copilot/auto-probe-history")
 
 let root: string
 beforeEach(async () => {
@@ -45,10 +56,14 @@ const selected = (
   outcome: "selected",
   modelIds,
 })
+const TEST_NOW = () => Date.parse("2026-11-15T00:00:00.000Z")
 const directory = (writer = "runtime", instance = "listen-4142") =>
   path.join(root, instance, writer)
-const open = (writer = "runtime", instanceId = "listen-4142") =>
-  openProbeHistory({ instanceId, writer, root })
+const open = (
+  writer = "runtime",
+  instanceId = "listen-4142",
+  options: { retentionDays?: number | null; now?: () => number } = {},
+) => openProbeHistory({ instanceId, writer, root, now: TEST_NOW, ...options })
 
 const exists = async (filePath: string): Promise<boolean> => {
   try {
@@ -319,7 +334,9 @@ describe("probe history publication", () => {
     await fs.mkdir(directory(), { recursive: true })
     await fs.writeFile(path.join(directory(), "conditions.json"), legacy)
 
-    const reopened = await open()
+    const reopened = await open("runtime", "listen-4142", {
+      retentionDays: null,
+    })
     expect(reopened.conditions.map(({ id }) => id)).toEqual([
       ordinary.id,
       high.id,
@@ -644,6 +661,7 @@ describe("probe history publication", () => {
       instanceId: "listen-4142",
       root,
       secrets,
+      now: TEST_NOW,
     })
     secrets[0] = "active-credential-two"
     const error = await rejection(
@@ -676,6 +694,7 @@ describe("probe history publication", () => {
       instanceId: "listen-4142",
       root,
       secrets: ["active-private-value"],
+      now: TEST_NOW,
     })
     const valid = selected(
       auto("complete source with an example Bearer admin-key"),
@@ -699,6 +718,7 @@ describe("probe history publication", () => {
       instanceId: "listen-4142",
       root,
       secrets,
+      now: TEST_NOW,
     })
     const pending = store.record(selected(auto("queued-private-value")))
     secrets.push("queued-private-value")
@@ -720,6 +740,7 @@ describe("probe history publication", () => {
         instanceId: "listen-4142",
         root,
         secrets: ["now-known-private-value"],
+        now: TEST_NOW,
       }),
     )
     expect(error.message).toContain("credential")
@@ -751,6 +772,7 @@ describe("probe history publication", () => {
       instanceId: "listen-4143",
       root,
       secrets: ["metadata-private-value"],
+      now: TEST_NOW,
     })
     const error = await rejection(
       fresh.record({
@@ -812,6 +834,418 @@ describe("probe history publication", () => {
     ]) {
       expect(await rejection(open(writer))).toBeInstanceOf(TypeError)
     }
+  })
+})
+
+describe("probe history rolling retention", () => {
+  test("prunes expired owned run files and unreferenced conditions using default 14-day window", async () => {
+    expect(DEFAULT_PROBE_HISTORY_RETENTION_DAYS).toBe(14)
+    const expiredOnly = auto("expired only condition")
+    const shared = auto("shared across expired and retained")
+    const boundary = auto("exact 14-day boundary condition")
+    const current = auto("today condition")
+
+    const seed = await open("runtime", "listen-4142", { retentionDays: null })
+    await seed.record(
+      selected(expiredOnly, ["wanted-a"], "2026-12-01T23:59:59.000Z"),
+    )
+    await seed.record(
+      selected(shared, ["wanted-a"], "2026-12-01T10:00:00.000Z"),
+    )
+    await seed.record(
+      selected(shared, ["wanted-a"], "2026-12-10T10:00:00.000Z"),
+    )
+    await seed.record(
+      selected(boundary, ["wanted-b"], "2026-12-02T00:00:00.000Z"),
+    )
+    await seed.record(
+      selected(current, ["wanted-b"], "2026-12-15T12:00:00.000Z"),
+    )
+    await seed.flush()
+
+    // Corrupt an expired run file to verify retention deletes it without parsing it.
+    await fs.writeFile(
+      path.join(directory(), "runs/2026-12-01.jsonl"),
+      "\x00{corrupt-middle\n{bad\n",
+    )
+
+    const reopened = await openProbeHistory({
+      instanceId: "listen-4142",
+      root,
+      now: () => Date.parse("2026-12-15T15:00:00.000Z"),
+    })
+
+    expect(await exists(path.join(directory(), "runs/2026-12-01.jsonl"))).toBe(
+      false,
+    )
+    expect(await exists(path.join(directory(), "runs/2026-12-02.jsonl"))).toBe(
+      true,
+    )
+    expect(await exists(path.join(directory(), "runs/2026-12-10.jsonl"))).toBe(
+      true,
+    )
+    expect(await exists(path.join(directory(), "runs/2026-12-15.jsonl"))).toBe(
+      true,
+    )
+    expect(reopened.conditions.map(({ id }) => id).sort()).toEqual(
+      [shared.id, boundary.id, current.id].sort(),
+    )
+    expect(reopened.observations).toHaveLength(3)
+    const conditionsPath = path.join(directory(), "conditions.json")
+    const persisted = JSON.parse(await fs.readFile(conditionsPath, "utf8")) as {
+      conditions: Array<{ id: string }>
+    }
+    expect(persisted.conditions.map(({ id }) => id).sort()).toEqual(
+      [shared.id, boundary.id, current.id].sort(),
+    )
+    expect((await fs.stat(conditionsPath)).mode & 0o777).toBe(0o600)
+    expect(
+      (await fs.readdir(directory())).filter((name) => name.endsWith(".tmp")),
+    ).toEqual([])
+
+    // Reopened store keeps ownedFile in sync and accepts subsequent writes.
+    const afterPrune = auto("written after prune")
+    await reopened.record(
+      selected(afterPrune, ["wanted-a"], "2026-12-15T16:00:00.000Z"),
+    )
+    expect(reopened.conditions).toContainEqual(afterPrune)
+  })
+
+  test("heals orphaned unreferenced conditions left by a crash after unlinking expired runs", async () => {
+    const orphan = auto("orphaned after unlink crash")
+    const retained = auto("still referenced")
+    const seed = await open("runtime", "listen-4142", { retentionDays: null })
+    await seed.record(
+      selected(orphan, ["wanted-a"], "2026-11-20T08:00:00.000Z"),
+    )
+    await seed.record(
+      selected(retained, ["wanted-a"], "2026-12-15T08:00:00.000Z"),
+    )
+    await seed.flush()
+    await fs.unlink(path.join(directory(), "runs/2026-11-20.jsonl"))
+
+    const reopened = await open("runtime", "listen-4142", {
+      retentionDays: 14,
+      now: () => Date.parse("2026-12-15T12:00:00.000Z"),
+    })
+    expect(reopened.conditions).toEqual([retained])
+    const persisted = JSON.parse(
+      await fs.readFile(path.join(directory(), "conditions.json"), "utf8"),
+    ) as { conditions: Array<{ id: string }> }
+    expect(persisted.conditions.map(({ id }) => id)).toEqual([retained.id])
+  })
+
+  test("removes orphaned conditions after a crash deletes every run file", async () => {
+    const condition = auto("orphan after final run deletion")
+    const seed = await open("runtime", "listen-4142", { retentionDays: null })
+    await seed.record(
+      selected(condition, ["wanted-a"], "2026-11-01T12:00:00.000Z"),
+    )
+    await seed.flush()
+    await fs.unlink(path.join(directory(), "runs/2026-11-01.jsonl"))
+
+    const options = { now: () => Date.parse("2026-12-15T12:00:00.000Z") }
+    const reopened = await open("runtime", "listen-4142", options)
+    expect(reopened.conditions).toEqual([])
+    expect(reopened.observations).toEqual([])
+    expect((await open("runtime", "listen-4142", options)).conditions).toEqual(
+      [],
+    )
+    const fresh = auto("fresh after orphan recovery")
+    await reopened.record(
+      selected(fresh, ["wanted-b"], "2026-12-15T12:05:00.000Z"),
+    )
+    expect((await open("runtime", "listen-4142", options)).conditions).toEqual([
+      fresh,
+    ])
+  })
+
+  test("clears conditions when all owned runs expire and allows fresh writes", async () => {
+    const oldCondition = auto("all expired")
+    const seed = await open("runtime", "listen-4142", { retentionDays: null })
+    await seed.record(
+      selected(oldCondition, ["wanted-a"], "2026-11-01T12:00:00.000Z"),
+    )
+    await seed.flush()
+
+    const reopened = await open("runtime", "listen-4142", {
+      retentionDays: 14,
+      now: () => Date.parse("2026-12-15T12:00:00.000Z"),
+    })
+    expect(reopened.conditions).toEqual([])
+    expect(reopened.observations).toEqual([])
+    expect(await exists(path.join(directory(), "runs/2026-11-01.jsonl"))).toBe(
+      false,
+    )
+    const fresh = auto("fresh after full expiry")
+    await reopened.record(
+      selected(fresh, ["wanted-b"], "2026-12-15T12:05:00.000Z"),
+    )
+    expect(
+      (
+        await open("runtime", "listen-4142", {
+          retentionDays: 14,
+          now: () => Date.parse("2026-12-15T12:10:00.000Z"),
+        })
+      ).conditions,
+    ).toEqual([fresh])
+  })
+
+  test("isolates retention pruning to the active writer without altering other writers", async () => {
+    const shared = auto("shared between runtime and tester")
+    const runtimeOnly = auto("expired runtime only")
+    const runtimeSeed = await open("runtime", "listen-4142", {
+      retentionDays: null,
+    })
+    await runtimeSeed.record(
+      selected(shared, ["wanted-a"], "2026-11-01T12:00:00.000Z"),
+    )
+    await runtimeSeed.record(
+      selected(runtimeOnly, ["wanted-a"], "2026-11-01T12:01:00.000Z"),
+    )
+    await runtimeSeed.flush()
+
+    const testerSeed = await open("tester-old", "listen-4142", {
+      retentionDays: null,
+    })
+    await testerSeed.record(
+      selected(shared, ["wanted-a"], "2026-11-01T12:00:00.000Z"),
+    )
+    await testerSeed.flush()
+    const testerConditionsPath = path.join(
+      directory("tester-old"),
+      "conditions.json",
+    )
+    const testerRunPath = path.join(
+      directory("tester-old"),
+      "runs/2026-11-01.jsonl",
+    )
+    const testerConditionsBefore = await fs.readFile(
+      testerConditionsPath,
+      "utf8",
+    )
+
+    const reopened = await open("runtime", "listen-4142", {
+      retentionDays: 14,
+      now: () => Date.parse("2026-12-15T12:00:00.000Z"),
+    })
+    expect(await exists(path.join(directory(), "runs/2026-11-01.jsonl"))).toBe(
+      false,
+    )
+    expect(await exists(testerRunPath)).toBe(true)
+    expect(await fs.readFile(testerConditionsPath, "utf8")).toBe(
+      testerConditionsBefore,
+    )
+    // Shared condition stays in merged view via tester-old, while runtime's own file is empty.
+    expect(reopened.conditions).toEqual([shared])
+    const runtimePersisted = JSON.parse(
+      await fs.readFile(path.join(directory(), "conditions.json"), "utf8"),
+    ) as { conditions: Array<unknown> }
+    expect(runtimePersisted.conditions).toEqual([])
+  })
+
+  test("rolls over expired runs and unused conditions when an open writer crosses UTC midnight", async () => {
+    let currentMs = Date.parse("2026-12-15T23:55:00.000Z")
+    const dayOne = auto("day one soon expired")
+    const dayTwo = auto("day two kept")
+    const dayThree = auto("day three written after midnight")
+    const seed = await open("runtime", "listen-4142", { retentionDays: null })
+    await seed.record(
+      selected(dayOne, ["wanted-a"], "2026-12-14T10:00:00.000Z"),
+    )
+    await seed.record(
+      selected(dayTwo, ["wanted-a"], "2026-12-15T10:00:00.000Z"),
+    )
+    await seed.flush()
+
+    const store = await open("runtime", "listen-4142", {
+      retentionDays: 2,
+      now: () => currentMs,
+    })
+    expect(await exists(path.join(directory(), "runs/2026-12-14.jsonl"))).toBe(
+      true,
+    )
+
+    currentMs = Date.parse("2026-12-16T00:05:00.000Z")
+    await store.record(
+      selected(dayThree, ["wanted-b"], "2026-12-16T00:05:00.000Z"),
+    )
+    expect(await exists(path.join(directory(), "runs/2026-12-14.jsonl"))).toBe(
+      false,
+    )
+    expect(await exists(path.join(directory(), "runs/2026-12-15.jsonl"))).toBe(
+      true,
+    )
+    expect(await exists(path.join(directory(), "runs/2026-12-16.jsonl"))).toBe(
+      true,
+    )
+    expect(store.conditions.map(({ id }) => id).sort()).toEqual(
+      [dayTwo.id, dayThree.id].sort(),
+    )
+    expect(store.observations).toHaveLength(2)
+    const persisted = JSON.parse(
+      await fs.readFile(path.join(directory(), "conditions.json"), "utf8"),
+    ) as { conditions: Array<{ id: string }> }
+    expect(persisted.conditions.map(({ id }) => id).sort()).toEqual(
+      [dayTwo.id, dayThree.id].sort(),
+    )
+
+    // Subsequent write on the new day succeeds without writer mismatch errors.
+    const followUp = auto("follow-up after rollover")
+    await store.record(
+      selected(followUp, ["wanted-a"], "2026-12-16T00:10:00.000Z"),
+    )
+    expect(store.conditions).toContainEqual(followUp)
+  })
+
+  test.skipIf(process.platform === "win32")(
+    "keeps condition references if synchronizing deleted run files fails",
+    async () => {
+      const expired = auto("expired condition awaiting durable deletion")
+      const retained = auto("retained condition after sync failure")
+      const seed = await open("runtime", "listen-4142", { retentionDays: null })
+      await seed.record(
+        selected(expired, ["wanted-a"], "2026-11-01T12:00:00.000Z"),
+      )
+      await seed.record(
+        selected(retained, ["wanted-b"], "2026-12-15T12:00:00.000Z"),
+      )
+      await seed.flush()
+      const conditionsPath = path.join(directory(), "conditions.json")
+      const before = await fs.readFile(conditionsPath, "utf8")
+      const runsDirectory = path.join(directory(), "runs")
+      const originalOpen = fs.open
+      const openSpy = spyOn(fs, "open").mockImplementation(async (...args) => {
+        if (args[0] === runsDirectory)
+          throw new Error("forced directory sync failure")
+        return originalOpen(...args)
+      })
+      const options = { now: () => Date.parse("2026-12-15T12:00:00.000Z") }
+      try {
+        expect(
+          (await rejection(open("runtime", "listen-4142", options))).message,
+        ).toBe("forced directory sync failure")
+        expect(await fs.readFile(conditionsPath, "utf8")).toBe(before)
+      } finally {
+        openSpy.mockRestore()
+      }
+      expect(
+        (await open("runtime", "listen-4142", options)).conditions,
+      ).toEqual([retained])
+    },
+  )
+
+  test("rolls over a large retained history without exceeding function argument limits", async () => {
+    let currentMs = Date.parse("2026-12-15T23:59:00.000Z")
+    const expired = auto("expired before large rollover")
+    const retained = auto("large retained history")
+    const fresh = auto("first selection after midnight")
+    const seed = await open("runtime", "listen-4142", { retentionDays: null })
+    await seed.record(
+      selected(expired, ["wanted-a"], "2026-12-14T12:00:00.000Z"),
+    )
+    await seed.record(
+      selected(retained, ["wanted-b"], "2026-12-15T12:00:00.000Z"),
+    )
+    await seed.flush()
+    const count = 140_000
+    const baseMs = Date.parse("2026-12-15T12:00:00.000Z")
+    await fs.writeFile(
+      path.join(directory(), "runs/2026-12-15.jsonl"),
+      Array.from(
+        { length: count },
+        (_, index) =>
+          JSON.stringify({
+            conditionId: retained.id,
+            observedAt: new Date(baseMs + index).toISOString(),
+            outcome: "selected",
+            modelIds: ["wanted-b"],
+          }) + "\n",
+      ).join(""),
+    )
+    const store = await open("runtime", "listen-4142", {
+      retentionDays: 2,
+      now: () => currentMs,
+    })
+    const observationView = store.observations
+    const conditionView = store.conditions
+    currentMs = Date.parse("2026-12-16T00:01:00.000Z")
+    await store.record(
+      selected(fresh, ["wanted-a"], "2026-12-16T00:01:00.000Z"),
+    )
+    expect(await exists(path.join(directory(), "runs/2026-12-14.jsonl"))).toBe(
+      false,
+    )
+    expect(store.observations).toBe(observationView)
+    expect(store.conditions).toBe(conditionView)
+    expect(store.observations).toHaveLength(count + 1)
+    expect(store.observations[0].condition.id).toBe(retained.id)
+    expect(store.observations[count].condition.id).toBe(fresh.id)
+    expect(store.conditions.map(({ id }) => id).sort()).toEqual(
+      [retained.id, fresh.id].sort(),
+    )
+    const next = await open("runtime", "listen-4142", {
+      retentionDays: 2,
+      now: () => currentMs,
+    })
+    expect(next.observations).toHaveLength(count + 1)
+    expect(next.conditions.map(({ id }) => id).sort()).toEqual(
+      [retained.id, fresh.id].sort(),
+    )
+  })
+
+  test("validates retentionDays, preserves future dates, and aborts without pruning on retained corruption", async () => {
+    for (const invalid of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(
+        await rejection(
+          open("runtime", "listen-4142", { retentionDays: invalid }),
+        ),
+      ).toBeInstanceOf(TypeError)
+    }
+
+    const oldCond = auto("expired candidate")
+    const retainedCond = auto("retained candidate")
+    const futureCond = auto("future clock skew")
+    const seed = await open("runtime", "listen-4142", { retentionDays: null })
+    await seed.record(
+      selected(oldCond, ["wanted-a"], "2026-11-01T12:00:00.000Z"),
+    )
+    await seed.record(
+      selected(retainedCond, ["wanted-a"], "2026-12-15T12:00:00.000Z"),
+    )
+    await seed.record(
+      selected(futureCond, ["wanted-a"], "2026-12-20T12:00:00.000Z"),
+    )
+    await seed.flush()
+
+    const retainedPath = path.join(directory(), "runs/2026-12-15.jsonl")
+    const goodRetained = await fs.readFile(retainedPath, "utf8")
+    await fs.writeFile(retainedPath, "{corrupt\n")
+
+    await rejection(
+      open("runtime", "listen-4142", {
+        retentionDays: 14,
+        now: () => Date.parse("2026-12-15T12:00:00.000Z"),
+      }),
+    )
+    expect(await exists(path.join(directory(), "runs/2026-11-01.jsonl"))).toBe(
+      true,
+    )
+
+    await fs.writeFile(retainedPath, goodRetained)
+    const reopened = await open("runtime", "listen-4142", {
+      retentionDays: 14,
+      now: () => Date.parse("2026-12-15T12:00:00.000Z"),
+    })
+    expect(await exists(path.join(directory(), "runs/2026-11-01.jsonl"))).toBe(
+      false,
+    )
+    expect(await exists(path.join(directory(), "runs/2026-12-20.jsonl"))).toBe(
+      true,
+    )
+    expect(reopened.conditions.map(({ id }) => id).sort()).toEqual(
+      [retainedCond.id, futureCond.id].sort(),
+    )
   })
 })
 

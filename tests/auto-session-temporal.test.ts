@@ -412,10 +412,13 @@ test("restart replays exact conditions, records every Fusion step once, and neve
     root,
     writer: "tester-replay",
   })
+  const previousDate = new Date(Date.now() - 86_400_000)
+    .toISOString()
+    .slice(0, 10)
   for (const condition of [autoCondition, fusionCondition]) {
     await history.record({
       condition,
-      observedAt: "2026-11-29T08:00:00.000Z",
+      observedAt: `${previousDate}T08:00:00.000Z`,
       outcome: "selected",
       modelIds: ["wanted-model", "extra-model"],
       pairedModelIds: ["wanted-model"],
@@ -427,7 +430,7 @@ test("restart replays exact conditions, records every Fusion step once, and neve
     instanceId,
     "tester-replay",
     "runs",
-    "2026-11-29.jsonl",
+    `${previousDate}.jsonl`,
   )
   const imported = await readFile(importedPath, "utf8")
   let phase: "initial" | "drifted" = "initial"
@@ -642,6 +645,9 @@ test("legacy Max history stays readable without replaying or replenishing Max re
     fusionMode: "hydrafusion",
     prompt: "historical High task must still be replayed",
   })
+  const previousDate = new Date(Date.now() - 86_400_000)
+    .toISOString()
+    .slice(0, 10)
   for (const condition of [maxCondition, highCondition]) {
     const history = await openProbeHistory({
       instanceId,
@@ -650,7 +656,7 @@ test("legacy Max history stays readable without replaying or replenishing Max re
     })
     await history.record({
       condition,
-      observedAt: "2026-11-29T08:00:00.000Z",
+      observedAt: `${previousDate}T08:00:00.000Z`,
       outcome: "selected",
       modelIds: ["wanted-model"],
       pairedModelIds: ["wanted-model"],

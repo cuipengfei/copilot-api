@@ -120,6 +120,9 @@ const conditionsFileSchema = z
 
 const safeSegment = /^[A-Za-z0-9][A-Za-z0-9_-]*$/
 const safeWriter = /^(?:runtime|tester-[A-Za-z0-9][A-Za-z0-9_-]*)$/
+const RUN_FILE_PATTERN = /^\d{4}-\d{2}-\d{2}\.jsonl$/
+const MS_PER_DAY = 86_400_000
+export const DEFAULT_PROBE_HISTORY_RETENTION_DAYS = 14
 const credentialPattern =
   /(?:\b(?:gh[pousr]_|github_pat_|sk-)[A-Za-z0-9_-]{8,}|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|\btid=[^\s;]+;exp=\d+[^\s]*)/
 
@@ -163,6 +166,126 @@ const optionalEntries = async (directory: string) => {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return []
     throw error
   }
+}
+
+const utcDateString = (timestampMs: number): string => {
+  if (!Number.isFinite(timestampMs)) {
+    throw new TypeError("Probe history clock must return a finite timestamp")
+  }
+  return new Date(timestampMs).toISOString().slice(0, 10)
+}
+
+const retentionCutoffDate = (
+  timestampMs: number,
+  retentionDays: number,
+): string => {
+  const todayStartMs = Date.parse(`${utcDateString(timestampMs)}T00:00:00.000Z`)
+  return utcDateString(todayStartMs - (retentionDays - 1) * MS_PER_DAY)
+}
+
+const validateRetentionDays = (
+  retentionDays: number | null | undefined,
+): number | null => {
+  if (retentionDays === undefined) return DEFAULT_PROBE_HISTORY_RETENTION_DAYS
+  if (retentionDays === null) return null
+  if (!Number.isSafeInteger(retentionDays) || retentionDays < 1) {
+    throw new TypeError(
+      "Probe history retentionDays must be a positive integer",
+    )
+  }
+  return retentionDays
+}
+
+const serializeConditionsFile = (
+  conditions: ReadonlyMap<string, ProbeCondition>,
+): string =>
+  `${JSON.stringify(
+    {
+      schemaVersion: 1,
+      conditions: [...conditions.values()],
+    },
+    null,
+    2,
+  )}\n`
+
+const unlinkOptional = async (filePath: string): Promise<boolean> => {
+  try {
+    await fs.unlink(filePath)
+    return true
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false
+    throw error
+  }
+}
+
+const removeExpiredRunFiles = async (
+  runsDirectory: string,
+  runPaths: ReadonlyArray<string>,
+): Promise<number> => {
+  let removed = 0
+  for (const runPath of runPaths) {
+    if (await unlinkOptional(runPath)) removed += 1
+  }
+  // Persist directory deletions before removing their condition references.
+  if (process.platform !== "win32") {
+    let handle
+    try {
+      handle = await fs.open(runsDirectory, "r")
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return removed
+      throw error
+    }
+    try {
+      await handle.sync()
+    } finally {
+      await handle.close()
+    }
+  }
+  return removed
+}
+
+const pruneUnusedConditions = ({
+  ownedConditions,
+  referencedIds,
+  conditionsPath,
+}: {
+  ownedConditions: Map<string, ProbeCondition>
+  referencedIds: ReadonlySet<string>
+  conditionsPath: string
+}): { nextFile: string; removedIds: Array<string> } => {
+  const removedIds: Array<string> = []
+  for (const id of ownedConditions.keys()) {
+    if (!referencedIds.has(id)) {
+      ownedConditions.delete(id)
+      removedIds.push(id)
+    }
+  }
+  const nextFile = serializeConditionsFile(ownedConditions)
+  writeFileAtomically(conditionsPath, nextFile)
+  return { nextFile, removedIds }
+}
+
+const collectReferencedIds = (
+  conditionsByDate: ReadonlyMap<string, ReadonlySet<string>>,
+): Set<string> => {
+  const referenced = new Set<string>()
+  for (const ids of conditionsByDate.values()) {
+    for (const id of ids) referenced.add(id)
+  }
+  return referenced
+}
+
+const recordOwnedConditionDate = (
+  conditionsByDate: Map<string, Set<string>>,
+  date: string,
+  conditionId: string,
+): void => {
+  let ids = conditionsByDate.get(date)
+  if (ids === undefined) {
+    ids = new Set<string>()
+    conditionsByDate.set(date, ids)
+  }
+  ids.add(conditionId)
 }
 
 const parseFile = <T>(
@@ -298,6 +421,7 @@ const readRunFile = async ({
   conditions,
   observations,
   secrets,
+  onObservation,
 }: {
   runPath: string
   runName: string
@@ -305,8 +429,9 @@ const readRunFile = async ({
   conditions: ReadonlyMap<string, ProbeCondition>
   observations: Map<string, ProbeObservation>
   secrets: ReadonlyArray<string>
+  onObservation?: (observation: ProbeObservation, key: string) => void
 }): Promise<void> => {
-  if (!/^\d{4}-\d{2}-\d{2}\.jsonl$/.test(runName)) {
+  if (!RUN_FILE_PATTERN.test(runName)) {
     throw new Error(`Invalid probe history file: ${runPath}`)
   }
   const lines = await optionalRead(runPath)
@@ -340,7 +465,9 @@ const readRunFile = async ({
       secrets,
     })
     validLines.push(line)
-    observations.set(observationKey(observation), observation)
+    const key = observationKey(observation)
+    observations.set(key, observation)
+    onObservation?.(observation, key)
   }
   healRunFile({
     runPath,
@@ -358,40 +485,78 @@ const readWriterRuns = async ({
   conditions,
   observations,
   secrets,
+  cutoffDate,
+  ownedConditionsByDate,
+  externalObservationKeys,
 }: {
   directory: string
   canHeal: boolean
   conditions: ReadonlyMap<string, ProbeCondition>
   observations: Map<string, ProbeObservation>
   secrets: ReadonlyArray<string>
-}): Promise<void> => {
+  cutoffDate: string | undefined
+  ownedConditionsByDate: Map<string, Set<string>>
+  externalObservationKeys: Set<string>
+}): Promise<Array<string>> => {
   const runsDirectory = path.join(directory, "runs")
   const runs = (await optionalEntries(runsDirectory))
     .filter((run) => run.isFile() && run.name.endsWith(".jsonl"))
     .sort((left, right) => left.name.localeCompare(right.name))
+  const expiredRunPaths: Array<string> = []
+  const retainedRuns: Array<string> = []
   for (const run of runs) {
+    if (
+      canHeal
+      && cutoffDate !== undefined
+      && RUN_FILE_PATTERN.test(run.name)
+      && run.name.slice(0, 10) < cutoffDate
+    ) {
+      expiredRunPaths.push(path.join(runsDirectory, run.name))
+    } else {
+      retainedRuns.push(run.name)
+    }
+  }
+  for (const runName of retainedRuns) {
+    const runDate = runName.slice(0, 10)
     await readRunFile({
-      runPath: path.join(runsDirectory, run.name),
-      runName: run.name,
+      runPath: path.join(runsDirectory, runName),
+      runName,
       canHeal,
       conditions,
       observations,
       secrets,
+      onObservation: (observation, key) => {
+        if (canHeal) {
+          recordOwnedConditionDate(
+            ownedConditionsByDate,
+            runDate,
+            observation.condition.id,
+          )
+        } else {
+          externalObservationKeys.add(key)
+        }
+      },
     })
   }
+  return expiredRunPaths
 }
 
 const readHistory = async ({
   instanceDirectory,
   writer,
   secrets,
+  cutoffDate,
 }: {
   instanceDirectory: string
   writer: string
   secrets: ReadonlyArray<string>
+  cutoffDate: string | undefined
 }) => {
   const conditions = new Map<string, ProbeCondition>()
   const observations = new Map<string, ProbeObservation>()
+  const externalConditionIds = new Set<string>()
+  const externalObservationKeys = new Set<string>()
+  const ownedConditionsByDate = new Map<string, Set<string>>()
   let ownedConditions = new Map<string, ProbeCondition>()
   let ownedFile: string | undefined
   const writers = (await optionalEntries(instanceDirectory))
@@ -399,26 +564,149 @@ const readHistory = async ({
     .sort((left, right) => left.name.localeCompare(right.name))
   for (const entry of writers) {
     const directory = path.join(instanceDirectory, entry.name)
-    const loaded = await readWriterConditions(
-      path.join(directory, "conditions.json"),
-      secrets,
-    )
-    if (entry.name === writer) {
+    const conditionsPath = path.join(directory, "conditions.json")
+    const isOwner = entry.name === writer
+    const loaded = await readWriterConditions(conditionsPath, secrets)
+    if (isOwner) {
       ownedFile = loaded.text
       ownedConditions = loaded.conditions
     }
-    for (const condition of loaded.conditions.values()) {
-      conditions.set(condition.id, condition)
-    }
-    await readWriterRuns({
+    const expiredRunPaths = await readWriterRuns({
       directory,
-      canHeal: entry.name === writer,
+      canHeal: isOwner,
       conditions: loaded.conditions,
       observations,
       secrets,
+      cutoffDate,
+      ownedConditionsByDate,
+      externalObservationKeys,
     })
+    if (isOwner && cutoffDate !== undefined) {
+      const referencedIds = collectReferencedIds(ownedConditionsByDate)
+      const hasUnused =
+        ownedFile !== undefined && ownedConditions.size > referencedIds.size
+      const shouldPrune = expiredRunPaths.length > 0 || hasUnused
+      if (shouldPrune) {
+        const removedFiles = await removeExpiredRunFiles(
+          path.join(directory, "runs"),
+          expiredRunPaths,
+        )
+        let prunedCount = 0
+        if (hasUnused) {
+          const pruned = pruneUnusedConditions({
+            ownedConditions,
+            referencedIds,
+            conditionsPath,
+          })
+          ownedFile = pruned.nextFile
+          prunedCount = pruned.removedIds.length
+        }
+        if (removedFiles > 0 || prunedCount > 0) {
+          consola.info(
+            `[probe-history] pruned ${removedFiles} expired run file(s) and ${prunedCount} unused condition(s)`,
+          )
+        }
+      }
+    }
+    for (const condition of loaded.conditions.values()) {
+      conditions.set(condition.id, condition)
+      if (!isOwner) externalConditionIds.add(condition.id)
+    }
   }
-  return { conditions, observations, ownedConditions, ownedFile }
+  return {
+    conditions,
+    observations,
+    ownedConditions,
+    ownedFile,
+    ownedConditionsByDate,
+    externalConditionIds,
+    externalObservationKeys,
+  }
+}
+
+const pruneOpenWriterOnRollover = async ({
+  runsDirectory,
+  conditionsPath,
+  cutoffDate,
+  ownedConditions,
+  ownedConditionsByDate,
+  conditions,
+  observations,
+  externalConditionIds,
+  externalObservationKeys,
+  store,
+  ownedFile,
+}: {
+  runsDirectory: string
+  conditionsPath: string
+  cutoffDate: string
+  ownedConditions: Map<string, ProbeCondition>
+  ownedConditionsByDate: Map<string, Set<string>>
+  conditions: Map<string, ProbeCondition>
+  observations: Map<string, ProbeObservation>
+  externalConditionIds: ReadonlySet<string>
+  externalObservationKeys: ReadonlySet<string>
+  store: ProbeHistoryStore
+  ownedFile: string | undefined
+}): Promise<string | undefined> => {
+  const expiredPaths = (await optionalEntries(runsDirectory))
+    .filter(
+      (run) =>
+        run.isFile()
+        && RUN_FILE_PATTERN.test(run.name)
+        && run.name.slice(0, 10) < cutoffDate,
+    )
+    .map((run) => path.join(runsDirectory, run.name))
+  const removedFiles = await removeExpiredRunFiles(runsDirectory, expiredPaths)
+  for (const date of ownedConditionsByDate.keys()) {
+    if (date < cutoffDate) ownedConditionsByDate.delete(date)
+  }
+  const referencedIds = collectReferencedIds(ownedConditionsByDate)
+  const hasUnused =
+    ownedFile !== undefined && ownedConditions.size > referencedIds.size
+  let nextOwnedFile = ownedFile
+  let removedIds: Array<string> = []
+  if (hasUnused) {
+    const pruned = pruneUnusedConditions({
+      ownedConditions,
+      referencedIds,
+      conditionsPath,
+    })
+    nextOwnedFile = pruned.nextFile
+    removedIds = pruned.removedIds
+  }
+  if (removedIds.length > 0) {
+    for (const id of removedIds) {
+      if (!externalConditionIds.has(id)) conditions.delete(id)
+    }
+    store.conditions.length = 0
+    for (const condition of conditions.values())
+      store.conditions.push(condition)
+  }
+  let removedObservations = false
+  for (const [key, observation] of observations) {
+    if (
+      observation.observedAt.slice(0, 10) < cutoffDate
+      && !externalObservationKeys.has(key)
+    ) {
+      observations.delete(key)
+      removedObservations = true
+    }
+  }
+  if (removedObservations) {
+    store.observations.length = 0
+    for (const observation of observations.values())
+      store.observations.push(observation)
+    store.observations.sort((left, right) =>
+      left.observedAt.localeCompare(right.observedAt),
+    )
+  }
+  if (removedFiles > 0 || removedIds.length > 0) {
+    consola.info(
+      `[probe-history] pruned ${removedFiles} expired run file(s) and ${removedIds.length} unused condition(s)`,
+    )
+  }
+  return nextOwnedFile
 }
 
 export const openProbeHistory = async ({
@@ -426,22 +714,46 @@ export const openProbeHistory = async ({
   writer = "runtime",
   root = PATHS.PROBE_HISTORY_DIR,
   secrets = [],
+  retentionDays = DEFAULT_PROBE_HISTORY_RETENTION_DAYS,
+  now = () => Date.now(),
 }: {
   instanceId: string
   writer?: string
   root?: string
   secrets?: ReadonlyArray<string>
+  retentionDays?: number | null
+  now?: () => number
 }): Promise<ProbeHistoryStore> => {
   if (!safeSegment.test(instanceId) || !safeWriter.test(writer)) {
     throw new TypeError(
       "Probe history instance and writer must be safe path segments",
     )
   }
+  const validatedRetentionDays = validateRetentionDays(retentionDays)
+  const initialNow = now()
+  const cutoffDate =
+    validatedRetentionDays === null ? undefined : (
+      retentionCutoffDate(initialNow, validatedRetentionDays)
+    )
+  let lastPrunedDate =
+    validatedRetentionDays === null ? undefined : utcDateString(initialNow)
   const instanceDirectory = path.join(root, instanceId)
   const writerDirectory = path.join(instanceDirectory, writer)
   const conditionsPath = path.join(writerDirectory, "conditions.json")
-  const history = await readHistory({ instanceDirectory, writer, secrets })
-  const { conditions, observations, ownedConditions } = history
+  const history = await readHistory({
+    instanceDirectory,
+    writer,
+    secrets,
+    cutoffDate,
+  })
+  const {
+    conditions,
+    observations,
+    ownedConditions,
+    ownedConditionsByDate,
+    externalConditionIds,
+    externalObservationKeys,
+  } = history
   let ownedFile = history.ownedFile
 
   let queue: Promise<void> = Promise.resolve()
@@ -473,18 +785,10 @@ export const openProbeHistory = async ({
         await fs.mkdir(writerDirectory, { recursive: true, mode: 0o700 })
         await fs.chmod(writerDirectory, 0o700)
         if (!ownedConditions.has(condition.id)) {
-          const next = [...ownedConditions.values(), condition]
-          const nextFile = `${JSON.stringify(
-            {
-              schemaVersion: 1,
-              conditions: next,
-            },
-            null,
-            2,
-          )}\n`
+          ownedConditions.set(condition.id, condition)
+          const nextFile = serializeConditionsFile(ownedConditions)
           writeFileAtomically(conditionsPath, nextFile)
           ownedFile = nextFile
-          ownedConditions.set(condition.id, condition)
         }
         if (!conditions.has(condition.id)) {
           conditions.set(condition.id, condition)
@@ -493,18 +797,40 @@ export const openProbeHistory = async ({
         const runsDirectory = path.join(writerDirectory, "runs")
         await fs.mkdir(runsDirectory, { recursive: true, mode: 0o700 })
         await fs.chmod(runsDirectory, 0o700)
+        const runDate = observation.observedAt.slice(0, 10)
         await fs.appendFile(
-          path.join(
-            runsDirectory,
-            `${observation.observedAt.slice(0, 10)}.jsonl`,
-          ),
+          path.join(runsDirectory, `${runDate}.jsonl`),
           `${JSON.stringify(run)}\n`,
           { mode: 0o600 },
         )
+        recordOwnedConditionDate(ownedConditionsByDate, runDate, condition.id)
         const key = observationKey(observation)
         if (!observations.has(key)) {
           observations.set(key, observation)
           store.observations.push(observation)
+        }
+        if (validatedRetentionDays !== null) {
+          const currentNow = now()
+          const currentDate = utcDateString(currentNow)
+          if (lastPrunedDate !== undefined && currentDate > lastPrunedDate) {
+            ownedFile = await pruneOpenWriterOnRollover({
+              runsDirectory,
+              conditionsPath,
+              cutoffDate: retentionCutoffDate(
+                currentNow,
+                validatedRetentionDays,
+              ),
+              ownedConditions,
+              ownedConditionsByDate,
+              conditions,
+              observations,
+              externalConditionIds,
+              externalObservationKeys,
+              store,
+              ownedFile,
+            })
+            lastPrunedDate = currentDate
+          }
         }
       })
       queue = publication.catch((error: unknown) => {

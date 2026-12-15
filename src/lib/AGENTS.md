@@ -16,7 +16,7 @@
 | Compact 标记 | `compact.ts` | compact request / auto-continue prompt 常量 |
 | Subagent 标记类型 | `subagent.ts` | `__SUBAGENT_MARKER__` 前缀常量与类型；真正解析在 `src/routes/messages/subagent-marker.ts` |
 | Auto-session 管理 | `auto-session.ts` | 自动会话初始化与续期逻辑 |
-| Auto-probe 条件与历史 | `auto-probe-prompts.ts`、`auto-probe-history.ts` | 普通 Auto 四档、Fusion Standard 三档与 High 双版本共用完整题面标识；按实例与写入者保存条件及 UTC 观察记录，历史存储兼容旧版 Max v1 条件，并自动修复拥有者运行日志的末尾截断/NUL 残行 |
+| Auto-probe 条件与历史 | `auto-probe-prompts.ts`、`auto-probe-history.ts` | 普通 Auto 四档、Fusion Standard 三档与 High 双版本共用完整题面标识；按实例与写入者保存条件及 UTC 观察记录，历史存储兼容旧版 Max v1 条件，默认按 14 个 UTC 日历日滚动删除拥有者过期日志并原子裁剪未引用条件，同时自动修复拥有者运行日志的末尾截断/NUL 残行 |
 | Device ID / opencode 识别 | `deviceid.ts`, `opencode.ts` | 设备指纹生成、opencode 运行模式检测 |
 | Request auth / context | `request-auth.ts`, `request-context.ts` | 请求级认证与上下文提取 |
 | Trace | `trace.ts` | 请求级 trace ID 注入 |
