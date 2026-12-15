@@ -627,6 +627,127 @@ test("restart replays exact conditions, records every Fusion step once, and neve
   expect(await readFile(importedPath, "utf8")).toBe(imported)
 })
 
+test("legacy Max history stays readable without replaying or replenishing Max requests", async () => {
+  const instanceId = "legacy-max-fixture"
+  const root = path.join(sourceRoot, ".probe-history")
+  const maxCondition = createProbeCondition({
+    source: "fusion",
+    planVersion: "1",
+    fusionMode: "hydrafusion-max",
+    prompt: "historical Max task must not be replayed",
+  })
+  const highCondition = createProbeCondition({
+    source: "fusion",
+    planVersion: "1",
+    fusionMode: "hydrafusion",
+    prompt: "historical High task must still be replayed",
+  })
+  for (const condition of [maxCondition, highCondition]) {
+    const history = await openProbeHistory({
+      instanceId,
+      root,
+      writer: condition === maxCondition ? "runtime" : "tester-replay",
+    })
+    await history.record({
+      condition,
+      observedAt: "2026-11-29T08:00:00.000Z",
+      outcome: "selected",
+      modelIds: ["wanted-model"],
+      pairedModelIds: ["wanted-model"],
+    })
+    await history.flush()
+  }
+
+  const calls: Array<{
+    source: Source
+    prompt: string
+    plan_version?: string
+    fusion_mode?: string
+  }> = []
+  globalThis.fetch = mock(
+    (input: string | URL | Request, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input)
+      const source: Source = url.endsWith("/model/fusion") ? "fusion" : "auto"
+      if (source === "auto" && !url.endsWith("/auto"))
+        throw new Error("unexpected upstream endpoint")
+      if (typeof init?.body !== "string")
+        throw new Error("expected complete selection parameters")
+      const body = JSON.parse(init.body) as {
+        prompt: string
+        plan_version?: string
+        fusion_mode?: string
+      }
+      calls.push({ source, ...body })
+      return Promise.resolve(
+        selectionResponse({
+          source,
+          model: "extra-model",
+          token: `${source}-extra-${calls.length}`,
+        }),
+      )
+    },
+  ) as unknown as typeof fetch
+
+  const mod = await loadModule()
+  await mod.prewarmAutoSession({ instanceId, sourceRoot })
+  await finishCurrentRound(mod)
+  expect(
+    calls.some(
+      (call) =>
+        call.source === "fusion"
+        && call.prompt === highCondition.prompt
+        && call.plan_version === "1"
+        && call.fusion_mode === "hydrafusion",
+    ),
+  ).toBe(true)
+  expect(
+    calls.filter(
+      (call) =>
+        call.source === "fusion" && call.fusion_mode === "hydrafusion-max",
+    ),
+  ).toHaveLength(0)
+
+  await mod.whenProbeSchedulerIdle()
+  const observed = await openProbeHistory({ instanceId, root })
+  expect(observed.conditions).toContainEqual(maxCondition)
+  expect(
+    observed.observations.some(
+      (observation) =>
+        observation.condition.id === highCondition.id
+        && observation.outcome === "selected"
+        && observation.modelIds.includes("extra-model"),
+    ),
+  ).toBe(true)
+  const runtimeObservation = observed.observations.find(
+    (observation) =>
+      observation.condition.id === highCondition.id
+      && observation.outcome === "selected"
+      && observation.modelIds.includes("extra-model"),
+  )!
+  const runtimeRuns = await readFile(
+    path.join(
+      root,
+      instanceId,
+      "runtime",
+      "runs",
+      `${runtimeObservation.observedAt.slice(0, 10)}.jsonl`,
+    ),
+    "utf8",
+  )
+  expect(
+    runtimeRuns
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as unknown),
+  ).toContainEqual(
+    expect.objectContaining({
+      conditionId: highCondition.id,
+      outcome: "selected",
+      modelIds: ["extra-model"],
+    }),
+  )
+})
+
 test.each(["auto", "fusion"] as const)(
   "%s rounds stay bounded, deduplicate conditions, and advance the cooldown cursor",
   async (source) => {
@@ -790,20 +911,13 @@ test.each(["auto", "fusion"] as const)(
             && condition.fusionMode === "hydrafusion",
         ).length,
       )
-      expect(max).toHaveLength(
-        roundCandidates.filter(
-          (condition) =>
-            condition.source === "fusion"
-            && condition.fusionMode === "hydrafusion-max",
-        ).length,
-      )
+      expect(max).toHaveLength(0)
       const standard = calls.filter((call) => call.fusion === true)
       const standardCount = roundCandidates.filter(
         (condition) => condition.source === "auto" && condition.fusion === true,
       ).length
       expect(standard).toHaveLength(standardCount)
       expect(standardRejections).toBe(standardCount)
-      expect(max.every((call) => call.planVersion === "1")).toBe(true)
       expect(new Set(high.map((call) => call.planVersion))).toEqual(
         new Set(["1", "2"]),
       )

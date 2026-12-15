@@ -199,12 +199,6 @@ export const createProbeConditionsForPrompt = (
       prompt,
     }),
   ),
-  createProbeCondition({
-    source: "fusion",
-    planVersion: "1",
-    fusionMode: "hydrafusion-max",
-    prompt,
-  }),
 ]
 
 const CONDITIONS = SHARED_PROMPTS.flatMap((prompt) =>

@@ -1845,8 +1845,6 @@ describe("two-source discount pairings", () => {
         if (url.endsWith("/auto") && body.fusion === true)
           return Promise.resolve(new Response(null, { status: 403 }))
         if (url.endsWith("/model/fusion")) {
-          if (body.fusion_mode === "hydrafusion-max")
-            return Promise.resolve(new Response(null, { status: 403 }))
           fusionCalls++
           if (fusionCalls > 4) {
             renewalStarted.resolve()
@@ -2066,8 +2064,6 @@ describe("two-source discount pairings", () => {
         if (url.endsWith("/auto") && body.fusion === true)
           return Promise.resolve(new Response(null, { status: 403 }))
         if (url.endsWith("/model/fusion")) {
-          if (body.fusion_mode === "hydrafusion-max")
-            return Promise.resolve(new Response(null, { status: 403 }))
           return gates[fusionCalls++].promise
         }
         if (!url.endsWith("/auto"))
@@ -2125,8 +2121,6 @@ describe("two-source discount pairings", () => {
         if (url.endsWith("/auto") && body.fusion === true)
           return Promise.resolve(new Response(null, { status: 403 }))
         if (url.endsWith("/model/fusion")) {
-          if (body.fusion_mode === "hydrafusion-max")
-            return Promise.resolve(new Response(null, { status: 403 }))
           fusionCalls++
           return stale.promise.then(() =>
             fusionResponse("discount-model", "late-different-fusion"),
@@ -2333,9 +2327,9 @@ describe("two-source discount pairings", () => {
     if (
       !url.endsWith("/model/fusion")
       || body.plan_version === undefined
-      || body.fusion_mode === undefined
+      || body.fusion_mode !== "hydrafusion"
     ) {
-      throw new Error("invalid High/Max Fusion request")
+      throw new Error("invalid High Fusion request")
     }
     return createProbeCondition({
       source: "fusion",

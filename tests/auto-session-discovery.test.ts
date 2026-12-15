@@ -2149,7 +2149,7 @@ const fusionSelectionResponse = (model: string, token: string): Response =>
     }),
   )
 
-test("High and Max permission failures leave ordinary Auto retry and its 10 percent candidate available", async () => {
+test("High permission failures leave ordinary Auto retry and its 10 percent candidate available", async () => {
   const mod = await loadAutoSessionModule()
   const dir = await mkdtemp(path.join(os.tmpdir(), "fusion-permission-"))
   installDiscountCatalog("wanted-model")
@@ -2170,7 +2170,7 @@ test("High and Max permission failures leave ordinary Auto retry and its 10 perc
   try {
     await mod.prewarmAutoSession({ sourceRoot: dir })
     await mod.whenProbeSchedulerIdle()
-    expect(fusionCalls).toHaveLength(5)
+    expect(fusionCalls).toHaveLength(4)
     expect(efficiencyAttempts).toBe(2)
     expect(calls.every((call) => call.url.endsWith("/auto"))).toBe(true)
     expect(
@@ -2191,7 +2191,7 @@ test("High and Max permission failures leave ordinary Auto retry and its 10 perc
   }
 })
 
-test("paused High paths join while Max receives its independent permission check", async () => {
+test("paused High paths join without sending additional Fusion requests", async () => {
   const mod = await loadAutoSessionModule()
   const dir = await mkdtemp(path.join(os.tmpdir(), "fusion-paused-high-"))
   installDiscountCatalog("wanted-model")
@@ -2223,7 +2223,7 @@ test("paused High paths join while Max receives its independent permission check
     expect(fusionCalls).toHaveLength(4)
     unavailable.resolve(poolDenied())
     await mod.whenProbeSchedulerIdle()
-    expect(fusionCalls).toHaveLength(5)
+    expect(fusionCalls).toHaveLength(4)
     expect(
       await mod.getAutoSessionForModel({
         model: "wanted-model",
@@ -2235,7 +2235,7 @@ test("paused High paths join while Max receives its independent permission check
       expectedDiscount: 10,
     })
     await mod.whenProbeSchedulerIdle()
-    expect(fusionCalls).toHaveLength(5)
+    expect(fusionCalls).toHaveLength(4)
   } finally {
     mod.stopProbeScheduler()
     unavailable.resolve(poolDenied())
@@ -2299,8 +2299,8 @@ test("Fusion shares four seeds plus the complete deduplicated candidate round ac
   try {
     await mod.prewarmAutoSession({ sourceRoot: dir })
     await mod.whenProbeSchedulerIdle()
-    // Static conditions comprise 22 High and 11 Max candidates, including seeds.
-    expect(fusionCalls).toHaveLength(33)
+    // Static conditions comprise 22 High candidates, including seeds.
+    expect(fusionCalls).toHaveLength(22)
     const seedPrompts = fusionCalls.slice(0, 4).map((call) => {
       const body = call.init?.body
       if (typeof body !== "string")
@@ -2319,7 +2319,7 @@ test("Fusion shares four seeds plus the complete deduplicated candidate round ac
         })
       )?.sessionToken,
     ).toBe("auto-a")
-    expect(fusionCalls).toHaveLength(33)
+    expect(fusionCalls).toHaveLength(22)
     now = exhaustedAt + 90_000
     recovered = true
     expect(
@@ -2332,7 +2332,7 @@ test("Fusion shares four seeds plus the complete deduplicated candidate round ac
     ).toBe("auto")
     advancing = true
     await mod.whenProbeSchedulerIdle()
-    expect(fusionCalls).toHaveLength(35)
+    expect(fusionCalls).toHaveLength(24)
     expect(
       (
         await mod.getAutoSessionForModel({
@@ -2503,7 +2503,7 @@ test("Fusion 的失败种子各发送一次，随后共享候选池规模的补�
   try {
     await mod.prewarmAutoSession({ sourceRoot: dir })
     await mod.whenProbeSchedulerIdle()
-    expect(fusionCalls).toHaveLength(33)
+    expect(fusionCalls).toHaveLength(22)
     const conditions = fusionCalls.map((call) => {
       const raw = call.init?.body
       if (typeof raw !== "string")
@@ -2534,14 +2534,14 @@ test("Fusion 的失败种子各发送一次，随后共享候选池规模的补�
         conditions.filter((condition) => condition.id === seed.id),
       ).toHaveLength(1)
     const targets = conditions.slice(4)
-    expect(targets).toHaveLength(29)
-    expect(new Set(targets.map((condition) => condition.id)).size).toBe(29)
+    expect(targets).toHaveLength(18)
+    expect(new Set(targets.map((condition) => condition.id)).size).toBe(18)
     expect(
       targets.filter((condition) => condition.fusionMode === "hydrafusion"),
     ).toHaveLength(18)
     expect(
       targets.filter((condition) => condition.fusionMode === "hydrafusion-max"),
-    ).toHaveLength(11)
+    ).toHaveLength(0)
     expect(
       conditions
         .filter(
@@ -2562,7 +2562,7 @@ test("Fusion 的失败种子各发送一次，随后共享候选池规模的补�
         })
       )?.sessionToken,
     ).toBe("kept-auto")
-    expect(fusionCalls).toHaveLength(33)
+    expect(fusionCalls).toHaveLength(22)
     now = exhaustedAt + 90_000
     advancing = true
     await mod.getAutoSessionForModel({
@@ -2570,7 +2570,7 @@ test("Fusion 的失败种子各发送一次，随后共享候选池规模的补�
       endpoint: "/responses",
     })
     await mod.whenProbeSchedulerIdle()
-    expect(fusionCalls).toHaveLength(66)
+    expect(fusionCalls).toHaveLength(44)
   } finally {
     mod.stopProbeScheduler()
     await mod.whenProbeSchedulerIdle()

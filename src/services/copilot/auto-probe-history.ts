@@ -1,5 +1,6 @@
 import fs from "node:fs/promises"
 import path from "node:path"
+import consola from "consola"
 import { z } from "zod"
 
 import {
@@ -210,15 +211,97 @@ const readWriterConditions = async (
   return { conditions, text }
 }
 
+const parseRunLine = ({
+  line,
+  runPath,
+  isLastNonEmpty,
+  hasTrailingNewline,
+}: {
+  line: string
+  runPath: string
+  isLastNonEmpty: boolean
+  hasTrailingNewline: boolean
+}): unknown => {
+  if (line.includes("\0")) {
+    throw new Error(`Invalid probe history file: ${runPath}`)
+  }
+  try {
+    return JSON.parse(line) as unknown
+  } catch {
+    if (isLastNonEmpty && !hasTrailingNewline) return undefined
+    throw new Error(`Invalid probe history file: ${runPath}`)
+  }
+}
+
+const parseRunObservation = ({
+  value,
+  runPath,
+  runName,
+  conditions,
+  secrets,
+}: {
+  value: unknown
+  runPath: string
+  runName: string
+  conditions: ReadonlyMap<string, ProbeCondition>
+  secrets: ReadonlyArray<string>
+}): ProbeObservation => {
+  const parsed = runSchema.safeParse(value)
+  if (!parsed.success) {
+    throw new Error(`Invalid probe history file: ${runPath}`)
+  }
+  const record = parsed.data
+  const { conditionId, ...metadata } = record
+  const condition = conditions.get(conditionId)
+  if (
+    condition === undefined
+    || !record.observedAt.endsWith("Z")
+    || record.observedAt.slice(0, 10) !== runName.slice(0, 10)
+  ) {
+    throw new Error(`Invalid probe history file: ${runPath}`)
+  }
+  assertNoSecrets(JSON.stringify(record), secrets)
+  return { condition, ...metadata }
+}
+
+const healRunFile = ({
+  runPath,
+  runName,
+  canHeal,
+  validLines,
+  hasTrailingNewline,
+  healed,
+}: {
+  runPath: string
+  runName: string
+  canHeal: boolean
+  validLines: Array<string>
+  hasTrailingNewline: boolean
+  healed: boolean
+}): void => {
+  if (canHeal && (healed || (validLines.length > 0 && !hasTrailingNewline))) {
+    const nextContent =
+      validLines.length > 0 ? `${validLines.join("\n")}\n` : ""
+    writeFileAtomically(runPath, nextContent)
+    if (healed) {
+      consola.warn(
+        `[probe-history] healed truncated trailing record in ${runName}`,
+      )
+    }
+  }
+}
+
 const readRunFile = async ({
   runPath,
   runName,
+  canHeal,
   conditions,
   observations,
   secrets,
 }: {
   runPath: string
   runName: string
+  canHeal: boolean
   conditions: ReadonlyMap<string, ProbeCondition>
   observations: Map<string, ProbeObservation>
   secrets: ReadonlyArray<string>
@@ -228,31 +311,56 @@ const readRunFile = async ({
   }
   const lines = await optionalRead(runPath)
   if (lines === undefined) return
-  for (const line of lines.split("\n")) {
+  const segments = lines.split("\n")
+  const lastNonEmptyIndex = segments.findLastIndex((line) => line.length > 0)
+  const tail = segments[lastNonEmptyIndex] ?? ""
+  const cleanTail = tail.replace(/\0+$/, "")
+  const hasNulTail = cleanTail !== tail
+  if (hasNulTail) segments[lastNonEmptyIndex] = cleanTail
+  const hasTrailingNewline = !hasNulTail && lines.endsWith("\n")
+  const validLines: Array<string> = []
+  let healed = hasNulTail
+  for (const [index, line] of segments.entries()) {
     if (!line) continue
-    const record = parseFile(line, runSchema, runPath)
-    const { conditionId, ...metadata } = record
-    const condition = conditions.get(conditionId)
-    if (
-      condition === undefined
-      || !record.observedAt.endsWith("Z")
-      || record.observedAt.slice(0, 10) !== runName.slice(0, 10)
-    ) {
-      throw new Error(`Invalid probe history file: ${runPath}`)
+    const record = parseRunLine({
+      line,
+      runPath,
+      isLastNonEmpty: index === lastNonEmptyIndex,
+      hasTrailingNewline,
+    })
+    if (record === undefined) {
+      healed = true
+      continue
     }
-    assertNoSecrets(JSON.stringify(record), secrets)
-    const observation: ProbeObservation = { condition, ...metadata }
+    const observation = parseRunObservation({
+      value: record,
+      runPath,
+      runName,
+      conditions,
+      secrets,
+    })
+    validLines.push(line)
     observations.set(observationKey(observation), observation)
   }
+  healRunFile({
+    runPath,
+    runName,
+    canHeal,
+    validLines,
+    hasTrailingNewline,
+    healed,
+  })
 }
 
 const readWriterRuns = async ({
   directory,
+  canHeal,
   conditions,
   observations,
   secrets,
 }: {
   directory: string
+  canHeal: boolean
   conditions: ReadonlyMap<string, ProbeCondition>
   observations: Map<string, ProbeObservation>
   secrets: ReadonlyArray<string>
@@ -265,6 +373,7 @@ const readWriterRuns = async ({
     await readRunFile({
       runPath: path.join(runsDirectory, run.name),
       runName: run.name,
+      canHeal,
       conditions,
       observations,
       secrets,
@@ -303,6 +412,7 @@ const readHistory = async ({
     }
     await readWriterRuns({
       directory,
+      canHeal: entry.name === writer,
       conditions: loaded.conditions,
       observations,
       secrets,

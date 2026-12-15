@@ -98,8 +98,8 @@ const PROBE_PATH_ORDER = [
   ...STANDARD_TIERS.map((tier) => `standard:${tier}`),
   "fusion:hydrafusion:1",
   "fusion:hydrafusion:2",
-  "fusion:hydrafusion-max:1",
 ]
+const SUPPORTED_PROBE_PATHS = new Set<string>(PROBE_PATH_ORDER)
 const TARGET_PROBE_INTERVAL_MS = 3_000
 const TARGET_ATTEMPTS_PER_TIER = 10
 const TARGET_MISS_WAIT_MS = 2_000
@@ -2221,6 +2221,7 @@ const getStartupReplays = (
     .filter(
       (observation) =>
         observation.outcome === "selected"
+        && SUPPORTED_PROBE_PATHS.has(probePathKey(observation.condition))
         && observation.modelIds.some((model) => targetModels.includes(model)),
     )
     .map((observation) => observation.condition)

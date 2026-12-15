@@ -182,7 +182,7 @@ describe("shared probe conditions", () => {
         .map((condition) =>
           condition.source === "fusion" ? condition.planVersion : undefined,
         ),
-    ).toEqual(["1"])
+    ).toEqual([])
   })
 
   test("isolates source, tier and Fusion version for identical prompts", () => {
@@ -294,7 +294,7 @@ describe("shared probe conditions", () => {
           .map((condition) =>
             condition.source === "fusion" ? condition.planVersion : undefined,
           ),
-      ).toEqual(["1"])
+      ).toEqual([])
     }
     const first = getProbeConditions()
     first[0].prompt = "caller mutation"

@@ -126,7 +126,7 @@ beforeEach(() => {
   getConfig().autoDiscovery = undefined
 })
 
-test("Responses uses Standard's 30% token after High and Max permission rejection", async () => {
+test("Responses uses Standard's 30% token after High permission rejection", async () => {
   getConfig().autoDiscovery = { models: [model] }
   await prewarmAutoSession()
   await whenProbeSchedulerIdle()

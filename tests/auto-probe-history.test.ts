@@ -403,6 +403,241 @@ describe("probe history publication", () => {
     }
   })
 
+  test("atomically heals a NUL journal tail before returning and supports further writes", async () => {
+    const store = await open()
+    const observations = [
+      selected(auto("first complete prompt")),
+      selected(
+        auto("second complete prompt"),
+        ["wanted-b"],
+        "2026-11-13T17:18:28.000Z",
+      ),
+    ]
+    for (const observation of observations) {
+      await store.record(observation)
+    }
+    const journalPath = path.join(directory(), "runs/2026-11-13.jsonl")
+    const cleanJournal = await fs.readFile(journalPath, "utf8")
+    await fs.appendFile(journalPath, "\x00".repeat(581))
+    const originalInode = (await fs.stat(journalPath)).ino
+
+    const recovered = await open()
+    expect(recovered.observations).toEqual(observations)
+    const healedJournal = await fs.readFile(journalPath, "utf8")
+    expect(healedJournal).toBe(cleanJournal)
+    expect(healedJournal.endsWith("\n")).toBe(true)
+    expect(healedJournal.trimEnd().split("\n")).toHaveLength(2)
+    const healedStat = await fs.stat(journalPath)
+    expect(healedStat.ino).not.toBe(originalInode)
+    expect(healedStat.mode & 0o777).toBe(0o600)
+    for (const folder of [directory(), path.dirname(journalPath)]) {
+      expect(
+        (await fs.readdir(folder)).filter((name) => name.endsWith(".tmp")),
+      ).toEqual([])
+    }
+
+    expect((await open()).observations).toEqual(observations)
+    expect(await fs.readFile(journalPath, "utf8")).toBe(cleanJournal)
+    const next = selected(
+      auto("third complete prompt"),
+      ["wanted-a"],
+      "2026-11-13T17:18:29.000Z",
+    )
+    await recovered.record(next)
+    expect((await open()).observations).toEqual([...observations, next])
+  })
+
+  test.each(["", "\n"])(
+    "preserves a complete JSON record before a NUL tail with terminator %j",
+    async (terminator) => {
+      const store = await open()
+      const observation = selected(auto("complete JSON before NUL tail"))
+      await store.record(observation)
+      const journalPath = path.join(directory(), "runs/2026-11-13.jsonl")
+      const cleanJournal = await fs.readFile(journalPath, "utf8")
+      await fs.writeFile(
+        journalPath,
+        cleanJournal.slice(0, -1) + "\x00".repeat(581) + terminator,
+      )
+
+      const recovered = await open()
+      expect(recovered.observations).toEqual([observation])
+      expect(await fs.readFile(journalPath, "utf8")).toBe(cleanJournal)
+      const next = selected(
+        auto("next record after NUL prefix recovery"),
+        ["wanted-b"],
+        "2026-11-13T17:18:28.000Z",
+      )
+      await recovered.record(next)
+      expect((await open()).observations).toEqual([observation, next])
+    },
+  )
+
+  test("atomically terminates complete owner records before appending without modifying another writer's journal", async () => {
+    const store = await open()
+    const observation = selected(auto("complete prompt without newline"))
+    await store.record(observation)
+    const journalPath = path.join(directory(), "runs/2026-11-13.jsonl")
+    const cleanJournal = await fs.readFile(journalPath, "utf8")
+    await fs.writeFile(journalPath, cleanJournal.slice(0, -1))
+    const originalInode = (await fs.stat(journalPath)).ino
+
+    const recovered = await open()
+    expect(recovered.observations).toEqual([observation])
+    expect(await fs.readFile(journalPath, "utf8")).toBe(cleanJournal)
+    expect((await fs.stat(journalPath)).ino).not.toBe(originalInode)
+    const next = selected(
+      auto("complete prompt after restored newline"),
+      ["wanted-b"],
+      "2026-11-13T17:18:28.000Z",
+    )
+    await recovered.record(next)
+    expect((await open()).observations).toEqual([observation, next])
+
+    const writer = "tester-fixture-one"
+    const tester = await open(writer)
+    const testerObservation = selected(
+      auto("complete tester prompt without newline"),
+    )
+    await tester.record(testerObservation)
+    const testerJournalPath = path.join(
+      directory(writer),
+      "runs/2026-11-13.jsonl",
+    )
+    const unterminatedJournal = (
+      await fs.readFile(testerJournalPath, "utf8")
+    ).slice(0, -1)
+    await fs.writeFile(testerJournalPath, unterminatedJournal)
+    const testerInode = (await fs.stat(testerJournalPath)).ino
+
+    expect((await open("runtime")).observations).toContainEqual(
+      testerObservation,
+    )
+    expect(await fs.readFile(testerJournalPath, "utf8")).toBe(
+      unterminatedJournal,
+    )
+    expect((await fs.stat(testerJournalPath)).ino).toBe(testerInode)
+  })
+
+  test("heals an unterminated partial JSON tail while preserving complete journal records", async () => {
+    const store = await open()
+    const observation = selected(auto("complete prompt before partial JSON"))
+    await store.record(observation)
+    const journalPath = path.join(directory(), "runs/2026-11-13.jsonl")
+    const cleanJournal = await fs.readFile(journalPath, "utf8")
+    await fs.appendFile(journalPath, '{"conditionId":"abc"')
+
+    expect((await open()).observations).toEqual([observation])
+    const healedJournal = await fs.readFile(journalPath, "utf8")
+    expect(healedJournal).toBe(cleanJournal)
+    expect(healedJournal.endsWith("\n")).toBe(true)
+  })
+
+  test("heals journals containing only a damaged tail to empty files and supports further writes", async () => {
+    const store = await open()
+    const observation = selected(auto("complete prompt after empty recovery"))
+    await store.record(observation)
+    const journalPath = path.join(directory(), "runs/2026-11-13.jsonl")
+
+    for (const corrupt of ["\x00".repeat(581), '{"conditionId":"abc"']) {
+      await fs.writeFile(journalPath, corrupt)
+      const recovered = await open()
+      expect(recovered.observations).toEqual([])
+      expect(await fs.readFile(journalPath, "utf8")).toBe("")
+      await recovered.record(observation)
+      expect((await open()).observations).toEqual([observation])
+    }
+  })
+
+  test("heals a NUL journal tail even when the damaged line ends with a newline", async () => {
+    const store = await open()
+    const observation = selected(auto("complete prompt before terminated NUL"))
+    await store.record(observation)
+    const journalPath = path.join(directory(), "runs/2026-11-13.jsonl")
+    const cleanJournal = await fs.readFile(journalPath, "utf8")
+    await fs.appendFile(journalPath, "\x00\x00\x00\n")
+
+    expect((await open()).observations).toEqual([observation])
+    expect(await fs.readFile(journalPath, "utf8")).toBe(cleanJournal)
+  })
+
+  test("rejects corruption between complete journal records without modifying the file", async () => {
+    const store = await open()
+    await store.record(selected(auto("complete prompt before corruption")))
+    await store.record(selected(auto("complete prompt after corruption")))
+    const journalPath = path.join(directory(), "runs/2026-11-13.jsonl")
+    const lines = (await fs.readFile(journalPath, "utf8")).trimEnd().split("\n")
+
+    for (const damagedLine of ["\x00\x00", "{truncated"]) {
+      const corrupt = `${lines[0]}\n${damagedLine}\n${lines[1]}\n`
+      await fs.writeFile(journalPath, corrupt)
+      expect((await rejection(open())).message).toBe(
+        `Invalid probe history file: ${journalPath}`,
+      )
+      expect(await fs.readFile(journalPath, "utf8")).toBe(corrupt)
+    }
+  })
+
+  test("loads another writer's complete records without healing its damaged journal tail", async () => {
+    const writer = "tester-fixture-one"
+    const tester = await open(writer)
+    const observation = selected(auto("complete tester prompt"))
+    await tester.record(observation)
+    const journalPath = path.join(directory(writer), "runs/2026-11-13.jsonl")
+    const cleanJournal = await fs.readFile(journalPath, "utf8")
+
+    for (const corrupt of [
+      cleanJournal + "\x00\x00\x00",
+      cleanJournal + '{"conditionId":"abc"',
+      cleanJournal.slice(0, -1) + "\x00\x00\x00",
+    ]) {
+      await fs.writeFile(journalPath, corrupt)
+      const originalInode = (await fs.stat(journalPath)).ino
+      expect((await open()).observations).toEqual([observation])
+      expect(await fs.readFile(journalPath, "utf8")).toBe(corrupt)
+      expect((await fs.stat(journalPath)).ino).toBe(originalInode)
+    }
+  })
+
+  test("rejects parseable but invalid unterminated journal records without modifying evidence", async () => {
+    const store = await open()
+    const observation = selected(auto("complete prompt before invalid record"))
+    await store.record(observation)
+    const journalPath = path.join(directory(), "runs/2026-11-13.jsonl")
+    const cleanJournal = await fs.readFile(journalPath, "utf8")
+    const validRecord = {
+      conditionId: observation.condition.id,
+      observedAt: observation.observedAt,
+      outcome: observation.outcome,
+      modelIds: observation.modelIds,
+    }
+    const invalidMessage = `Invalid probe history file: ${journalPath}`
+    const cases = [
+      [{ conditionId: validRecord.conditionId }, invalidMessage],
+      [
+        { ...validRecord, conditionId: auto("absent prompt").id },
+        invalidMessage,
+      ],
+      [
+        { ...validRecord, observedAt: "2026-11-14T12:00:00.000Z" },
+        invalidMessage,
+      ],
+      [
+        { ...validRecord, errorCode: "ghp_abcdefghijklmno" },
+        "Probe history refuses credential material",
+      ],
+    ] as const
+
+    for (const [invalidRecord, message] of cases) {
+      for (const tail of ["", "\x00".repeat(3), "\x00".repeat(3) + "\n"]) {
+        const corrupt = `${cleanJournal}${JSON.stringify(invalidRecord)}${tail}`
+        await fs.writeFile(journalPath, corrupt)
+        expect((await rejection(open())).message).toBe(message)
+        expect(await fs.readFile(journalPath, "utf8")).toBe(corrupt)
+      }
+    }
+  })
+
   test("refuses current secrets before creating files and follows the caller's rotating secret list", async () => {
     const secrets = ["active-credential-one"]
     const store = await openProbeHistory({
