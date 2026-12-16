@@ -202,12 +202,12 @@ describe("running server config reload", () => {
       PATHS.CONFIG_PATH,
       JSON.stringify({
         ...config,
-        clientVersions: { vsCode: "1.150.0", copilotChat: "0.80.0" },
+        clientVersions: { vsCode: "1.151.0", copilotChat: "0.81.0" },
       }),
     )
     await reloadServerConfig()
 
-    expect(state.vsCodeVersion).toBe("1.150.0")
+    expect(state.vsCodeVersion).toBe("1.151.0")
     expect(state.githubToken).toBe("saved-github-token")
     expect(state.copilotToken).toBe("copilot-saved-github-token")
     expect(tokens.setupCopilotToken).toHaveBeenCalledTimes(1)

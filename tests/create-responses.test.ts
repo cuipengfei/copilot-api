@@ -1251,8 +1251,8 @@ describe("createResponses websocket helpers", () => {
       Authorization: "Bearer test-token",
       "Copilot-Vision-Request": "true",
       "Editor-Device-Id": "device-1",
-      "Editor-Plugin-Version": "copilot-chat/0.77.0",
-      "Editor-Version": "vscode/1.149.0",
+      "Editor-Plugin-Version": "copilot-chat/0.78.0",
+      "Editor-Version": "vscode/1.150.0",
       "OpenAI-Intent": "conversation-agent",
       "VScode-SessionId": "session-1",
       "VScode-MachineId": "machine-1",
@@ -1516,7 +1516,7 @@ describe("websocket pool key client versions", () => {
     invalidateConfigCache()
   }
 
-  test.each([{ vsCode: "1.150.0" }, { copilotChat: "0.80.0" }])(
+  test.each([{ vsCode: "1.151.0" }, { copilotChat: "0.81.0" }])(
     "separates pool keys when client version changes: %j",
     (clientVersions) => {
       const defaultKey = poolKey()
@@ -1526,7 +1526,7 @@ describe("websocket pool key client versions", () => {
   )
 
   test("keeps the pool key stable while both client versions stay unchanged", () => {
-    const clientVersions = { vsCode: "1.150.0", copilotChat: "0.80.0" }
+    const clientVersions = { vsCode: "1.151.0", copilotChat: "0.81.0" }
     writeClientVersions(clientVersions)
     const firstKey = poolKey()
     writeClientVersions(clientVersions)
@@ -1534,7 +1534,7 @@ describe("websocket pool key client versions", () => {
     expect(poolKey()).toBe(firstKey)
   })
 
-  test.each([{ vsCode: "1.150.0" }, { copilotChat: "0.80.0" }])(
+  test.each([{ vsCode: "1.151.0" }, { copilotChat: "0.81.0" }])(
     "restores the default pool key when clientVersions are removed: %j",
     (clientVersions) => {
       const defaultKey = poolKey()

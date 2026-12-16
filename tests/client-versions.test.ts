@@ -26,8 +26,8 @@ interface ConfigFileShape {
   clientVersions?: Record<string, unknown>
 }
 
-const DEFAULT_VSCODE_VERSION = "1.149.0"
-const DEFAULT_COPILOT_CHAT_VERSION = "0.77.0"
+const DEFAULT_VSCODE_VERSION = "1.150.0"
+const DEFAULT_COPILOT_CHAT_VERSION = "0.78.0"
 
 const originalPaths = { ...PATHS }
 const originalVsCodeVersion = state.vsCodeVersion
