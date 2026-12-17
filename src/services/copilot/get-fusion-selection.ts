@@ -52,9 +52,6 @@ export const parseFusionSelection = (
     !parsed.success
     || (parsed.data.plan_version !== undefined
       && parsed.data.plan_version !== planVersion)
-    || (planVersion === "2"
-      && (parsed.data.fusion_pattern !== "solo"
-        || parsed.data.steps.length !== 1))
   ) {
     throw new Error("Invalid Fusion selection response: invalid_body")
   }

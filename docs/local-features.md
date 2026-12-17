@@ -52,7 +52,7 @@
 - [auto-session-retry.test.ts](../tests/auto-session-retry.test.ts)：Fusion→Auto→原价每链最多三次业务发送、刷新失败不阻断原价、`belong` 交回兼容路径，以及 413 重新进入的独立计数。
 - [auto-session-discovery.test.ts](../tests/auto-session-discovery.test.ts)、[auto-session.test.ts](../tests/auto-session.test.ts)：双来源启动探测、升级、退避分类、逐候选到期刷新、凭据轮换、预算与冷却。
 - [auto-session-logs.test.ts](../tests/auto-session-logs.test.ts)：info 安全字段与日志隐私。
-- [get-fusion-selection.test.ts](../tests/get-fusion-selection.test.ts)：Fusion 网络边界的 solo、单步、token、expiry 与端点校验。
+- [get-fusion-selection.test.ts](../tests/get-fusion-selection.test.ts)：Fusion 网络边界的 v1/v2 计划、步骤、token、expiry 与端点校验。
 - [fusion-discount-local-http.test.ts](../tests/fusion-discount-local-http.test.ts)：Standard 30% 与保存为 10% 的条件都能经真实本机 HTTP 取得配对并成功生成；High 权限拒绝处理。
 - [compat-discount-recovery.test.ts](../tests/compat-discount-recovery.test.ts)：Responses reasoning 重发、Messages effort 调整与 thinking 剥离后遇到 session 拒绝时，保留修正后的请求体并按可用配对恢复。
 - [auto-session-websocket-local.test.ts](../tests/auto-session-websocket-local.test.ts)：本机真实 WebSocket 握手头验证不附会话 token；[create-responses-websocket-pool.test.ts](../tests/create-responses-websocket-pool.test.ts)：Responses WebSocket 池化行为。

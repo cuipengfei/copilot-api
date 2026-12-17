@@ -266,6 +266,48 @@ describe("getFusionSelection", () => {
     expect(errorLog).not.toHaveBeenCalled()
   })
 
+  test.each([undefined, { planVersion: "2" as const }])(
+    "accepts v2 cascade steps with options %p",
+    async (options) => {
+      fetchMock.mockResolvedValueOnce(
+        Response.json({
+          ...cascadeResponse(),
+          plan_version: "2",
+          steps: [
+            { model_id: "mai-model", role: "draft", reasoning_effort: "low" },
+            {
+              model_id: "gpt-6.1-sol",
+              role: "escalation",
+              reasoning_effort: "high",
+            },
+          ],
+        }),
+      )
+
+      const result =
+        options === undefined ?
+          await getFusionSelection(PROMPT)
+        : await getFusionSelection(PROMPT, options)
+
+      expect(result).toEqual({
+        planVersion: "2",
+        fusionPattern: "cascade",
+        steps: [
+          { modelId: "mai-model", role: "draft" },
+          { modelId: "gpt-6.1-sol", role: "escalation" },
+        ],
+        sessionToken: SESSION_TOKEN,
+        expiresAt: EXPIRES_AT,
+        scores: {
+          code_gen: 0.595,
+          debugging: 0.024,
+          reasoning: 0.4154,
+          tool_use: 0.2693,
+        },
+      })
+    },
+  )
+
   test("returns every v1 cascade step and the session token", async () => {
     fetchMock.mockResolvedValueOnce(Response.json(cascadeResponse()))
 
@@ -451,8 +493,8 @@ describe("getFusionSelection", () => {
     },
   )
 
-  test.each([undefined, "untrusted-pattern-secret", "cascade"])(
-    "rejects an unsupported pattern %p",
+  test.each([undefined, null, "", " \n\t", 42])(
+    "rejects an invalid v2 pattern %p",
     async (fusion_pattern) => {
       await expectInvalidBody({ ...soloResponse(), fusion_pattern })
     },
@@ -460,15 +502,13 @@ describe("getFusionSelection", () => {
 
   test.each([
     { steps: [] },
-    { steps: [{ model_id: "first" }, { model_id: "second" }] },
     { steps: { model_id: "first" } },
     { steps: [null] },
-  ])(
-    "rejects steps other than exactly one model step: $steps",
-    async ({ steps }) => {
-      await expectInvalidBody({ ...soloResponse(), steps })
-    },
-  )
+    { steps: [{ model_id: "first" }, { model_id: " \n\t" }] },
+    { steps: [{ model_id: "first" }, { model_id: "second", role: 42 }] },
+  ])("validates every v2 model step: $steps", async ({ steps }) => {
+    await expectInvalidBody({ ...soloResponse(), steps })
+  })
 
   test.each([undefined, "", " \n\t", 42])(
     "rejects an invalid model ID %p",

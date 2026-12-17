@@ -57,7 +57,7 @@ description: "Use when testing GitHub Copilot upstream APIs directly, comparing 
 - `--repeat <n>` 重复当前条件集，默认 `1`。只有这个选项允许同一 `condition.id` 在一轮计划中重复。
 - `--interval-ms <n>` 设置条件之间的间隔，默认 `0`。
 - `--budget-ms <n>` 设置包含认证、历史读写和生成的总时限，默认 `60000`。
-- `--max-requests <n>` 设置选择与生成共用的请求上限，默认 `128`。Fusion 的 High（v1/v2）和 Standard 共用这一上限（Standard 计入 `auto_requests`，High 计入 `fusion_requests`）。带生成时按每个 Auto 或 Fusion Standard 条件最多三次请求、每个 Fusion v1 条件 `1 + 2 × step 数量` 次请求、每个 Fusion v2 条件最多三次请求估算预算。选择请求的 `429` 或 `5xx` 重试另计一次。
+- `--max-requests <n>` 设置选择与生成共用的请求上限，默认 `128`。Fusion 的 High（v1/v2）和 Standard 共用这一上限（Standard 计入 `auto_requests`，High 计入 `fusion_requests`）。带生成时按每个 Auto 或 Fusion Standard 条件最多三次请求、每个 Fusion High v1 或 v2 条件 `1 + 2 × step 数量` 次请求估算预算。选择请求的 `429` 或 `5xx` 重试另计一次。
 - 选择请求遇到 `429` 或 `5xx` 时按 `Retry-After` 或一秒退避，最多重试一次。`401` 和 `403` 设置 `identity_halt` 并停止。无效响应、超时、预算耗尽和历史写入错误都产生非零退出，不伪造成功条件。
 
 ### 实例历史和精确重放
@@ -103,7 +103,7 @@ bun .agents/skills/copilot-backend-tester/scripts/test-fusion-select.mjs \
 ### 结果和证据边界
 
 - Auto 每项结果包含完整 `hydra_scores`、`discounted_costs`、模型、endpoint、`condition_id` 和 `prompt_sha256`。`discounted_costs` 是选择响应中的预期信息，不是实测费用。
-- Fusion v1 保留完整有序 `steps`，包括重复 role 和重复模型。`models` 包含所有 step 的模型，不能只取 `steps[0]`。Fusion v2 只接受 `solo` 和恰好一个 step。两个版本都输出完整 `hydra_scores`。
+- Fusion v1 和 v2 均保留完整有序 `steps`，包括重复 role、重复模型和多 step 的 `cascade`/`critique` 计划。`models` 包含所有 step 的模型，不能只取 `steps[0]`。两个版本都输出完整 `hydra_scores`。
 - `coverage` 只描述选择观察。`generation_observations` 单独描述生成是否接受和费用证据。历史观察、有效 pairing、生成成功和实测折扣是四种不同事实。
 - 报告不输出 prompt、session token 或上游错误正文。选择请求统一使用 `copilotSelectionHeaders(auth, requestId)`，最终 JSON 统一经过 `sanitizeJson`。
 
@@ -114,7 +114,7 @@ bun .agents/skills/copilot-backend-tester/scripts/test-fusion-select.mjs \
 只有用户明确授权真实计费时才能加 `--with-inference`。variety 模式下，脚本对每个选中模型发送带 session token 和不带 session token 的两个最小请求。两个请求使用相同模型和固定输入 `Reply with exactly: hi`，输出上限为 64。
 
 - Auto 与 Fusion Standard 使用 `/auto` 响应中第一个非 WebSocket endpoint。缺失或不支持的 endpoint 会记录为无法验证。
-- Fusion High 使用 `/responses`。v1 对每个有序 step 分别发送请求，包括重复模型 role；不会执行 cascade 全文，也不会把客户端 model 改成另一个模型。
+- Fusion High 使用 `/responses`。v1 与 v2 均对每个有序 step 分别发送请求，包括重复模型 role；不会执行 cascade 全文，也不会把客户端 model 改成另一个模型。
 - `accepted` 只表示对应生成请求被接受。任一生成 HTTP 失败都会使 `complete: false` 并非零退出。带 token 的请求返回 `401` 或 `403` 时设置 `identity_halt`，不发送对照请求或后续条件。其他生成失败在保留对照结果后停止。
 - `expected_discount_percent` 是路由预期，Fusion 为 30，Auto 为 10。`measured_discount_percent` 只从本次 `copilot_usage.token_details` 计算。
 - 实测逻辑按相同 `token_type` 比较 `cost_per_batch / batch_size`。只有两侧所有 token type 都有有效字段，而且各类型折扣一致时才填写总实测折扣。`total_nano_aiu` 仅列为观察值，不能在 token 数不同或缺少单价字段时直接相除得出折扣。
