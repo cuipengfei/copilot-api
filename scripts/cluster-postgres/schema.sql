@@ -118,7 +118,7 @@ CREATE UNIQUE INDEX copilot_chat_attachments_active_key
 
 CREATE UNIQUE INDEX token_usage_events_upstream_request_id
   ON copilot_usage.token_usage_events(source, COALESCE(provider_name, ''), endpoint, upstream_request_id)
-  WHERE upstream_request_id IS NOT NULL AND NOT deleted;
+  WHERE upstream_request_id IS NOT NULL;
 
 CREATE INDEX token_usage_events_api_key
   ON copilot_usage.token_usage_events(api_key_id, created_at_ms) WHERE NOT deleted;
