@@ -7,12 +7,12 @@ import type { ChatCompletionsPayload } from "~/lib/types/chat-completions"
 import {
   createDroppedThinkingLog,
   THINKING_TEXT,
-  translateToOpenAI,
-} from "~/routes/messages/completions-translation"
+} from "~/protocols/messages-chat/translation"
 import {
   countReasoningTextOpaqueDrops,
   describeReasoningTextOpaqueDrops,
 } from "~/routes/provider/messages/local-behavior"
+import { translateToOpenAI } from "~/services/routing/translate-request"
 
 // Observes consola output through consola's public reporter API. No mocks, no
 // spies, no dependency replacement: the code under test calls the real

@@ -9,21 +9,42 @@ import {
   verifyAdminKey,
   type AdminStatusResponse,
 } from '../lib/web-api'
-import { resolveLanguage } from '../locales'
+import LanguageSelect from './LanguageSelect'
 import { CheckboxSwitch } from './ui/FormControls'
+
+export function ConsolePreferences() {
+  const { t } = useLanguage()
+  const { resolvedTheme, setThemePref } = useTheme()
+  return (
+    <div className="flex items-center justify-end gap-2 px-4 py-3">
+      <button
+        type="button"
+        onClick={() =>
+          setThemePref(resolvedTheme === 'dark' ? 'light' : 'dark')
+        }
+        className="rounded-md border border-line bg-surface px-2.5 py-1 text-xs text-ink-soft hover:bg-sunken hover:text-ink transition-colors"
+      >
+        {resolvedTheme === 'dark' ?
+          t('settings.themeLight')
+        : t('settings.themeDark')}
+      </button>
+      <LanguageSelect className="pl-2.5 pr-5 py-1 text-xs" />
+    </div>
+  )
+}
 
 interface WebConsoleLoginProps {
   initialError?: string
+  adminKeyRotated?: boolean
   onAuthenticated: (status: AdminStatusResponse) => void
 }
 
 export default function WebConsoleLogin({
   initialError = '',
+  adminKeyRotated = false,
   onAuthenticated,
 }: WebConsoleLoginProps) {
-  const { langPref, setLangPref, t } = useLanguage()
-  const { resolvedTheme, setThemePref } = useTheme()
-  const isZh = resolveLanguage(langPref, navigator.language) === 'zh'
+  const { t } = useLanguage()
   const [adminKey, setAdminKey] = useState('')
   const [showKey, setShowKey] = useState(false)
   const [remember, setRemember] = useState(false)
@@ -56,26 +77,7 @@ export default function WebConsoleLogin({
 
   return (
     <div className="flex min-h-screen flex-col bg-canvas">
-      <div className="flex items-center justify-end gap-2 px-4 py-3">
-        <button
-          type="button"
-          onClick={() =>
-            setThemePref(resolvedTheme === 'dark' ? 'light' : 'dark')
-          }
-          className="rounded-md border border-line bg-surface px-2.5 py-1 text-xs text-ink-soft hover:bg-sunken hover:text-ink transition-colors"
-        >
-          {resolvedTheme === 'dark' ?
-            t('settings.themeLight')
-          : t('settings.themeDark')}
-        </button>
-        <button
-          type="button"
-          onClick={() => setLangPref(isZh ? 'en' : 'zh')}
-          className="rounded-md border border-line bg-surface px-2.5 py-1 text-xs text-ink-soft hover:bg-sunken hover:text-ink transition-colors"
-        >
-          {isZh ? 'English' : '中文'}
-        </button>
-      </div>
+      <ConsolePreferences />
 
       <div className="flex flex-1 items-center justify-center px-4 pb-12">
         <div className="w-full max-w-md rounded-2xl border border-line bg-surface p-6 shadow-sm">
@@ -97,6 +99,14 @@ export default function WebConsoleLogin({
               className="mb-4 rounded-lg bg-amber-50 px-3 py-2 text-[13px] text-amber-800 dark:bg-amber-500/15 dark:text-amber-300"
             >
               {t('webConsole.insecureOrigin')}
+            </p>
+          )}
+          {adminKeyRotated && (
+            <p
+              role="status"
+              className="mb-4 rounded-lg bg-sunken px-3 py-2 text-[13px] text-ink"
+            >
+              {t('webConsole.adminKeyRotated')}
             </p>
           )}
           <form
@@ -162,9 +172,17 @@ export default function WebConsoleLogin({
             </button>
           </form>
 
-          <p className="mt-4 text-xs leading-relaxed text-ink-faint">
-            {t('webConsole.setupHint')}
-          </p>
+          <a
+            href="/console/usage"
+            className="mt-3 block rounded-lg border border-line py-2 text-center text-[13px] font-medium text-ink-soft hover:bg-sunken"
+          >
+            {t('webConsole.readOnlyUsage')}
+          </a>
+          {!adminKeyRotated && (
+            <p className="mt-4 text-xs leading-relaxed text-ink-faint">
+              {t('webConsole.setupHint')}
+            </p>
+          )}
         </div>
       </div>
     </div>

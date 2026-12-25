@@ -30,7 +30,7 @@ import { copilotBaseUrl } from "@copilot-api/runtime/providers/api-config"
 import { logCopilotRateLimits } from "@copilot-api/runtime/providers/copilot-rate-limit"
 import { HTTPError } from "~/lib/http/error"
 import { attachPremiumInfo, getPremiumInfoFromHeaders } from "~/lib/logger"
-import { setPluginRequestActualModel } from "~/lib/http/request-context"
+import { prepareUpstreamAttempt } from "~/lib/http/request-context"
 import { attachResponseHeaders } from "~/lib/response-headers"
 import {
   createMockRequestContext,
@@ -46,7 +46,10 @@ export type MessagesStream = ReturnType<typeof createResponsesHttpEventStream>
 export type CreateMessagesReturn = AnthropicResponse | MessagesStream
 
 export { getAnthropicEffortForModel }
-export { buildAnthropicBetaHeader } from "~/services/copilot/messages-compat"
+export {
+  buildAnthropicBetaHeader,
+  hasThinkingDisplayUpdatesBeta,
+} from "~/services/copilot/messages-compat"
 
 interface SendMessagesOptions {
   runtime: State
@@ -135,7 +138,14 @@ export const createMessages = async (
   options.clientSignal?.throwIfAborted()
 
   const modelCallId = randomUUID()
-  const headers = await buildMessagesHeaders(payload, options, runtime)
+  const { enhancedPayload, adaptiveThinkingEnabled, betaHeader } =
+    prepareMessagesRequest(payload, anthropicBetaHeader, runtime)
+  const headers = await buildMessagesHeaders(
+    payload,
+    options,
+    runtime,
+    betaHeader,
+  )
 
   // Use the final upstream request ID for telemetry.
   const requestId = headers["X-Request-Id"] ?? headers["x-request-id"]
@@ -147,14 +157,6 @@ export const createMessages = async (
     sessionId: options.sessionId,
     runtime,
   })
-  trackRequestSent({ context: telemetryContext, modelCallId })
-
-  const { enhancedPayload, adaptiveThinkingEnabled, betaHeader } =
-    prepareMessagesRequest(payload, anthropicBetaHeader, runtime)
-  if (betaHeader) {
-    headers["anthropic-beta"] = betaHeader
-  }
-
   if (adaptiveThinkingEnabled) {
     consola.debug(
       `Adaptive thinking enabled for ${payload.model}, effort: ${getAnthropicEffortForModel(payload.model)}`,
@@ -166,7 +168,8 @@ export const createMessages = async (
     model: payload.model,
     stream: payload.stream,
   })
-  setPluginRequestActualModel(payload.model)
+  prepareUpstreamAttempt(payload.model, undefined, "messages")
+  trackRequestSent({ context: telemetryContext, modelCallId })
 
   const result = await sendMessagesWithErrorTelemetry({
     runtime,

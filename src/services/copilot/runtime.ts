@@ -1,17 +1,22 @@
+import { getCopilotUsage } from "@copilot-api/runtime/auth/github/get-copilot-usage"
 import consola from "consola"
 import { randomUUID } from "node:crypto"
 
 import {
+  copilotSharedScope,
   getCopilotAccounts,
+  getSelectedSharedCopilotAccountId,
   readCopilotAccountById,
 } from "@copilot-api/runtime/auth/copilot-accounts"
 import {
+  applyCopilotTokenResponse,
   getRefreshDeadlineMs,
   logUser,
   notifyGlobalCopilotTokenPublished,
   setupCopilotToken,
   startCopilotRefreshLoop,
 } from "@copilot-api/runtime/auth/token"
+import { getClientVersions } from "@copilot-api/runtime/config/config-store"
 import { HTTPError } from "@copilot-api/runtime/http/http-error"
 import {
   requestContext,
@@ -25,6 +30,18 @@ import {
   resolveOAuthSessionAccount,
   unavailableOAuthSessionAccount,
 } from "~/lib/auth/oauth-session-account"
+import {
+  sharedOAuth,
+  usesSharedOAuth,
+} from "@copilot-api/runtime/auth/shared-oauth"
+import {
+  getCopilotToken,
+  type GetCopilotTokenResponse,
+} from "@copilot-api/runtime/auth/github/get-copilot-token"
+import {
+  isGitHubCopilotAvailable,
+  isGitHubCopilotEnabled,
+} from "@copilot-api/runtime/providers/github-copilot-provider"
 import {
   getRequestUpstreamQuotaTarget,
   observeHttpQuota,
@@ -48,7 +65,12 @@ const requestRuntimes = new WeakMap<
 >()
 const accountRuntimes = new Map<
   string,
-  { token: string; refreshAt: number; ready: Promise<State> }
+  {
+    token: string
+    githubToken?: string
+    refreshAt: number
+    ready: Promise<State>
+  }
 >()
 
 export async function getCopilotQuotaCredential(model?: string) {
@@ -74,10 +96,16 @@ export async function observeCopilotHttpQuota(
 export async function getCopilotSessionAccount(options?: {
   persist?: boolean
 }): Promise<string | undefined> {
-  if (!state.githubToken || state.githubTokenSource !== "file") return
+  if (
+    !usesSharedOAuth()
+    && (!state.githubToken || state.githubTokenSource !== "file")
+  )
+    return
   return await resolveOAuthSessionAccount(
     "github-copilot",
     async () => {
+      if (usesSharedOAuth())
+        return await sharedOAuth().list("github-copilot", copilotSharedScope())
       const accountIds = (await getCopilotAccounts()).map(
         ({ accountId }) => accountId,
       )
@@ -108,18 +136,66 @@ async function raceClientAbort<T>(
   }
 }
 
+export async function isCopilotAvailableForDefaultRouting(): Promise<boolean> {
+  if (!usesSharedOAuth()) return isGitHubCopilotAvailable()
+  if (!isGitHubCopilotEnabled()) return false
+  const id =
+    (await getCopilotSessionAccount())
+    ?? (await getSelectedSharedCopilotAccountId())
+  return Boolean(
+    id
+    && (await sharedOAuth().status("github-copilot", id, copilotSharedScope())),
+  )
+}
+
+// Some routing paths probe Copilot even when no account is configured. Give
+// them a credential-free runtime, never the legacy process-global bearer.
+function emptySharedCopilotRuntime(): State {
+  return {
+    accountType: "individual",
+    interactionId: randomUUID(),
+    nativeMessages: state.nativeMessages,
+    responsesReplayLearned: state.responsesReplayLearned,
+    vsCodeDeviceId: state.vsCodeDeviceId,
+    vsCodeVersion: getClientVersions().vsCode,
+    verbose: state.verbose,
+    showToken: false,
+  }
+}
+
 export async function resolveCopilotRequestRuntime(
   clientSignal?: AbortSignal,
 ): Promise<State> {
   clientSignal?.throwIfAborted()
   const request = requestContext.getStore()
-  if (!request) return state
+  if (!request) {
+    if (!usesSharedOAuth()) return state
+    const runtime = await raceClientAbort(
+      loadSharedCopilotRuntime(),
+      clientSignal,
+    )
+    return runtime ?? emptySharedCopilotRuntime()
+  }
   const targetKey = getOAuthRequestCacheKey()
   const existing = requestRuntimes.get(request)
   if (existing && existing.targetKey === targetKey)
     return await raceClientAbort(existing.pending, clientSignal)
 
   const pending = (async () => {
+    if (usesSharedOAuth()) {
+      const accountId = await getCopilotSessionAccount()
+      try {
+        const runtime = await loadSharedCopilotRuntime(accountId)
+        if (accountId && !runtime)
+          throw unavailableOAuthSessionAccount("github-copilot")
+        request.copilotRuntime = runtime ?? emptySharedCopilotRuntime()
+        return request.copilotRuntime
+      } catch (error) {
+        if (error instanceof HTTPError)
+          await observeCopilotHttpQuota(error.response)
+        throw error
+      }
+    }
     const accountId = await getCopilotSessionAccount()
     if (!accountId) {
       request.copilotRuntime = undefined
@@ -152,11 +228,15 @@ async function loadCopilotAccountRuntime(accountId: string): Promise<State> {
   if (!account) throw unavailableOAuthSessionAccount("github-copilot")
   const { token } = account
   if (token === state.githubToken && state.copilotToken && state.models) {
-    return { ...state }
+    return { ...state, vsCodeVersion: getClientVersions().vsCode }
   }
   const existing = accountRuntimes.get(accountId)
   if (existing?.token === token && existing.refreshAt > Date.now()) {
-    return await existing.ready
+    const runtime = await existing.ready
+    const vsCodeVersion = getClientVersions().vsCode
+    return runtime.vsCodeVersion === vsCodeVersion ?
+        runtime
+      : { ...runtime, vsCodeVersion }
   }
 
   const entry = {
@@ -183,9 +263,100 @@ async function loadCopilotAccountRuntime(accountId: string): Promise<State> {
   return await entry.ready
 }
 
+// Check PG on each request before selecting a local model metadata cache. Never
+// use a process-global exchange token or the legacy file as a fallback.
+export async function loadSharedCopilotRuntime(
+  accountId?: string,
+): Promise<State | undefined> {
+  if (!isGitHubCopilotEnabled()) return
+  const id = accountId ?? (await getSelectedSharedCopilotAccountId())
+  if (!id) return
+  const scope = copilotSharedScope()
+  const passthrough = isOpencodeOauthApp()
+  const account =
+    passthrough ?
+      await sharedOAuth().read("github-copilot", id, scope)
+    : await sharedOAuth().resolve(
+        "github-copilot",
+        id,
+        (current) =>
+          Boolean(current.exchange && current.exchange.refreshAt > Date.now()),
+        async (current) => {
+          const now = Date.now()
+          const exchange = await getCopilotToken({
+            githubToken: current.token,
+            omitErrorBodyLog: true,
+          })
+          if (
+            !exchange.token
+            || !Number.isFinite(exchange.refresh_in)
+            || exchange.refresh_in <= 0
+          ) {
+            throw new Error(
+              "GitHub Copilot token exchange returned invalid credentials.",
+            )
+          }
+          const refreshAt = Math.min(
+            getRefreshDeadlineMs(exchange.refresh_in, now),
+            exchange.expires_at > 0 ? exchange.expires_at * 1000 : Infinity,
+          )
+          return { ...current, exchange: { ...exchange, refreshAt } }
+        },
+        scope,
+      )
+  if (!account) return
+  const credential = passthrough ? undefined : account.exchange
+  if (!passthrough && !credential)
+    throw new Error("GitHub Copilot token exchange is unavailable.")
+  const token = credential?.token ?? account.token
+  const cacheId = `${scope}:${id}`
+  const cached = accountRuntimes.get(cacheId)
+  if (
+    cached?.token === token
+    && cached.githubToken === account.token
+    && cached.refreshAt > Date.now()
+  ) {
+    const runtime = await cached.ready
+    const vsCodeVersion = getClientVersions().vsCode
+    return runtime.vsCodeVersion === vsCodeVersion ?
+        runtime
+      : { ...runtime, vsCodeVersion }
+  }
+  const entry = {
+    token,
+    githubToken: account.token,
+    refreshAt: Date.now() + 30 * 60_000,
+    ready: prepareCopilotRuntime(account.token, "file", {
+      exchange: credential,
+    }).then(({ runtime, models }) => ({ ...runtime, models })),
+  }
+  accountRuntimes.set(cacheId, entry)
+  try {
+    return await entry.ready
+  } catch (error) {
+    if (accountRuntimes.get(cacheId) === entry) accountRuntimes.delete(cacheId)
+    throw error
+  }
+}
+
+export async function setupSharedCopilotModels(): Promise<boolean> {
+  const runtime = await loadSharedCopilotRuntime()
+  if (!runtime?.models) return false
+  await cacheModels(
+    async () => {
+      const current = await loadSharedCopilotRuntime()
+      return current?.models ?? { object: "list", data: [] }
+    },
+    undefined,
+    runtime.models,
+  )
+  return true
+}
+
 export async function prepareCopilotRuntime(
   githubToken: string,
   source: NonNullable<State["githubTokenSource"]>,
+  shared?: { exchange?: GetCopilotTokenResponse },
 ) {
   if (!state.vsCodeVersion) await cacheVSCodeVersion()
   if (!state.macMachineId) {
@@ -200,18 +371,33 @@ export async function prepareCopilotRuntime(
     nativeMessages: state.nativeMessages,
     responsesReplayLearned: state.responsesReplayLearned,
     macMachineId: state.macMachineId,
-    showToken: state.showToken,
+    showToken: !shared && state.showToken,
     verbose: state.verbose,
     vsCodeDeviceId: state.vsCodeDeviceId,
     vsCodeSessionId: state.vsCodeSessionId,
-    vsCodeVersion: state.vsCodeVersion,
+    agentHostSessionId: state.agentHostSessionId,
+    vsCodeVersion: getClientVersions().vsCode,
     githubToken,
-    githubTokenSource: source,
+    githubTokenSource: shared ? undefined : source,
   }
-  await logUser(undefined, runtime)
-  const refreshIn = await setupCopilotToken(undefined, runtime)
+  await logUser(
+    shared ?
+      {
+        getCopilotUsage: (token, signal) =>
+          getCopilotUsage(token, signal, true),
+      }
+    : undefined,
+    runtime,
+  )
+  let refreshIn: number | undefined
+  if (shared) {
+    if (shared.exchange) applyCopilotTokenResponse(shared.exchange, runtime)
+    else runtime.copilotToken = githubToken
+  } else {
+    refreshIn = await setupCopilotToken(undefined, runtime)
+  }
   const models = filterCopilotModels(
-    await getModels(runtime, AbortSignal.timeout(15_000)),
+    await getModels(runtime, AbortSignal.timeout(15_000), Boolean(shared)),
   )
   return { runtime, refreshIn, models }
 }

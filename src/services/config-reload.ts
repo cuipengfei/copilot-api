@@ -1,6 +1,10 @@
 import consola from "consola"
 
 import {
+  listSharedClientKeys,
+  usesSharedConfig,
+} from "@copilot-api/runtime/config/shared-config-context"
+import {
   readCopilotAccount,
   readSelectedGitHubToken,
   selectCopilotAccount,
@@ -9,6 +13,7 @@ import {
   GITHUB_TOKEN_ENV,
   readGitHubTokenFromEnv,
 } from "@copilot-api/runtime/auth/credential-store"
+import { usesSharedOAuth } from "@copilot-api/runtime/auth/shared-oauth"
 import {
   invalidateCodexRuntime,
   stopCopilotRefreshLoop,
@@ -28,6 +33,7 @@ import {
   applyCopilotRuntime,
   prepareCopilotRuntime,
   setupCopilotRuntime,
+  setupSharedCopilotModels,
 } from "~/services/copilot/runtime"
 import { cacheVSCodeVersion } from "~/services/vscode-env"
 
@@ -40,9 +46,15 @@ async function applyConfigReload(): Promise<void> {
   })
   upstreamCooldownTracker.clear()
   try {
-    syncApiKeyRateLimitKeys(
-      normalizeApiKeyRecords(config.auth?.apiKeyConfigs).map((key) => key.id),
-    )
+    // Redis tracks rate limit state independently. Only the local limiter
+    // needs to forget deleted keys.
+    if (process.env.COPILOT_API_REDIS_URL === undefined) {
+      const keys =
+        usesSharedConfig() ?
+          await listSharedClientKeys()
+        : normalizeApiKeyRecords(config.auth?.apiKeyConfigs)
+      syncApiKeyRateLimitKeys(keys.map((key) => key.id))
+    }
   } catch (error) {
     consola.warn(
       "Config reload: failed to sync API key rate limit states",
@@ -61,6 +73,13 @@ async function applyConfigReload(): Promise<void> {
     stopModelsRefreshLoop()
     state.copilotToken = undefined
     state.models = undefined
+    return
+  }
+
+  if (usesSharedOAuth()) {
+    stopModelsRefreshLoop()
+    state.models = undefined
+    await setupSharedCopilotModels()
     return
   }
 
@@ -116,6 +135,11 @@ async function applyConfigReload(): Promise<void> {
 }
 
 async function switchRunningCopilotAccount(accountId: string): Promise<void> {
+  if (usesSharedOAuth()) {
+    throw new Error(
+      "Set the shared GitHub Copilot account ID in the PostgreSQL configuration.",
+    )
+  }
   const override =
     state.githubTokenSource === "cli" ? "--github-token"
     : readGitHubTokenFromEnv() ? GITHUB_TOKEN_ENV

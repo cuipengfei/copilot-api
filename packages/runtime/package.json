@@ -3,6 +3,10 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "scripts": {
+    "test": "bun run --cwd ../.. test packages/runtime/tests",
+    "typecheck": "bun check --noEmit -p tsconfig.json"
+  },
   "exports": {
     "./auth/copilot-accounts": "./src/auth/copilot-accounts.ts",
     "./auth/credential-store": "./src/auth/credential-store.ts",
@@ -11,11 +15,10 @@
     "./auth/github/get-device-code": "./src/auth/github/get-device-code.ts",
     "./auth/github/get-user": "./src/auth/github/get-user.ts",
     "./auth/github/poll-access-token": "./src/auth/github/poll-access-token.ts",
-    "./auth/oauth-accounts": "./src/auth/oauth-accounts.ts",
     "./auth/oauth/codex": "./src/auth/oauth/codex.ts",
-    "./auth/oauth/jwt": "./src/auth/oauth/jwt.ts",
     "./auth/oauth/xai": "./src/auth/oauth/xai.ts",
     "./auth/provider-oauth-revision": "./src/auth/provider-oauth-revision.ts",
+    "./auth/shared-oauth": "./src/auth/shared-oauth.ts",
     "./auth/token": "./src/auth/token.ts",
     "./auth/xai-token": "./src/auth/xai-token.ts",
     "./catalog/builtin-provider-models": "./src/catalog/builtin-provider-models.ts",
@@ -30,10 +33,12 @@
     "./config/config-mutation": "./src/config/config-mutation.ts",
     "./config/config-store": "./src/config/config-store.ts",
     "./config/model-policy": "./src/config/model-policy.ts",
+    "./config/postgres-config-store": "./src/config/postgres-config-store.ts",
     "./config/provider-auth": "./src/config/provider-auth.ts",
     "./config/provider-config": "./src/config/provider-config.ts",
     "./config/provider-management": "./src/config/provider-management.ts",
     "./config/quick-providers": "./src/config/quick-providers.ts",
+    "./config/shared-config-context": "./src/config/shared-config-context.ts",
     "./http/compact": "./src/http/compact.ts",
     "./http/electron-fetch": "./src/http/electron-fetch.ts",
     "./http/http-error": "./src/http/http-error.ts",
@@ -48,15 +53,19 @@
     "./providers/upstream-credential": "./src/providers/upstream-credential.ts",
     "./state": "./src/state.ts",
     "./storage/atomic-file": "./src/storage/atomic-file.ts",
+    "./storage/primary-poll": "./src/storage/primary-poll.ts",
     "./storage/paths": "./src/storage/paths.ts",
     "./testing/models-dev-catalog": "./src/testing/models-dev-catalog.ts"
   },
   "dependencies": {
+    "@copilot-api/cluster": "workspace:*",
     "@copilot-api/core": "workspace:*",
     "consola": "^3.4.2",
-    "zod": "^4.6.6"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@opencode-ai/models": "0.0.152"
+    "@opencode-ai/models": "0.0.166",
+    "ioredis": "5.8.2",
+    "postgres": "3.4.7"
   }
 }

@@ -1,4 +1,17 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
+import * as pgConfig from "@copilot-api/runtime/config/postgres-config-store"
+import {
+  startSharedConfig,
+  stopSharedConfig,
+} from "@copilot-api/runtime/config/shared-config-context"
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  spyOn,
+  test,
+} from "bun:test"
 import consola from "consola"
 import fs from "node:fs"
 import os from "node:os"
@@ -17,19 +30,6 @@ import {
 import * as copilotRuntime from "~/services/copilot/runtime"
 import type { ProviderManagementConfig } from "@copilot-api/core/types/provider-management"
 import {
-  ConfigEditorError,
-  unwrapConfigEditorReply,
-} from "@copilot-api/core/config-editor-errors"
-import {
-  getConfigChanges,
-  getConfigValue,
-  maskConfigValue,
-  mergeConfigDraft,
-  serializeConfig,
-  setConfigValue,
-  validateConfigContent,
-} from "@copilot-api/core/config-editor"
-import {
   appendGatewayLog,
   attachConsolaLogBuffer,
   clearGatewayLogs,
@@ -39,6 +39,8 @@ import {
 } from "~/lib/logs/server-log-buffer"
 import { state } from "@copilot-api/runtime/state"
 import { PATHS } from "@copilot-api/runtime/storage/paths"
+import { getUsageWorker } from "~/lib/token-usage/runtime"
+import { getApiKeyQuotaAdmission } from "~/lib/auth/api-key-quota-runtime"
 import { closeUsageStore } from "~/lib/token-usage/store"
 import { createServer } from "~/server"
 
@@ -94,6 +96,119 @@ afterEach(async () => {
 })
 
 describe("admin console APIs", () => {
+  test("reads PG quotas once per admin request and scopes single-key admission", async () => {
+    const first = {
+      id: "one",
+      key: "first",
+      quota: { period: "lifetime", amount: 5 },
+    } as const
+    const config = { auth: { adminApiKey: "admin-key" } }
+    const listClientKeys = mock(() =>
+      Promise.resolve([first, { id: "two", key: "second" }]),
+    )
+    const unexpected = () => {
+      throw new Error("unexpected shared config operation")
+    }
+    const store = spyOn(pgConfig, "createPostgresConfigStore").mockReturnValue({
+      read: unexpected,
+      readIfChanged: () => Promise.resolve({ config, revision: 1 }),
+      listClientKeys,
+      listClientKeyOptions: mock(() =>
+        Promise.resolve({ items: [], hasMore: false }),
+      ),
+      listClientKeysPage: mock(() =>
+        Promise.resolve({ items: [], total: 0, usedCurrencies: [] }),
+      ),
+      listClientKeysByIds: mock((ids: Array<string>) =>
+        Promise.resolve(ids.includes(first.id) ? [first] : []),
+      ),
+      fingerprintClientKey: unexpected,
+      lookupClientKey: unexpected,
+      findActiveClientKey: unexpected,
+      hasClientKeys: unexpected,
+      upsertClientKey: unexpected,
+      deleteClientKey: unexpected,
+      writeWithClientKeys: unexpected,
+      provision: unexpected,
+      write: unexpected,
+      close: () => Promise.resolve(),
+    })
+    const previous = process.env.COPILOT_API_POSTGRES_URL
+    process.env.COPILOT_API_POSTGRES_URL = "postgres://localhost/unused"
+    const read = spyOn(getUsageWorker(), "execute")
+    try {
+      await startSharedConfig()
+      const buckets = [
+        {
+          api_key_id: "one",
+          period: "lifetime",
+          period_start_ms: 0,
+          used_cost_nanos: 2_000_000_000,
+        },
+        {
+          api_key_id: "two",
+          period: "lifetime",
+          period_start_ms: 0,
+          used_cost_nanos: 1_000_000_000,
+        },
+      ] as const
+      read
+        .mockResolvedValueOnce([...buckets])
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([])
+      const app = createServer()
+      const settings = await app.request("/admin/api-keys/server-keys", {
+        headers: { "x-api-key": "admin-key" },
+      })
+      expect(await settings.json()).toMatchObject({ apiKeys: [] })
+      const options = await app.request("/admin/api-keys/options", {
+        headers: { "x-api-key": "admin-key" },
+      })
+      expect(await options.json()).toEqual({ items: [], hasMore: false })
+      expect(listClientKeys).not.toHaveBeenCalled()
+      const request = () =>
+        app.request("/admin/api-keys/usage", {
+          headers: { "x-api-key": "admin-key" },
+        })
+      expect(await (await request()).json()).toMatchObject([
+        { id: "one", usedAmount: 2, remainingAmount: 3 },
+        { id: "two", usedAmount: 1, remainingAmount: null },
+      ])
+      expect(read).toHaveBeenCalledTimes(1)
+      expect(listClientKeys).toHaveBeenCalledTimes(1)
+      expect(read.mock.calls[0][3]).toBeUndefined()
+      expect(await (await request()).json()).toMatchObject([
+        { id: "one", usedAmount: 0, remainingAmount: 5 },
+        { id: "two", usedAmount: 0 },
+      ])
+      await getApiKeyQuotaAdmission(first)
+      expect(read).toHaveBeenCalledTimes(3)
+      expect(listClientKeys).toHaveBeenCalledTimes(2)
+      expect(read.mock.calls[2][3]).toBe("one")
+      read.mockResolvedValueOnce([buckets[0]])
+      const pageUsage = await app.request("/admin/api-keys/usage", {
+        method: "POST",
+        headers: {
+          "x-api-key": "admin-key",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ ids: ["one", "one"] }),
+      })
+      expect(await pageUsage.json()).toMatchObject([
+        { id: "one", usedAmount: 2 },
+      ])
+      expect(listClientKeys).toHaveBeenCalledTimes(2)
+      expect(read.mock.calls[3][3]).toEqual(["one"])
+    } finally {
+      read.mockRestore()
+      await stopSharedConfig()
+      store.mockRestore()
+      if (previous === undefined)
+        Reflect.deleteProperty(process.env, "COPILOT_API_POSTGRES_URL")
+      else process.env.COPILOT_API_POSTGRES_URL = previous
+    }
+  })
+
   test("fails closed on /admin/status without admin key and succeeds with valid key", async () => {
     writeConfig({
       auth: {
@@ -156,6 +271,140 @@ describe("admin console APIs", () => {
     })
   })
 
+  test("pages and searches client key names without exposing unrelated credentials", async () => {
+    const keys = Array.from({ length: 23 }, (_, i) => ({
+      id: "team-" + String(i).padStart(2, "0"),
+      name: i < 22 ? "Weekend%_" : "Special",
+      key: "fixture-bearer-" + String(i).padStart(2, "0"),
+      ...(i === 22 ?
+        { quota: { period: "day", amount: 5, currency: "EUR" } }
+      : {}),
+    })).reverse()
+    writeConfig({
+      auth: { adminApiKey: "admin-secret", apiKeyConfigs: keys },
+      exchangeRates: { EUR: 0.95 },
+    })
+    const app = createServer()
+    const headers = {
+      "x-api-key": "admin-secret",
+      "content-type": "application/json",
+    }
+    const list = "/admin/api-keys"
+    const get = (url: string) => app.request(list + url, { headers })
+    const post = (ids: unknown) =>
+      app.request(list + "/usage", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ ids }),
+      })
+    expect((await app.request(list + "/options")).status).toBe(401)
+    expect(await (await get("/options")).json()).toEqual({
+      items: [...keys]
+        .reverse()
+        .slice(0, 20)
+        .map(({ id, name }) => ({ id, name })),
+      hasMore: true,
+    })
+    expect(
+      await (
+        await get(
+          "/options?after=team-19&name=WEEKEND%25_&limit=2&activeOnly=true",
+        )
+      ).json(),
+    ).toEqual({
+      items: [
+        { id: "team-20", name: "Weekend%_" },
+        { id: "team-21", name: "Weekend%_" },
+      ],
+      hasMore: false,
+    })
+    for (const invalid of [
+      "limit=101",
+      "limit=0",
+      "limit=1.5",
+      "after=!!",
+      "activeOnly=no",
+    ]) {
+      expect((await get("/options?" + invalid)).status).toBe(400)
+    }
+    expect((await app.request(list + "/page")).status).toBe(401)
+    const response = await get("/page")
+    expect(response.status).toBe(200)
+    const first = (await response.json()) as {
+      total: number
+      items: Array<{ id: string }>
+      usedCurrencies: string[]
+    }
+    expect(first.total).toBe(23)
+    expect(first.items).toHaveLength(20)
+    expect(first.items[0]?.id).toBe("team-00")
+    expect(first.items[0]).not.toHaveProperty("key")
+    expect(first.usedCurrencies).toContain("EUR")
+    const filtered = await (
+      await get("/page?page=2&pageSize=20&name=WEEKEND%25_")
+    ).json()
+    expect(filtered).toMatchObject({
+      total: 22,
+      items: [{ id: "team-20" }, { id: "team-21" }],
+      usedCurrencies: ["EUR"],
+    })
+    expect(await (await get("/page?page=10")).json()).toMatchObject({
+      total: 23,
+      items: [],
+    })
+    expect(await (await get("/page?name=fixture-bearer")).json()).toMatchObject(
+      { total: 0, items: [] },
+    )
+    for (const query of [
+      "page=0",
+      "page=2.5",
+      "pageSize=10000",
+      "name=" + "a".repeat(513),
+    ]) {
+      expect((await get("/page?" + query)).status).toBe(400)
+    }
+    expect((await get("/page?pageSize=50")).status).toBe(200)
+    expect((await get("/page?pageSize=100")).status).toBe(200)
+    expect((await app.request(list + "/item/team-02")).status).toBe(401)
+    const reveal = await get("/item/team-02")
+    expect(reveal.headers.get("Cache-Control")).toBe("no-store")
+    expect(await reveal.json()).toMatchObject({ key: "fixture-bearer-02" })
+    expect((await get("/item/missing")).status).toBe(404)
+    expect(
+      await (await post(["team-01", "unknown", "team-01"])).json(),
+    ).toMatchObject([{ id: "team-01" }])
+    expect(await (await post([])).json()).toEqual([])
+    expect((await post(Array<string>(101).fill("id"))).status).toBe(400)
+    expect((await post(["bad id"])).status).toBe(400)
+    const minimal = { ...headers, Prefer: "return=minimal" }
+    expect(
+      await (
+        await app.request(list, {
+          method: "PUT",
+          headers: minimal,
+          body: JSON.stringify({
+            id: "added",
+            key: "fixture-new",
+            name: "extra",
+          }),
+        })
+      ).json(),
+    ).toEqual([])
+    expect(await (await get("/item/added")).json()).toMatchObject({
+      name: "extra",
+    })
+    expect(
+      await (
+        await app.request(list + "/added", {
+          method: "DELETE",
+          headers: minimal,
+        })
+      ).json(),
+    ).toEqual([])
+    expect((await get("/item/added")).status).toBe(404)
+    expect(await (await get("")).json()).toHaveLength(23)
+  })
+
   test("manages API keys and server keys via /admin/api-keys", async () => {
     writeConfig({
       auth: {
@@ -168,6 +417,15 @@ describe("admin console APIs", () => {
       "x-api-key": "admin-secret",
       "content-type": "application/json",
     }
+
+    const rotation = "/admin/api-keys/admin-key-rotation"
+    expect((await app.request(rotation, { headers })).status).toBe(404)
+    const sharedOnly = await app.request(rotation, {
+      method: "POST",
+      headers: { ...headers, Origin: "http://localhost" },
+      body: JSON.stringify({ currentKey: "admin-secret", newKey: "unused" }),
+    })
+    expect(sharedOnly.status).toBe(404)
 
     const listEmpty = await app.request("/admin/api-keys", { headers })
     expect(listEmpty.status).toBe(200)
@@ -244,6 +502,7 @@ describe("admin console APIs", () => {
         isolateApiKeyUsage: true,
         apiKeys: ["sk-team-a", "sk-team-b"],
         adminApiKey: "admin-secret-2",
+        exchangeRates: { CNY: 7.2, GBP: 0.79 },
       }),
     })
     expect(updateServerKeys.status).toBe(200)
@@ -251,12 +510,70 @@ describe("admin console APIs", () => {
       apiKeys: ["sk-team-a", "sk-team-b"],
       adminApiKey: "admin-secret-2",
       isolateApiKeyUsage: true,
+      exchangeRates: { CNY: 7.2, GBP: 0.79 },
     })
 
     const nextHeaders = {
       "x-api-key": "admin-secret-2",
       "content-type": "application/json",
     }
+
+    const badRateRes = await app.request("/admin/api-keys/server-keys", {
+      method: "PUT",
+      headers: nextHeaders,
+      body: JSON.stringify({ exchangeRates: { CNY: 0 } }),
+    })
+    expect(badRateRes.status).toBe(400)
+
+    const unconfiguredKeyRes = await app.request("/admin/api-keys", {
+      method: "PUT",
+      headers: nextHeaders,
+      body: JSON.stringify({
+        id: "team-chf",
+        key: "sk-team-chf",
+        quota: { period: "month", amount: 50, currency: "CHF" },
+      }),
+    })
+    expect(unconfiguredKeyRes.status).toBe(400)
+
+    const configuredKeyRes = await app.request("/admin/api-keys", {
+      method: "PUT",
+      headers: nextHeaders,
+      body: JSON.stringify({
+        id: "team-gbp",
+        key: "sk-team-gbp",
+        quota: { period: "month", amount: 50, currency: "GBP" },
+      }),
+    })
+    expect(configuredKeyRes.status).toBe(200)
+
+    // Removing a currency still referenced by a key's spending limit returns 400.
+    const removeInUseRateRes = await app.request(
+      "/admin/api-keys/server-keys",
+      {
+        method: "PUT",
+        headers: nextHeaders,
+        body: JSON.stringify({ exchangeRates: null }),
+      },
+    )
+    expect(removeInUseRateRes.status).toBe(400)
+
+    await app.request("/admin/api-keys/team-gbp", {
+      method: "DELETE",
+      headers: nextHeaders,
+    })
+
+    const clearRateRes = await app.request("/admin/api-keys/server-keys", {
+      method: "PUT",
+      headers: nextHeaders,
+      body: JSON.stringify({ exchangeRates: null }),
+    })
+    expect(clearRateRes.status).toBe(200)
+    expect(await clearRateRes.json()).toEqual({
+      apiKeys: ["sk-team-a", "sk-team-b"],
+      adminApiKey: "admin-secret-2",
+      isolateApiKeyUsage: true,
+    })
 
     const deleteRes = await app.request("/admin/api-keys/team-a", {
       method: "DELETE",
@@ -940,51 +1257,5 @@ describe("admin console APIs", () => {
     expect(ok.status).toBe(200)
     const body = (await ok.json()) as { data: Array<{ id: string }> }
     expect(body.data.some((m) => m.id === "gpt-4o")).toBe(true)
-  })
-
-  test("covers shared config editor utilities", () => {
-    expect(unwrapConfigEditorReply({ ok: true })).toEqual({ ok: true })
-    expect(() =>
-      unwrapConfigEditorReply({
-        error: { code: "conflict", message: "changed" },
-      }),
-    ).toThrow(ConfigEditorError)
-
-    const updated = setConfigValue(
-      {},
-      "upstreamTransport.headersTimeoutMs",
-      5000,
-    )
-    expect(getConfigValue(updated, "upstreamTransport.headersTimeoutMs")).toBe(
-      5000,
-    )
-    expect(
-      setConfigValue(updated, "upstreamTransport.headersTimeoutMs", undefined),
-    ).toEqual({})
-
-    expect(maskConfigValue({ apiKey: "secret", ok: 1 })).toEqual({
-      apiKey: "••••••",
-      ok: 1,
-    })
-    expect(
-      getConfigChanges(
-        { apiKey: "a", flag: true },
-        { apiKey: "b", flag: false },
-      ),
-    ).toEqual([
-      { path: "apiKey", before: "••••••", after: "••••••" },
-      { path: "flag", before: true, after: false },
-    ])
-    expect(
-      mergeConfigDraft({ a: 1, b: 1 }, { a: 2, b: 1 }, { a: 1, b: 3 }),
-    ).toEqual({ config: { a: 2, b: 3 }, conflicts: [] })
-    expect(
-      validateConfigContent(serializeConfig({ useMessagesApi: true })),
-    ).toEqual({
-      useMessagesApi: true,
-    })
-    expect(() =>
-      validateConfigContent(JSON.stringify({ apiKey: "••••••" })),
-    ).toThrow("Masked credential placeholders cannot be saved.")
   })
 })

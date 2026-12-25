@@ -11,6 +11,10 @@ import type {
 } from '@copilot-api/core/types/admin'
 import type {
   ApiKeyQuotaUsage,
+  ClientKeyOptions,
+  ClientKeyPage,
+  ClientKeyOptionsQuery,
+  ClientKeyPageQuery,
   GatewayApiKeyConfig,
 } from '@copilot-api/core/types/api-key'
 import type {
@@ -37,10 +41,10 @@ export function createWebConfigAndProvidersAPI() {
     },
 
     getAppConfig: () =>
-      adminJson<ConfigEditorReply<AppConfigDocument>>('/admin/config/document'),
+      adminJson<ConfigEditorReply<AppConfigDocument>>('/admin/config/editor'),
     saveAppConfig: (input: AppConfigUpdate) =>
       adminJson<ConfigEditorReply<AppConfigSaveResult>>(
-        '/admin/config/document',
+        '/admin/config/editor',
         {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
@@ -91,19 +95,61 @@ export function createWebConfigAndProvidersAPI() {
     },
     getManagedApiKeys: () =>
       adminJson<GatewayApiKeyConfig[]>('/admin/api-keys'),
+    getManagedApiKey: (id: string) =>
+      adminJson<GatewayApiKeyConfig>(
+        `/admin/api-keys/item/${encodeURIComponent(id)}`,
+      ),
+    getManagedApiKeyOptions: ({
+      limit,
+      name,
+      activeOnly,
+      after,
+    }: ClientKeyOptionsQuery) =>
+      adminJson<ClientKeyOptions>(
+        '/admin/api-keys/options?'
+          + new URLSearchParams({
+            limit: String(limit),
+            name,
+            activeOnly: String(activeOnly),
+            ...(after && { after }),
+          }).toString(),
+      ),
+    getManagedApiKeyPage: ({ page, pageSize, name }: ClientKeyPageQuery) =>
+      adminJson<ClientKeyPage>(
+        '/admin/api-keys/page?'
+          + new URLSearchParams({
+            page: String(page),
+            pageSize: String(pageSize),
+            name,
+          }).toString(),
+      ),
     saveManagedApiKey: (key: GatewayApiKeyConfig) =>
       adminJson<GatewayApiKeyConfig[]>('/admin/api-keys', {
         method: 'PUT',
-        headers: { 'content-type': 'application/json' },
+        headers: {
+          'content-type': 'application/json',
+          prefer: 'return=minimal',
+        },
         body: JSON.stringify(key),
       }),
     removeManagedApiKey: (id: string) =>
       adminJson<GatewayApiKeyConfig[]>(
         `/admin/api-keys/${encodeURIComponent(id)}`,
-        { method: 'DELETE' },
+        { method: 'DELETE', headers: { prefer: 'return=minimal' } },
       ),
-    getApiKeyQuotaUsage: async (): Promise<ApiKeyQuotaUsage[] | null> => {
-      const result = await adminNullableJson('/admin/api-keys/usage')
+    getApiKeyQuotaUsage: async (
+      ids?: string[],
+    ): Promise<ApiKeyQuotaUsage[] | null> => {
+      const result = await adminNullableJson(
+        '/admin/api-keys/usage',
+        ids ?
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ ids }),
+          }
+        : undefined,
+      )
       return Array.isArray(result) ? (result as ApiKeyQuotaUsage[]) : null
     },
     getServerKeys: () =>

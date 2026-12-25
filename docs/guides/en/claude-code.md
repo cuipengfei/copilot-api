@@ -74,7 +74,7 @@ Example `.claude/settings.json`; adjust the models and optional settings as need
 
 ### Context compaction and caching
 
-- Native Claude/OpenCode session headers determine main-agent or subagent identity. A known main session ignores historical `__SUBAGENT_MARKER__` content; when session headers are incomplete, existing plugin markers remain supported. Marker-only requests keep ordinary Copilot authentication, and `metadata.user_id` alone does not enable Claude Messages proxy mode.
+- Native Claude/OpenCode session headers determine main-agent or subagent identity. Historical `__SUBAGENT_MARKER__` body text is ignored by the gateway, and `metadata.user_id` alone does not enable Claude Messages proxy mode.
 - For Messages translated to Chat Completions, `prompt_cache_key` uses the root session ID, or session affinity when no root is available. Messages translated to Responses use the same key when the request includes tools. Native Messages requests do not receive this body field.
 
 - `CLAUDE_CODE_AUTO_COMPACT_WINDOW`: Set the context capacity in tokens used for auto-compaction calculations. Defaults to the model's context window: 200K for standard models or 1M for extended context models. Use a lower value like `500000` on a 1M model (e.g., `claude-opus-4-6[1m]`) to treat the window as 500K for compaction purposes. The value is capped at the model's actual context window. `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` is applied as a percentage of this value. Setting this variable decouples the compaction threshold from the status line's `used_percentage`, which always uses the model's full context window.

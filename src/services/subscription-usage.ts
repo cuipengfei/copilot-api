@@ -1,3 +1,5 @@
+import { readSelectedGitHubToken } from "@copilot-api/runtime/auth/copilot-accounts"
+import { usesSharedOAuth } from "@copilot-api/runtime/auth/shared-oauth"
 import { z } from "zod"
 import os from "node:os"
 
@@ -322,10 +324,15 @@ export function normalizeXaiUsage(value: unknown): SubscriptionUsage {
   if (config) {
     const limit = config.monthlyLimit?.val
     const used = config.used?.val
+    // proto3 omits a zero creditUsagePercent, but the current period remains.
+    const hasCurrentPeriod = Boolean(
+      config.currentPeriod?.type ?? config.currentPeriod?.end,
+    )
     const usedPercent =
       config.creditUsagePercent
       ?? (limit !== undefined && limit > 0 && used !== undefined ?
         (used / limit) * 100
+      : hasCurrentPeriod ? 0
       : undefined)
     if (usedPercent != null || limit !== undefined || used !== undefined) {
       windows.push({
@@ -411,6 +418,7 @@ function buildCodexUsageHeaders(auth?: CodexAuthContext): Headers {
 export function getCodexSubscriptionPlanType(
   auth?: CodexAuthContext,
 ): Promise<string | undefined> {
+  if (!auth && usesSharedOAuth()) return Promise.resolve(undefined)
   const accountId = auth?.accountId ?? state.codexAccountId
   const accessToken = auth?.accessToken ?? state.codexAccessToken
   if (!accountId || !accessToken) return Promise.resolve(undefined)
@@ -450,10 +458,14 @@ export async function getSubscriptionUsage(
 ): Promise<SubscriptionUsage | null> {
   if (provider === "github-copilot") {
     if (!isGitHubCopilotEnabled()) return null
+    const shared = usesSharedOAuth()
+    const token = shared ? await readSelectedGitHubToken() : undefined
+    if (token === null) return null
     const timeout = AbortSignal.timeout(15_000)
     const usage = await getCopilotUsage(
-      undefined,
+      token,
       signal ? AbortSignal.any([signal, timeout]) : timeout,
+      shared,
     )
     return usage ? normalizeCopilotUsage(usage) : null
   }

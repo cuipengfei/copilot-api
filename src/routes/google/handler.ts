@@ -16,7 +16,6 @@ import {
   type ResolvedProviderConfig,
 } from "@copilot-api/runtime/config"
 import {
-  executeWithModelTargetFailover,
   UPSTREAM_MODEL_HEADER,
   UPSTREAM_PROVIDER_HEADER,
   withUpstreamResponseHeaders,
@@ -50,8 +49,8 @@ import type {
   GoogleModelsResponse,
   GoogleUsageMetadata,
 } from "~/lib/types/google"
-import { translateGoogleUsage } from "~/routes/messages/google-translation"
-import { handleCompletionPayload } from "~/routes/messages/handler"
+import { translateGoogleUsage } from "~/protocols/messages-google/messages-to-google"
+import { executeMessagesTargetWithSearch } from "~/routes/messages/http-execution"
 import {
   isWebSearchOnlyRequest,
   resolveWebSearchRoute,
@@ -69,14 +68,17 @@ import {
   createAntigravityModelCatalog,
   mayUseAntigravityModelAlias,
 } from "./antigravity-models"
-import { stripAntigravitySignatures } from "./antigravity-signatures"
-import { translateMessagesStreamToGoogle } from "./messages-stream-translation"
+import { stripAntigravitySignatures } from "~/protocols/messages-google/antigravity-signatures"
+import { translateMessagesStreamToGoogle } from "~/protocols/messages-google/messages-stream-to-google"
+import { providerEndpoints } from "~/lib/catalog/model-capabilities"
+import { dispatchGeneration } from "~/services/routing/dispatch"
+import { planProviderAttempt } from "~/services/routing/plan"
+import { translateGoogleToMessages } from "~/services/routing/translate-request"
 import {
   createGoogleErrorPayload,
   GoogleMessagesTranslationError,
   translateAnthropicResponseToGoogle,
-  translateGoogleToMessages,
-} from "./messages-translation"
+} from "~/protocols/messages-google/google-to-messages"
 
 const logger = createHandlerLogger("google-handler")
 
@@ -92,7 +94,7 @@ export const googleHandlerDependencies = {
   getAggregatedModels,
   getMessageApiWebSearchModel,
   getProviderConfig,
-  handleCompletionPayload,
+  executeMessagesTargetWithSearch,
   isResponsesApiWebSearchEnabled,
   resolveConfiguredProviderModelAlias,
   resolveProviderConfig,
@@ -315,7 +317,7 @@ export async function handleGoogleGenerateContent(
     const stream = parsedPath.action === "streamGenerateContent"
     const useSSE = c.req.query("alt")?.toLowerCase() === "sse"
     applyAntigravitySessionLabels(requestBody?.labels)
-    setPluginRequestModel(parsedPath.model)
+    setPluginRequestModel(parsedPath.model, stream)
 
     let mappingSource = parsedPath.model
     let mappedTargets = resolveMappedModelTargets(mappingSource)
@@ -341,30 +343,24 @@ export async function handleGoogleGenerateContent(
       }
     }
 
-    const hasFallbackTargets = mappedTargets.length > 1
-    const { response } = await executeWithModelTargetFailover({
+    return await dispatchGeneration({
+      client: "gemini",
       requestedModel: parsedPath.model,
       mappingSource,
       targets: mappedTargets,
+      payload: requestBody,
       clientSignal: c.req.raw.signal,
-      execute: (mappedModel) => {
-        const timing = requestContext.getStore()?.requestTiming
-        if (timing) {
-          timing.protocolFailed = false
-        }
-        return handleGoogleGenerateContentForTarget(c, {
+      execute: ({ payload, targetModel, requestedModel, hasFallbackTargets }) =>
+        handleGoogleGenerateContentForTarget(c, {
           action: parsedPath.action,
           hasFallbackTargets,
-          mappedModel,
-          publicModel: parsedPath.model,
-          requestBody:
-            hasFallbackTargets ? structuredClone(requestBody) : requestBody,
+          mappedModel: targetModel,
+          publicModel: requestedModel,
+          requestBody: payload,
           stream,
           useSSE,
-        })
-      },
+        }),
     })
-    return response
   } catch (error) {
     if (error instanceof GoogleMessagesTranslationError) {
       return c.json(
@@ -411,7 +407,11 @@ async function handleGoogleGenerateContentForTarget(
     const providerConfig =
       configuredProvider
       && resolveProviderConfigForModel(configuredProvider, providerAlias.model)
-    if (providerConfig?.type === "google") {
+    if (
+      providerConfig
+      && planProviderAttempt("gemini", providerConfig.type, providerAlias.model)
+        .kind === "native"
+    ) {
       const response = await handleNativeGoogleProviderPassthrough(c, {
         model: providerAlias.model,
         payload: requestBody,
@@ -465,7 +465,10 @@ async function handleGoogleGenerateContentForTarget(
           configuredWebSearchProvider,
           webSearchRoute.alias.model,
         )
-      if (webSearchProviderConfig?.type === "google") {
+      if (
+        webSearchProviderConfig
+        && providerEndpoints[webSearchProviderConfig.type].protocol === "gemini"
+      ) {
         const response = await handleNativeGoogleProviderPassthrough(c, {
           model: webSearchRoute.alias.model,
           payload: requestBody,
@@ -479,7 +482,10 @@ async function handleGoogleGenerateContentForTarget(
           webSearchRoute.alias.model,
         )
       }
-      if (webSearchProviderConfig?.type === "openai-compatible") {
+      if (
+        webSearchProviderConfig
+        && providerEndpoints[webSearchProviderConfig.type].protocol === "chat"
+      ) {
         return c.json(
           createGoogleErrorPayload(
             400,
@@ -492,14 +498,12 @@ async function handleGoogleGenerateContentForTarget(
   }
 
   const messagesResponse =
-    await googleHandlerDependencies.handleCompletionPayload(
+    await googleHandlerDependencies.executeMessagesTargetWithSearch(
       c,
       messagesPayload,
       {
         forwardStructuredOutput: true,
         hasFallbackTargets: options.hasFallbackTargets,
-        skipClaudeAutoModel: true,
-        skipModelMapping: true,
         usageEndpoint: "generate_content",
       },
     )

@@ -78,7 +78,7 @@ npx @jeffreycao/copilot-api@latest start
 
 ### 上下文压缩与缓存
 
-- 原生 Claude/OpenCode 会话 headers 用于识别主会话和子 agent。已确定为主会话时忽略历史 `__SUBAGENT_MARKER__`；会话 headers 不完整时，继续支持现有插件 marker。只有 marker 的请求使用普通 Copilot 认证，单独的 `metadata.user_id` 不会启用 Claude Messages proxy 模式。
+- 原生 Claude/OpenCode 会话 headers 用于识别主会话和子 agent。网关不再从消息正文解析历史 `__SUBAGENT_MARKER__` 标记，单独的 `metadata.user_id` 也不会启用 Claude Messages proxy 模式。
 - Messages 转为 Chat Completions 时，`prompt_cache_key` 使用根会话 ID；没有根会话时使用当前会话标识。Messages 转为 Responses 时，在原请求带工具的条件下使用同样的字段。原生 Messages 请求不会添加这个 body 字段。
 
 - `CLAUDE_CODE_AUTO_COMPACT_WINDOW`：设置用于自动压缩计算的上下文容量（以 token 为单位）。默认使用模型自身的上下文窗口：标准模型为 200K，扩展上下文模型为 1M。使用 1M 上下文模型（如 `claude-opus-4-6[1m]`）时，可设置一个较低的值（如 `500000`）将窗口视为 500K 用于压缩计算。该值受限于模型的实际上下文窗口上限。`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` 会基于此值的百分比生效。设置此变量可将压缩阈值与状态栏的 `used_percentage` 解耦（后者始终使用模型的完整上下文窗口）。

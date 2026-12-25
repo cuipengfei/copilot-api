@@ -1,17 +1,14 @@
 import consola from "consola"
 import path from "node:path"
+import { createPrimaryPoll } from "@copilot-api/runtime/storage/primary-poll"
 
 import { registerProcessCleanup } from "~/lib/process-cleanup"
 import { PATHS } from "@copilot-api/runtime/storage/paths"
 import { isSqliteRuntimeSupported } from "~/lib/storage/sqlite"
 
 import { setInlineUsageDbPath } from "./db"
-import { usageDatabaseOperations } from "./operations"
-import {
-  InlineUsageWorker,
-  UsageWorker,
-  type UsageWorkerClient,
-} from "./worker-client"
+import { createConfiguredUsageWorker } from "./configured-operations"
+import { UsageWorker, type UsageWorkerClient } from "./worker-client"
 
 const DB_PATH_ENV = "COPILOT_API_SQLITE_DB_PATH"
 const INLINE_WORKER_ENV = "COPILOT_API_SQLITE_INLINE"
@@ -44,10 +41,7 @@ function createUsageWorker(): UsageWorkerClient {
   const dbPath = getDbPath()
   if (process.env[INLINE_WORKER_ENV] === "1") {
     setInlineUsageDbPath(dbPath)
-    return new InlineUsageWorker({
-      handlers: usageDatabaseOperations,
-      onTerminate: () => setInlineUsageDbPath(null),
-    })
+    return createConfiguredUsageWorker(() => setInlineUsageDbPath(null))
   }
   return new UsageWorker(dbPath)
 }
@@ -70,6 +64,26 @@ export function isUsageWorkerFailed(): boolean {
   return worker?.failed === true
 }
 
+let ledgerPoll: ReturnType<typeof createPrimaryPoll> | undefined
+
+export async function startLedgerAdmission(): Promise<void> {
+  ledgerPoll?.stop()
+  ledgerPoll = createPrimaryPoll(() =>
+    getUsageWorker().execute("checkUsageDatabase"),
+  )
+  await ledgerPoll.start()
+}
+
+export function isLedgerAvailable(): boolean {
+  return (
+    !!ledgerPoll?.healthy() && !isUsageStoreClosing() && !isUsageWorkerFailed()
+  )
+}
+
+export function markLedgerWriteFailed(): void {
+  ledgerPoll?.fail()
+}
+
 export function getUsageStoreHealthStatus(): {
   enabled: boolean
   status: "ok" | "degraded" | "disabled" | "closing"
@@ -85,6 +99,27 @@ export function getUsageStoreHealthStatus(): {
     return { enabled: true, status: "degraded" }
   }
   return { enabled: true, status: "ok" }
+}
+
+export async function getUsageStoreReadiness(): Promise<
+  ReturnType<typeof getUsageStoreHealthStatus>
+> {
+  const health = getUsageStoreHealthStatus()
+  if (
+    health.status !== "ok"
+    || (process.env.COPILOT_API_POSTGRES_URL === undefined
+      && process.env.COPILOT_API_REDIS_URL === undefined)
+  )
+    return health
+  try {
+    await getUsageWorker().execute("checkUsageDatabase", "readiness")
+    // A live probe alone must not advertise readiness before admission recovers.
+    return ledgerPoll && !isLedgerAvailable() ?
+        { ...health, status: "degraded" }
+      : health
+  } catch {
+    return { enabled: true, status: "degraded" }
+  }
 }
 
 export function getUsageWorker(): UsageWorkerClient {
@@ -125,6 +160,8 @@ export function registerUsageStoreResetHook(hook: () => void): void {
 }
 
 export function closeUsageStore(): Promise<void> {
+  ledgerPoll?.stop()
+  ledgerPoll = undefined
   closing ??= (async () => {
     for (const hook of shutdownHooks) {
       await hook()

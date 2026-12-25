@@ -519,7 +519,7 @@ describe("Responses 到 Messages 回退的 effort", () => {
 
     expect(response.status).toBe(200)
     const body = requestJsonBody(upstreamFor("/v1/messages")[0])
-    expect(body.thinking).toEqual({ type: "adaptive" })
+    expect(body.thinking).toEqual({ type: "adaptive", display: "summarized" })
     expect(body.output_config).toEqual({ effort: "medium" })
   })
 

@@ -9,7 +9,7 @@ import WebConsoleLogin from '../src/components/WebConsoleLogin'
 import { LanguageProvider } from '../src/contexts/LanguageContext'
 import { ThemeProvider } from '../src/contexts/ThemeContext'
 import { setWebConsoleMode } from '../src/lib/runtime-mode'
-import type { AppConfigUpdate } from '../src/types/ipc'
+import type { AppConfigUpdate } from '../shared/types/ipc'
 import {
   clearStoredAdminKey,
   createWebElectronAPI,
@@ -52,6 +52,24 @@ function setInputValue(input: HTMLInputElement, value: string) {
   input.dispatchEvent(new Event('change', { bubbles: true }))
 }
 
+function setSelectValue(select: HTMLSelectElement, value: string) {
+  const descriptor = Object.getOwnPropertyDescriptor(
+    win.HTMLSelectElement.prototype,
+    'value',
+  )
+  descriptor?.set?.call(select, value)
+  select.dispatchEvent(new Event('input', { bubbles: true }))
+  select.dispatchEvent(new Event('change', { bubbles: true }))
+}
+
+function findLanguageSelect() {
+  return Array.from(
+    container.querySelectorAll<HTMLSelectElement>('select'),
+  ).find((select) =>
+    /Language|语言/.test(select.getAttribute('aria-label') ?? ''),
+  )
+}
+
 beforeEach(async () => {
   ;({ win, root, container, cleanup: cleanupDom } = await createTestDom())
   setWebConsoleMode(true)
@@ -73,7 +91,500 @@ afterEach(async () => {
   await cleanupDom()
 })
 
+describe('read-only Console', () => {
+  const calls: { path: string; headers: Headers }[] = []
+  let isolated = false
+  let offline = false
+  let allowAnonymous = false
+  let hasQuota = true
+  let models: unknown
+
+  beforeEach(() => {
+    calls.length = 0
+    isolated = false
+    offline = false
+    allowAnonymous = false
+    hasQuota = true
+    models = [
+      {
+        id: 'alpha-1',
+        display_name: 'Alpha',
+        owned_by: 'Acme',
+        limits: { context: 8192 },
+      },
+      { id: 'beta-2', name: 'Second', vendor: 'Example' },
+      { id: 'other-3' },
+      null,
+      { id: 5 },
+    ]
+    setStoredAdminKey('admin-fixture')
+    globalThis.fetch = mock(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const path = requestUrl(input)
+        const headers = new Headers(init?.headers)
+        calls.push({ path, headers })
+        if (offline) throw new Error('offline')
+        if (
+          !allowAnonymous
+          && headers.get('x-api-key') !== 'regular'
+          && headers.get('authorization') !== 'Bearer regular'
+        )
+          return jsonResponse({}, 401)
+        if (path === '/models') {
+          const response = jsonResponse({ data: models })
+          response.headers.set('x-api-key-usage-isolated', String(isolated))
+          return response
+        }
+        if (path.startsWith('/usage/')) {
+          return hasQuota && path === '/usage/codex' ?
+              jsonResponse({
+                provider: 'codex',
+                planType: 'Business',
+                windows: [],
+              })
+            : jsonResponse({}, 404)
+        }
+        const result = jsonResponse({
+          totals: {
+            input_tokens: 10,
+            output_tokens: 15,
+            total_tokens: 25,
+            request_count: 2,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+            costs: ['USD', 'CNY', 'EUR'].map((currency) => ({
+              currency,
+              amount: 1,
+              total_cost_nanos: 1_000_000_000,
+            })),
+          },
+          byModel: [],
+          items: [],
+          days: [],
+          page: 1,
+          total: 11,
+          total_pages: 2,
+        })
+        result.headers.set('x-api-key-usage-isolated', String(isolated))
+        return result
+      },
+    ) as unknown as typeof fetch
+  })
+
+  async function openReport(query = '') {
+    win.happyDOM.setURL('http://127.0.0.1:4141/console/usage' + query)
+    await act(async () => {
+      root.render(
+        createElement(ThemeProvider, {
+          children: createElement(LanguageProvider, {
+            children: createElement(App),
+          }),
+        }),
+      )
+    })
+    const deadline = Date.now() + 3000
+    while (!container.querySelector('main') && Date.now() < deadline)
+      await flush()
+    await flush()
+  }
+  async function submitKey(value: string) {
+    await act(async () =>
+      setInputValue(
+        container.querySelector<HTMLInputElement>(
+          'input[aria-label="API Key"]',
+        )!,
+        value,
+      ),
+    )
+    await act(async () => {
+      container
+        .querySelector('form')!
+        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    })
+    await flush()
+  }
+  async function click(label: string) {
+    const button = [...container.querySelectorAll('button')].find(
+      (item) => item.textContent === label,
+    )
+    if (!button) throw new Error('Button missing: ' + label)
+    await act(async () => button.click())
+    await flush()
+  }
+
+  test('keeps ordinary credentials separate and scopes isolated links to usage', async () => {
+    isolated = true
+    await openReport(
+      '?tab=subscriptions&period=week&endpoint=https://example.org',
+    )
+    expect(container.textContent).toContain('Use a regular API key')
+    await submitKey('wrong')
+    expect(container.querySelector('[role=alert]')?.textContent).toContain(
+      'valid regular',
+    )
+    await submitKey('x-api-key: regular')
+    expect(container.textContent).toContain(
+      'Showing usage for this API key only',
+    )
+    expect(container.textContent).toContain('Event details')
+    const metrics = container.querySelector('main .grid')!
+    expect(metrics.childElementCount).toBe(10)
+    expect(metrics.children[8].textContent).toContain('Cost (CNY)')
+    expect(metrics.children[9].textContent).toContain('Cost (EUR)')
+    expect(container.textContent).toContain('Request history')
+    await click('Request history')
+    expect(calls.at(-1)?.path).toBe(
+      '/token-usage/traces?period=last_7_days&page=1',
+    )
+    expect(calls.at(-1)?.headers.get('x-api-key')).toBe('regular')
+    expect(container.textContent).toContain(
+      'Request history follows the same API key settings as event details.',
+    )
+    await click('Event details')
+    expect(container.textContent).not.toContain('Subscriptions')
+    expect(
+      container.querySelectorAll('select[aria-label="Upstream credential"]'),
+    ).toHaveLength(0)
+    expect(win.location.search).toBe('?period=last_7_days')
+    expect(getStoredAdminKey()).toBe('admin-fixture')
+    expect(
+      calls.every(
+        ({ path, headers }) =>
+          path.startsWith('/token-usage')
+          && headers.get('x-api-key') !== 'admin-fixture',
+      ),
+    ).toBe(true)
+    expect(win.sessionStorage.getItem('copilot-api.console.usage-key')).toBe(
+      'x-api-key: regular',
+    )
+    await act(async () =>
+      setSelectValue(
+        container.querySelector<HTMLSelectElement>(
+          'select[aria-label="Time range"]',
+        )!,
+        'this_month',
+      ),
+    )
+    expect(win.location.search).toBe('?period=this_month')
+    await click('Next')
+    expect(calls.at(-1)?.path).toContain('/token-usage/events?page=2')
+    await click('Switch API key')
+    expect(container.textContent).not.toContain('Event details')
+    expect(
+      win.sessionStorage.getItem('copilot-api.console.usage-key'),
+    ).toBeNull()
+    await submitKey('Authorization: Bearer regular')
+    expect(calls.at(-1)?.headers.get('authorization')).toBe('Bearer regular')
+    expect(calls.at(-1)?.headers.has('x-api-key')).toBe(false)
+    expect(win.location.href).not.toContain('regular')
+  })
+
+  test('opens a bookmarked quota tab, refreshes and returns to token usage', async () => {
+    win.sessionStorage.setItem('copilot-api.console.usage-key', 'regular')
+    await openReport('/?period=month&tab=subscriptions')
+    expect(win.location.search).toBe('?period=last_30_days&tab=subscriptions')
+    expect(container.textContent).toContain('Business')
+    expect(calls.filter(({ path }) => path.startsWith('/usage/'))).toHaveLength(
+      4,
+    )
+    expect(container.querySelectorAll('.quota-provider-card')).toHaveLength(1)
+    await click('Refresh all')
+    expect(calls.filter(({ path }) => path.startsWith('/usage/'))).toHaveLength(
+      8,
+    )
+    expect(
+      calls.every(
+        ({ path, headers }) =>
+          !path.startsWith('/admin') && headers.get('x-api-key') === 'regular',
+      ),
+    ).toBe(true)
+    await click('Token usage')
+    expect(win.location.search).toBe('?period=last_30_days')
+    await click('Subscriptions')
+    expect(container.textContent).toContain('Business')
+  })
+
+  test('offers a refresh without management controls when all accounts are unavailable', async () => {
+    allowAnonymous = true
+    hasQuota = false
+    await openReport('?tab=subscriptions')
+    expect(container.textContent).toContain(
+      'No subscription account available.',
+    )
+    expect(container.querySelector('.subscriptions-action')).toBeNull()
+    hasQuota = true
+    await click('Refresh all')
+    expect(container.textContent).toContain('Business')
+  })
+
+  test('opens the model list with an isolated key, filters, copies, and inspects the original JSON', async () => {
+    isolated = true
+    const writeText = mock((_value: string) => Promise.resolve())
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+    await openReport('?period=this_week&tab=models')
+    await submitKey('regular')
+    expect(calls.map(({ path }) => path)).toEqual(['/models', '/models'])
+    expect(calls.at(-1)?.headers.get('x-api-key')).toBe('regular')
+    expect(container.textContent).not.toContain('Subscriptions')
+    expect(container.textContent).toContain('3 models')
+    expect(container.textContent).toContain('Second')
+    expect(container.textContent).toContain('Example')
+    const search = container.querySelector<HTMLInputElement>(
+      'input[type="search"]',
+    )!
+    for (const term of [' ALPHA-1 ', 'Alpha', 'acME']) {
+      await act(async () => setInputValue(search, term))
+      expect(container.textContent).toContain('1 of 3 models')
+      expect(container.textContent).not.toContain('beta-2')
+    }
+    await click('Copy')
+    expect(writeText).toHaveBeenCalledWith('alpha-1')
+    await click('View JSON')
+    expect(container.querySelector('pre')?.textContent).toContain(
+      '"context": 8192',
+    )
+    await click('Hide JSON')
+    expect(container.querySelector('pre')).toBeNull()
+    await act(async () => setInputValue(search, 'missing'))
+    expect(container.textContent).toContain('No matching models')
+    await click('Token usage')
+    expect(win.location.search).toBe('?period=this_week')
+    expect(container.textContent).toContain('Event details')
+    expect(calls.some(({ path }) => path.startsWith('/admin/'))).toBe(false)
+  })
+
+  test('loads models on demand, handles invalid and empty results, and refreshes usage after isolation changes', async () => {
+    win.sessionStorage.setItem('copilot-api.console.usage-key', 'regular')
+    await openReport()
+    expect(calls.some(({ path }) => path === '/models')).toBe(false)
+    expect(container.textContent).toContain('Subscriptions')
+    isolated = true
+    models = {}
+    await click('Available models')
+    expect(win.location.search).toBe('?period=today&tab=models')
+    expect(container.textContent).toContain('Could not load models')
+    expect(container.textContent).not.toContain('Subscriptions')
+    models = []
+    await click('Refresh')
+    expect(container.textContent).toContain('No models available')
+    models = [{ id: 'new-model' }]
+    await click('Refresh')
+    expect(container.textContent).toContain('new-model')
+    await click('Token usage')
+    expect(
+      calls.filter(({ path }) => path.startsWith('/token-usage?')),
+    ).toHaveLength(2)
+    expect(container.textContent).toContain(
+      'Showing usage for this API key only',
+    )
+  })
+
+  test('supports anonymous gateways, retries and Chinese dark mode', async () => {
+    allowAnonymous = true
+    offline = true
+    win.localStorage.setItem('copilot-api-lang-pref', 'zh')
+    win.localStorage.setItem('copilot-api-theme-pref', 'dark')
+    await openReport('?period=invalid')
+    expect(container.querySelector('[role=alert]')?.textContent).toContain(
+      '用量加载失败',
+    )
+    expect(win.document.documentElement.classList.contains('dark')).toBe(true)
+    offline = false
+    await click('刷新')
+    expect(container.textContent).toContain('订阅额度')
+    expect(container.textContent).not.toContain('请求记录')
+    expect(win.location.search).toBe('?period=today')
+    expect(
+      calls.every(
+        ({ path, headers }) =>
+          path.startsWith('/token-usage') && !headers.has('x-api-key'),
+      ),
+    ).toBe(true)
+  })
+})
+
 describe('WebConsoleLogin and Web Console shell', () => {
+  for (const lostAcknowledgment of [false, true]) {
+    test(`rotates the shared admin key and signs out (lost acknowledgment: ${lostAcknowledgment})`, async () => {
+      const path = '/admin/api-keys/admin-key-rotation'
+      const oldKey = 'fixture-old-admin-key'
+      const newKey = 'fixture-new-admin-YfK71Z0xmX3AaJ25QbW9'
+      let activeKey = oldKey
+      let conflict = true
+      const writes: Array<{ currentKey: string; newKey: string }> = []
+      const probes: string[] = []
+      setStoredAdminKey(oldKey, true)
+      globalThis.fetch = mock(
+        (input: string | URL | Request, init?: RequestInit) => {
+          const url = requestUrl(input)
+          const key = new Headers(init?.headers).get('x-api-key')
+          if (url === path && init?.method !== 'POST') probes.push(key ?? '')
+          if (key !== activeKey)
+            return Promise.resolve(new Response(null, { status: 401 }))
+          if (url === path) {
+            expect(init?.cache).toBe('no-store')
+            expect(init?.redirect).toBe('error')
+            if (init?.method !== 'POST') {
+              return Promise.resolve(new Response(null, { status: 204 }))
+            }
+            const body = JSON.parse(
+              typeof init.body === 'string' ? init.body : '',
+            ) as {
+              currentKey: string
+              newKey: string
+            }
+            writes.push(body)
+            if (body.currentKey !== oldKey)
+              return Promise.resolve(
+                jsonResponse({ error: { type: 'incorrect_current_key' } }, 403),
+              )
+            if (conflict) {
+              conflict = false
+              return Promise.resolve(
+                jsonResponse({ error: { type: 'config_conflict' } }, 409),
+              )
+            }
+            activeKey = body.newKey
+            return lostAcknowledgment ?
+                Promise.reject(
+                  new Error('simulated connection loss after commit'),
+                )
+              : Promise.resolve(new Response(null, { status: 204 }))
+          }
+          if (url === '/admin/status') {
+            return Promise.resolve(
+              jsonResponse({
+                ok: true,
+                running: true,
+                port: 4141,
+                networkExposed: false,
+                auth: { enabled: false },
+              }),
+            )
+          }
+          if (url === '/admin/auth/status')
+            return Promise.resolve(
+              jsonResponse({
+                success: true,
+                mode: 'provider',
+                providers: ['deepseek'],
+              }),
+            )
+          if (url === '/admin/models')
+            return Promise.resolve(jsonResponse({ data: [] }))
+          if (url === '/admin/providers')
+            return Promise.resolve(
+              jsonResponse({ configPath: 'config.json', providers: [] }),
+            )
+          if (url === '/admin/api-keys')
+            return Promise.resolve(jsonResponse([]))
+          return Promise.resolve(jsonResponse({}, 404))
+        },
+      ) as unknown as typeof fetch
+
+      await act(async () => {
+        root.render(
+          createElement(ThemeProvider, {
+            children: createElement(LanguageProvider, {
+              children: createElement(App),
+            }),
+          }),
+        )
+      })
+      await flush()
+      const settings = container.querySelector<HTMLButtonElement>(
+        'button[title="Settings"]',
+      )
+      expect(settings).not.toBeNull()
+      await act(async () => settings!.click())
+      for (
+        let i = 0;
+        !container.querySelector('[role="dialog"]') && i < 20;
+        i++
+      )
+        await flush()
+      const dialog = container.querySelector('[role="dialog"]')!
+      expect(dialog.textContent).toContain('at least 12 distinct characters')
+      const inputs = [...dialog.querySelectorAll<HTMLInputElement>('input')]
+      expect(inputs.map((input) => [input.type, input.value])).toEqual([
+        ['password', ''],
+        ['password', ''],
+        ['password', ''],
+      ])
+      const [current, replacement, confirmation] = inputs
+      const form = dialog.querySelector('form')!
+      const submit = async () => {
+        await act(async () => {
+          form.dispatchEvent(
+            new Event('submit', { bubbles: true, cancelable: true }),
+          )
+        })
+        await flush()
+      }
+
+      await act(async () => {
+        setInputValue(current, 'incorrect')
+        setInputValue(replacement, newKey)
+        setInputValue(confirmation, 'mismatch')
+      })
+      await submit()
+      expect(writes).toEqual([])
+      expect(dialog.querySelector('[role="alert"]')?.textContent).toContain(
+        'do not match',
+      )
+
+      await act(async () => setInputValue(confirmation, newKey))
+      await submit()
+      expect(dialog.querySelector('[role="alert"]')?.textContent).toContain(
+        'incorrect',
+      )
+      expect(getStoredAdminKey()).toBe(oldKey)
+
+      await act(async () => setInputValue(current, oldKey))
+      await submit()
+      expect(dialog.querySelector('[role="alert"]')?.textContent).toContain(
+        'Configuration changed',
+      )
+      expect(activeKey).toBe(oldKey)
+      expect(getStoredAdminKey()).toBe(oldKey)
+
+      await submit()
+      expect(writes).toEqual([
+        { currentKey: 'incorrect', newKey },
+        { currentKey: oldKey, newKey },
+        { currentKey: oldKey, newKey },
+      ])
+      expect(probes).toEqual(lostAcknowledgment ? [oldKey, newKey] : [oldKey])
+      expect(
+        window.sessionStorage.getItem('copilot-api.console.admin-key'),
+      ).toBeNull()
+      expect(
+        window.localStorage.getItem('copilot-api.console.admin-key'),
+      ).toBeNull()
+      expect(container.textContent).toContain('Sign in with your new key')
+      expect(container.textContent).not.toContain('config.json')
+      expect(container.textContent).not.toContain(newKey)
+
+      const login = container.querySelector<HTMLInputElement>(
+        '#web-console-admin-key',
+      )!
+      expect(login.value).toBe('')
+      expect(login.placeholder).not.toContain('config.json')
+      await act(async () => {
+        setInputValue(login, newKey)
+        login.form?.dispatchEvent(
+          new Event('submit', { bubbles: true, cancelable: true }),
+        )
+      })
+      await flush()
+      expect(getStoredAdminKey()).toBe(newKey)
+      expect(container.querySelector('[role="tablist"]')).not.toBeNull()
+    })
+  }
+
   test('validates empty key, handles 401, toggles theme/language, and signs in with valid Admin Key', async () => {
     const onAuthenticated = mock(() => {})
     globalThis.fetch = mock(
@@ -104,18 +615,30 @@ describe('WebConsoleLogin and Web Console shell', () => {
     })
     await flush()
 
-    // Toggle theme and language controls on login page.
+    expect(container.textContent).toContain('PostgreSQL')
+    expect(container.textContent).toContain('/data/config.json')
+
+    expect(
+      container.querySelector('a[href="/console/usage"]')?.textContent,
+    ).toBe('View usage only')
+    // Toggle theme and switch language via dropdown on login page.
     const topButtons = Array.from(container.querySelectorAll('button'))
     const themeBtn = topButtons.find((btn) =>
       /Dark|Light|深色|浅色/i.test(btn.textContent ?? ''),
     )
-    const langBtn = topButtons.find(
-      (btn) => btn.textContent === '中文' || btn.textContent === 'English',
-    )
+    const langSelect = findLanguageSelect()
+    expect(langSelect).toBeDefined()
+    expect([...langSelect!.options].map((option) => option.value)).toEqual([
+      'auto',
+      'en',
+      'zh',
+    ])
     await act(async () => {
       themeBtn?.click()
-      langBtn?.click()
+      setSelectValue(langSelect!, 'zh')
     })
+    expect(container.textContent).toContain('集群当前的管理员密钥')
+    expect(container.textContent).toContain('/data/config.json')
 
     const form = container.querySelector('form')!
     const input = container.querySelector<HTMLInputElement>(
@@ -181,7 +704,7 @@ describe('WebConsoleLogin and Web Console shell', () => {
     )
   })
 
-  test('toggles both .dark and .light classes on root element and handles zh-CN auto locale toggle on first click', async () => {
+  test('toggles both .dark and .light classes on root element and handles zh-CN auto locale dropdown selection on first change', async () => {
     Object.defineProperty(navigator, 'language', {
       configurable: true,
       value: 'zh-CN',
@@ -199,15 +722,15 @@ describe('WebConsoleLogin and Web Console shell', () => {
     })
     await flush()
 
-    // Under zh-CN with default auto locale, UI is Chinese so the button offers "English".
-    const langBtn = Array.from(container.querySelectorAll('button')).find(
-      (btn) => btn.textContent === 'English',
-    )
-    expect(langBtn).toBeDefined()
+    // Under zh-CN with default auto locale, UI is Chinese and the dropdown starts on "auto".
+    const langSelect = findLanguageSelect()
+    expect(langSelect).toBeDefined()
+    expect(langSelect!.value).toBe('auto')
     await act(async () => {
-      langBtn!.click()
+      setSelectValue(langSelect!, 'en')
     })
     expect(container.textContent).toContain('Copilot API Web Console')
+    expect(findLanguageSelect()!.value).toBe('en')
 
     // Theme switching toggles both .dark and .light classes.
     const themeBtn = Array.from(container.querySelectorAll('button')).find(
@@ -367,7 +890,7 @@ describe('WebConsoleLogin and Web Console shell', () => {
           reloadCalled()
           return jsonResponse({ reloaded: true })
         }
-        if (url === '/admin/config/document') {
+        if (url === '/admin/config/editor') {
           if (init?.method !== 'POST') return jsonResponse(configDocument)
           if (typeof init.body !== 'string') return jsonResponse({}, 400)
           const input = JSON.parse(init.body) as AppConfigUpdate
@@ -383,7 +906,8 @@ describe('WebConsoleLogin and Web Console shell', () => {
         if (url === '/admin/providers') {
           return jsonResponse({ configPath: 'config.json', providers: [] })
         }
-        if (url === '/admin/api-keys') return jsonResponse([])
+        if (url === '/admin/api-keys/options?limit=1&name=&activeOnly=true')
+          return jsonResponse({ items: [], hasMore: false })
         if (url.startsWith('/admin/clients/models')) {
           return jsonResponse([
             {
@@ -494,14 +1018,18 @@ describe('WebConsoleLogin and Web Console shell', () => {
     const themeBtn = buttons.find((btn) =>
       /Dark|Light|深色|浅色/i.test(btn.textContent ?? ''),
     )
-    const langBtn = buttons.find(
-      (btn) => btn.textContent === '中文' || btn.textContent === 'English',
-    )
+    const langSelect = findLanguageSelect()
+    expect(langSelect).toBeDefined()
+    expect([...langSelect!.options].map((option) => option.value)).toEqual([
+      'auto',
+      'en',
+      'zh',
+    ])
     expect(reloadBtn).toBeDefined()
     await act(async () => {
       reloadBtn!.click()
       themeBtn?.click()
-      langBtn?.click()
+      setSelectValue(langSelect!, langSelect!.value === 'zh' ? 'en' : 'zh')
     })
     await flush()
     expect(reloadCalled).toHaveBeenCalledTimes(1)

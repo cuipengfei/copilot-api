@@ -80,6 +80,52 @@ describe("cacheModels", () => {
           },
           {
             ...baseModel,
+            id: "disabled-root-decision",
+            type: "decision",
+            model_picker_enabled: false,
+            policy: { state: "disabled", terms: "disabled" },
+            supported_endpoints: ["/responses"],
+            capabilities: { ...baseModel.capabilities, type: "chat" },
+          },
+          {
+            ...baseModel,
+            id: "disabled-singular-capability-decision",
+            model_picker_enabled: false,
+            policy: { state: "disabled", terms: "disabled" },
+            supported_endpoints: undefined,
+            capabilities: { ...baseModel.capabilities, type: "decision" },
+          },
+          {
+            ...baseModel,
+            id: "disabled-endpoint-decision",
+            model_picker_enabled: false,
+            policy: { state: "disabled", terms: "disabled" },
+            supported_endpoints: [
+              "/decisions",
+              "/v1/decisions",
+              "/systemone",
+              "/v1/systemone",
+            ],
+            capabilities: { ...baseModel.capabilities, type: "chat" },
+          },
+          {
+            ...baseModel,
+            id: "disabled-chat",
+            model_picker_enabled: true,
+            policy: { state: "disabled", terms: "disabled" },
+            supported_endpoints: ["/responses"],
+            capabilities: { ...baseModel.capabilities, type: "chat" },
+          },
+          {
+            ...baseModel,
+            id: "disabled-mixed-endpoint-chat",
+            model_picker_enabled: false,
+            policy: { state: "disabled", terms: "disabled" },
+            supported_endpoints: ["/responses", "/v1/decisions"],
+            capabilities: { ...baseModel.capabilities, type: "chat" },
+          },
+          {
+            ...baseModel,
             id: "gpt-4o-hidden-legacy",
             name: "Hidden Legacy Chat",
             model_picker_enabled: false,
@@ -100,6 +146,9 @@ describe("cacheModels", () => {
       "gpt-6-luna-decisions-no-endpoint",
       "decisions-alternative-endpoint",
       "decisions-missing-endpoints",
+      "disabled-root-decision",
+      "disabled-singular-capability-decision",
+      "disabled-endpoint-decision",
     ])
   })
 })

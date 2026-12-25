@@ -4,9 +4,9 @@ import type { ResponseInputItem, ResponsesPayload } from "~/lib/types/responses"
 import {
   encodeMessagesCompaction,
   MESSAGES_COMPACTION_PREFIX,
-} from "~/routes/responses/messages-translation"
-import { COMPACTION_REPLAY_PROMPT } from "~/routes/responses/messages-translation/constants"
-import { replayMessagesCompactionForResponses } from "~/routes/responses/utils"
+} from "~/protocols/messages-responses/messages-adapter"
+import { COMPACTION_REPLAY_PROMPT } from "~/protocols/messages-responses/messages-adapter/constants"
+import { replayMessagesCompactionForResponses } from "~/services/execution/responses/utils"
 
 describe("Messages compaction replay for native Responses", () => {
   const summary = "已确认用户允许读取文件。\nNext: inspect src/main.ts."

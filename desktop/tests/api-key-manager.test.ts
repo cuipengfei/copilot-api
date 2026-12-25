@@ -1,18 +1,29 @@
+import {
+  pageLocalClientKeys,
+  type ClientKeyPageQuery,
+} from '@copilot-api/core/types/api-key'
 import { afterEach, beforeEach, expect, mock, test } from 'bun:test'
 import { act, createElement, useEffect } from 'react'
 import { createTestDom } from './helpers/dom'
 import ApiKeyManager from '../src/components/ApiKeyManager'
 import { LanguageProvider, useLanguage } from '../src/contexts/LanguageContext'
-import type { LangPreference } from '../src/locales'
+import type { LangPreference } from '../shared/locales'
 import type {
   GatewayApiKeyConfig,
   ServerKeysConfig,
   ServerKeysConfigUpdate,
-} from '../src/types/ipc'
+} from '../shared/types/ipc'
 
 let dom: Awaited<ReturnType<typeof createTestDom>>
 let keys: GatewayApiKeyConfig[]
 let auth: ServerKeysConfig
+function mockPage(query: ClientKeyPageQuery) {
+  return Promise.resolve({
+    ...pageLocalClientKeys(keys, query),
+    isolateApiKeyUsage: auth.isolateApiKeyUsage,
+    exchangeRates: auth.exchangeRates,
+  })
+}
 let saveAuth: ReturnType<
   typeof mock<(update: ServerKeysConfigUpdate) => Promise<ServerKeysConfig>>
 >
@@ -43,13 +54,29 @@ beforeEach(async () => {
   })
   auth = { apiKeys: ['sk-original-secret'], adminApiKey: 'fixture-admin' }
   saveAuth = mock((update: ServerKeysConfigUpdate) => {
-    auth = { ...auth, ...update, adminApiKey: auth.adminApiKey }
+    const { exchangeRates, ...rest } = update
+    const next: ServerKeysConfig = {
+      ...auth,
+      ...rest,
+      adminApiKey: auth.adminApiKey,
+    }
+    if (exchangeRates === null) {
+      delete next.exchangeRates
+    } else if (exchangeRates !== undefined) {
+      next.exchangeRates = exchangeRates
+    }
+    auth = next
     return Promise.resolve(auth)
   })
   Object.defineProperty(dom.win, 'electronAPI', {
     configurable: true,
     value: {
-      getManagedApiKeys: () => Promise.resolve(keys),
+      getManagedApiKeys: () =>
+        Promise.reject(new Error('Must not fetch all keys')),
+      getManagedApiKeyPage: mockPage,
+      getManagedApiKey: (id: string) =>
+        Promise.resolve(keys.find((key) => key.id === id)!),
+
       getServerKeys: () => Promise.resolve(auth),
       saveServerKeys: saveAuth,
       getApiKeyQuotaUsage: () =>
@@ -174,9 +201,9 @@ test('keeps an editable draft after a save or refresh failure', async () => {
   expect(dom.container.querySelector('[role="alert"]')?.textContent).toContain(
     'refresh failed',
   )
-  expect(dom.container.querySelector('form')).not.toBeNull()
+  expect(dom.container.querySelector('form[aria-label="Edit"]')).not.toBeNull()
   await click('Cancel')
-  expect(dom.container.querySelector('form')).toBeNull()
+  expect(dom.container.querySelector('form[aria-label="Edit"]')).toBeNull()
 })
 
 test('edits model restrictions, expiration, enablement and quota fields', async () => {
@@ -196,7 +223,7 @@ test('edits model restrictions, expiration, enablement and quota fields', async 
   )
   if (!checkbox) throw new Error('Missing enabled checkbox')
   const select = dom.container.querySelector<HTMLSelectElement>(
-    '[aria-label="Spending limit (USD)"]',
+    '[aria-label="Spending limit"]',
   )
   if (!select) throw new Error('Missing quota period')
   await act(async () => {
@@ -204,7 +231,7 @@ test('edits model restrictions, expiration, enablement and quota fields', async 
     select.value = 'day'
     select.dispatchEvent(new Event('change', { bubbles: true }))
   })
-  await type('Amount (USD)', '0.125')
+  await type('Amount', '0.125')
   await click('Save key')
   expect(save.mock.calls[0]?.[0]).toMatchObject({
     id: 'stable',
@@ -294,7 +321,7 @@ test('handles copy failure, cancelled deletion and deletion failure', async () =
   )
 })
 test('reports a key loading failure without displaying a secret', async () => {
-  window.electronAPI.getManagedApiKeys = () =>
+  window.electronAPI.getManagedApiKeyPage = () =>
     Promise.reject(new Error('disk error'))
   window.electronAPI.getApiKeyQuotaUsage = () =>
     Promise.reject(new Error('offline'))
@@ -323,6 +350,26 @@ test('defaults to shared history and saves only the usage isolation switch', asy
   expect(save).not.toHaveBeenCalled()
 })
 
+test('locks usage isolation on in cluster mode without saving settings', async () => {
+  window.electronAPI.getManagedApiKeyPage = async (query) => ({
+    ...(await mockPage(query)),
+    isolateApiKeyUsage: true,
+    usageIsolationLocked: true,
+  })
+  await render('en')
+  const toggle =
+    dom.container.querySelector<HTMLInputElement>('[role="switch"]')!
+  expect(toggle.checked).toBe(true)
+  expect(toggle.disabled).toBe(true)
+  expect(dom.container.textContent).toContain('Required in cluster mode')
+  await act(async () => toggle.click())
+  expect(saveAuth).not.toHaveBeenCalled()
+  await render('zh')
+  expect(dom.container.textContent).toContain('集群模式下必须启用')
+  expect(toggle.checked).toBe(true)
+  expect(toggle.disabled).toBe(true)
+})
+
 test('loads persisted isolation and preserves it on a save failure', async () => {
   auth.isolateApiKeyUsage = true
   saveAuth.mockRejectedValueOnce(new Error('refresh failed'))
@@ -339,8 +386,8 @@ test('loads persisted isolation and preserves it on a save failure', async () =>
 })
 
 test('does not refetch API keys when switching language', async () => {
-  const getManagedApiKeys = mock(() => Promise.resolve(keys))
-  window.electronAPI.getManagedApiKeys = getManagedApiKeys
+  const getManagedApiKeys = mock(mockPage)
+  window.electronAPI.getManagedApiKeyPage = getManagedApiKeys
   await render('en')
   expect(getManagedApiKeys).toHaveBeenCalledTimes(1)
   await render('zh')
@@ -401,4 +448,319 @@ test('displays, edits, validates, and clears API key rate limits', async () => {
   await click('Save key')
   expect(save).toHaveBeenCalledTimes(2)
   expect(save.mock.calls[1]?.[0].rateLimit).toBeUndefined()
+})
+
+test('supports CNY, EUR, JPY and custom currency spending limits and symbols', async () => {
+  auth.exchangeRates = { GBP: 0.79 }
+  keys = [
+    {
+      id: 'cny-key',
+      key: 'sk-cny-secret',
+      name: 'CNY Team',
+      quota: { period: 'month', amount: 100, currency: 'CNY' },
+    },
+    {
+      id: 'eur-key',
+      key: 'sk-eur-secret',
+      name: 'EUR Team',
+      quota: { period: 'month', amount: 50, currency: 'EUR' },
+    },
+    {
+      id: 'jpy-key',
+      key: 'sk-jpy-secret',
+      name: 'JPY Team',
+      quota: { period: 'month', amount: 5000, currency: 'JPY' },
+    },
+  ]
+  window.electronAPI.getApiKeyQuotaUsage = () =>
+    Promise.resolve([
+      {
+        id: 'cny-key',
+        currency: 'CNY',
+        usedAmount: 25,
+        remainingAmount: 75,
+        resetsAt: null,
+      },
+      {
+        id: 'eur-key',
+        currency: 'EUR',
+        usedAmount: 10,
+        remainingAmount: 40,
+        resetsAt: null,
+      },
+      {
+        id: 'jpy-key',
+        currency: 'JPY',
+        usedAmount: 1000,
+        remainingAmount: 4000,
+        resetsAt: null,
+      },
+    ])
+
+  await render('en')
+  expect(dom.container.textContent).toContain('¥25.000000 / ¥100.000000')
+  expect(dom.container.textContent).toContain('€10.000000 / €50.000000')
+  expect(dom.container.textContent).toContain('JP¥1000.000000 / JP¥5000.000000')
+
+  await click('Edit')
+  const currencySelect = dom.container.querySelector<HTMLSelectElement>(
+    '[aria-label="Currency"]',
+  )!
+  expect(currencySelect.value).toBe('CNY')
+  expect([...currencySelect.options].map((option) => option.value)).toEqual([
+    'USD',
+    'CNY',
+    'EUR',
+    'JPY',
+    'GBP',
+  ])
+  await act(async () => {
+    currencySelect.value = 'GBP'
+    currencySelect.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  await type('Amount', '200')
+  await click('Save key')
+  expect(save).toHaveBeenCalledTimes(1)
+  expect(save.mock.calls[0]?.[0].quota).toEqual({
+    period: 'month',
+    amount: 200,
+    currency: 'GBP',
+  })
+
+  await click('Edit')
+  const nextCurrencySelect = dom.container.querySelector<HTMLSelectElement>(
+    '[aria-label="Currency"]',
+  )!
+  await act(async () => {
+    nextCurrencySelect.value = 'USD'
+    nextCurrencySelect.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  // Stale CNY usage response still present when switching limit back to USD:
+  // limit renders in USD ($200.000000) while usage keeps its own reported currency (¥25.000000).
+  await click('Save key')
+  expect(save.mock.calls[1]?.[0].quota).toEqual({
+    period: 'month',
+    amount: 200,
+  })
+  expect(dom.container.textContent).toContain('¥25.000000 / $200.000000')
+})
+
+test('edits built-ins, adds/removes custom currencies, validates, and resets in ExchangeRatesModal', async () => {
+  auth.exchangeRates = { CNY: 7.1, HKD: 7.8 }
+  keys = [
+    {
+      id: 'hkd-key',
+      key: 'sk-hkd-secret',
+      name: 'HKD Team',
+      quota: { period: 'month', amount: 100, currency: 'HKD' },
+    },
+  ]
+  await render('en')
+  expect(dom.container.querySelector('[role="dialog"]')).toBeNull()
+
+  await click('Exchange rates')
+  const dialog = () => dom.container.querySelector('[role="dialog"]')
+  expect(dialog()).not.toBeNull()
+  expect(
+    dialog()?.querySelector<HTMLInputElement>('[aria-label="CNY / USD"]')
+      ?.value,
+  ).toBe('7.1')
+  expect(
+    dialog()?.querySelector<HTMLInputElement>('[aria-label="EUR / USD"]')
+      ?.placeholder,
+  ).toBe('0.92')
+  expect(
+    dialog()?.querySelector<HTMLInputElement>('[aria-label="JPY / USD"]')
+      ?.placeholder,
+  ).toBe('150')
+  // HKD is in use by an API key, so its Delete button is disabled.
+  expect(
+    dialog()?.querySelector<HTMLButtonElement>(
+      'button[aria-label="Delete HKD"]',
+    )?.disabled,
+  ).toBe(true)
+
+  // Validate custom currency code & duplicates & bounds.
+  await type('Currency code', 'USD')
+  await type('Exchange rate', '1')
+  await click('Add')
+  expect(dialog()?.querySelector('[role="alert"]')?.textContent).toContain(
+    '3-letter ISO',
+  )
+
+  await type('Currency code', 'EUR')
+  await type('Exchange rate', '0.9')
+  await click('Add')
+  expect(dialog()?.querySelector('[role="alert"]')?.textContent).toContain(
+    'already in the list',
+  )
+
+  await type('Currency code', 'GBP')
+  await type('Exchange rate', '0')
+  await click('Add')
+  expect(dialog()?.querySelector('[role="alert"]')?.textContent).toContain(
+    '0.01 and 100000',
+  )
+
+  // Add valid custom currency GBP via Enter key and edit an existing custom row.
+  await type('Currency code', 'GBP')
+  await type('Exchange rate', '0.79')
+  const rateField = dialog()?.querySelector<HTMLInputElement>(
+    '[aria-label="Exchange rate"]',
+  )
+  expect(rateField).not.toBeNull()
+  await act(async () => {
+    rateField?.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }),
+    )
+  })
+  expect(
+    dialog()?.querySelector<HTMLInputElement>('[aria-label="GBP / USD"]')
+      ?.value,
+  ).toBe('0.79')
+  await type('HKD / USD', '7.82')
+
+  await type('CNY / USD', '0')
+  await click('Save')
+  expect(saveAuth).not.toHaveBeenCalled()
+  expect(dialog()?.querySelector('[role="alert"]')?.textContent).toContain(
+    '0.01 and 100000',
+  )
+
+  saveAuth.mockRejectedValueOnce(new Error('reload failed'))
+  await type('CNY / USD', '7.3')
+  await click('Save')
+  expect(dialog()?.querySelector('[role="alert"]')?.textContent).toContain(
+    'reload failed',
+  )
+  expect(dialog()).not.toBeNull()
+  // Draft stays editable (GBP is preserved) after a save failure.
+  expect(
+    dialog()?.querySelector<HTMLInputElement>('[aria-label="GBP / USD"]')
+      ?.value,
+  ).toBe('0.79')
+
+  await type('CNY / USD', '7.25')
+  await type('EUR / USD', '0.9')
+  // Typing a pending custom currency without clicking Add includes it on Save.
+  await type('Currency code', 'SGD')
+  await type('Exchange rate', '1.34')
+  await click('Save')
+  expect(saveAuth).toHaveBeenCalledWith({
+    exchangeRates: { CNY: 7.25, EUR: 0.9, GBP: 0.79, HKD: 7.82, SGD: 1.34 },
+  })
+  expect(dialog()).toBeNull()
+
+  // Reopen, remove unused GBP & SGD and reset CNY/EUR defaults.
+  await click('Exchange rates')
+  await clickLabel('Delete GBP')
+  await clickLabel('Delete SGD')
+  await clickLabel('Reset CNY')
+  await clickLabel('Reset EUR')
+  await click('Save')
+  expect(saveAuth).toHaveBeenLastCalledWith({
+    exchangeRates: { HKD: 7.82 },
+  })
+  expect(dialog()).toBeNull()
+
+  // Reopen and close via Escape.
+  await click('Exchange rates')
+  expect(dialog()).not.toBeNull()
+  await act(async () => {
+    document.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+    )
+  })
+  expect(dialog()).toBeNull()
+})
+
+test('paginates by name, polls only visible IDs, and loads a secret only for editing', async () => {
+  keys = Array.from({ length: 21 }, (_, index) => ({
+    id: String(index + 1).padStart(2, '0'),
+    name: 'Team ' + String(index + 1).padStart(2, '0'),
+    key: 'sk-fixture-' + String(index + 1),
+  }))
+  const load = mock(mockPage)
+  const quota = mock((_ids?: string[]) => Promise.resolve([]))
+  const loadItem = mock((id: string) =>
+    Promise.resolve(keys.find((key) => key.id === id)!),
+  )
+  window.electronAPI.getManagedApiKeyPage = load
+  window.electronAPI.getApiKeyQuotaUsage = quota
+  window.electronAPI.getManagedApiKey = loadItem
+  remove.mockImplementation(async (id) => {
+    keys = keys.filter((key) => key.id !== id)
+    return []
+  })
+  await render('en')
+  expect(load).toHaveBeenLastCalledWith({ page: 1, pageSize: 20, name: '' })
+  expect(dom.container.textContent).toContain('Page 1 of 2 · 21 keys')
+  expect(dom.container.textContent).not.toContain('Team 21')
+  expect(quota).toHaveBeenLastCalledWith(keys.slice(0, 20).map((key) => key.id))
+  expect(loadItem).not.toHaveBeenCalled()
+  await click('Next')
+  expect(dom.container.textContent).toContain('Team 21')
+  expect(quota).toHaveBeenLastCalledWith(['21'])
+  await click('Edit')
+  expect(loadItem).toHaveBeenLastCalledWith('21')
+  expect(
+    dom.container.querySelector<HTMLInputElement>('[aria-label="Key"]')?.value,
+  ).toBe('sk-fixture-21')
+  await click('Cancel')
+  await click('Delete')
+  expect(dom.container.textContent).toContain('Page 1 of 1 · 20 keys')
+  await type('Search by name', 'tEaM 02')
+  await click('Search')
+  expect(load).toHaveBeenLastCalledWith({
+    page: 1,
+    pageSize: 20,
+    name: 'tEaM 02',
+  })
+  expect(dom.container.textContent).toContain('Team 02')
+  expect(dom.container.textContent).not.toContain('Team 03')
+  await type('Search by name', 'sk-fixture')
+  await click('Search')
+  expect(dom.container.textContent).toContain('No matching API keys.')
+  const pageSize = dom.container.querySelector<HTMLSelectElement>(
+    '[aria-label="Per page"]',
+  )!
+  await act(async () => {
+    pageSize.value = '50'
+    pageSize.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  expect(load).toHaveBeenLastCalledWith({
+    page: 1,
+    pageSize: 50,
+    name: 'sk-fixture',
+  })
+})
+
+test('ignores late page data after a replacement search', async () => {
+  const stale = Promise.withResolvers<Awaited<ReturnType<typeof mockPage>>>()
+  const staleValue = await mockPage({ page: 1, pageSize: 20, name: '' })
+  window.electronAPI.getManagedApiKeyPage = (query) =>
+    query.name === '' ? stale.promise : mockPage(query)
+  await render('en')
+  expect(dom.container.textContent).toContain('Loading API keys')
+  await type('Search by name', 'missing')
+  await click('Search')
+  expect(dom.container.textContent).toContain('No matching API keys.')
+  await act(async () => stale.resolve(staleValue))
+  expect(dom.container.textContent).toContain('No matching API keys.')
+  expect(dom.container.textContent).not.toContain('Alice')
+})
+
+test('retries the unchanged search after a page load error', async () => {
+  const load = mock(mockPage)
+  load.mockRejectedValueOnce(new Error('offline'))
+  window.electronAPI.getManagedApiKeyPage = load
+  await render('en')
+  expect(dom.container.querySelector('[role="alert"]')?.textContent).toContain(
+    'Could not load API keys',
+  )
+  await click('Search')
+  expect(load).toHaveBeenCalledTimes(2)
+  expect(load).toHaveBeenLastCalledWith({ page: 1, pageSize: 20, name: '' })
+  expect(dom.container.querySelector('[role="alert"]')).toBeNull()
+  expect(dom.container.textContent).toContain('Alice')
 })

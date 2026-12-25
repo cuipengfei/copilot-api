@@ -1,4 +1,10 @@
-import { requestContext, generateTraceId } from "~/lib/http/request-context"
+import { debugExecution } from "~/lib/logger"
+import { currentAttempt } from "~/lib/http/attempt"
+import {
+  requestContext,
+  generateTraceId,
+  type RequestContext,
+} from "~/lib/http/request-context"
 import {
   GITHUB_COPILOT_PROVIDER,
   getRequestCopilotRuntime,
@@ -15,7 +21,11 @@ import type {
 
 import { EventBus } from "../plugins/event-bus"
 import type { GatewayApiKeyConfig } from "@copilot-api/core/types/api-key"
-import { toUsdCostNanos } from "@copilot-api/core/currency"
+import { getExchangeRates } from "@copilot-api/runtime/config"
+import {
+  toUsdCostNanos,
+  type ExchangeRatesConfig,
+} from "@copilot-api/core/currency"
 import {
   resolveTokenUsageCost,
   xaiUsdTicksToCost,
@@ -81,6 +91,10 @@ export interface TokenUsageEventInput extends UsageTokens {
   sessionId?: string | null
   source: TokenUsageSource
   traceId?: string | null
+  exchangeRates?: ExchangeRatesConfig
+  pluginRequest?: RequestContext["pluginRequest"]
+  requestTiming?: RequestContext["requestTiming"]
+  userAgent?: string
 }
 
 interface TokenUsageRecorderOptions {
@@ -96,6 +110,7 @@ interface TokenUsageRecorderOptions {
   sessionId?: string | null
   source: TokenUsageSource
   traceId?: string | null
+  upstreamCredential?: string | null
 }
 
 type CopilotTokenUsageRecorderOptions = Omit<
@@ -205,6 +220,7 @@ function resolveUpstreamCredential(
     TokenUsageEventInput,
     "source" | "providerName" | "upstreamCredential"
   >,
+  context: RequestContext | undefined = requestContext.getStore(),
 ): string | undefined {
   if (input.upstreamCredential !== undefined)
     return input.upstreamCredential ?? undefined
@@ -212,9 +228,7 @@ function resolveUpstreamCredential(
     input.source === "copilot" ?
       GITHUB_COPILOT_PROVIDER
     : input.providerName?.trim()
-  return provider ?
-      requestContext.getStore()?.upstreamCredentials?.get(provider)
-    : undefined
+  return provider ? context?.upstreamCredentials?.get(provider) : undefined
 }
 
 function toPersistedEvent(
@@ -230,13 +244,22 @@ function toPersistedEvent(
     return null
   }
 
-  const timing = requestContext.getStore()?.requestTiming
+  const timing = input.requestTiming ?? requestContext.getStore()?.requestTiming
   const apiKey = input.apiKey ?? requestContext.getStore()?.apiKey
   return {
+    ...(process.env.COPILOT_API_POSTGRES_URL !== undefined ?
+      { usage_event_id: crypto.randomUUID() }
+    : {}),
     api_key_id: apiKey?.id ?? null,
     api_key_name: apiKey?.name ?? null,
     api_key_cost_nanos:
-      cost ? toUsdCostNanos(cost.currency, cost.total_cost_nanos) : null,
+      cost ?
+        toUsdCostNanos(
+          cost.currency,
+          cost.total_cost_nanos,
+          input.exchangeRates ?? getExchangeRates(),
+        )
+      : null,
     request_id: timing?.id ?? null,
     first_token_ms: timing?.firstTokenMs ?? null,
     duration_ms: timing?.durationMs ?? null,
@@ -271,10 +294,11 @@ function toPersistedEvent(
     total_cost_nanos: cost?.total_cost_nanos ?? null,
     total_tokens: resolveTotalTokens(input),
     trace_id: resolveTraceId(input.traceId),
-    user_agent: (requestContext.getStore()?.userAgent ?? "").slice(
-      0,
-      USER_AGENT_MAX_LENGTH,
-    ),
+    user_agent: (
+      input.userAgent
+      ?? requestContext.getStore()?.userAgent
+      ?? ""
+    ).slice(0, USER_AGENT_MAX_LENGTH),
     user_id: resolveUserId(input),
     upstream_request_id: input.upstreamRequestId?.trim() || null,
   }
@@ -301,8 +325,21 @@ export function recordTokenUsageEvent(input: TokenUsageEventInput): void {
     context.apiKeyUsageIds.add(usageId)
   }
   context?.rateLimitLease?.settleTokens(event.total_tokens)
-  const observer = context?.pluginRequest
-  const timing = context?.requestTiming
+  debugExecution("execution.usage", {
+    traceId: event.trace_id,
+    requestId: event.request_id,
+    attempt: currentAttempt.getStore()?.number,
+    endpoint: event.endpoint,
+    provider: event.provider_name ?? event.source,
+    model: event.model,
+    inputTokens: event.input_tokens,
+    outputTokens: event.output_tokens,
+    cacheReadTokens: event.cache_read_input_tokens,
+    cacheWriteTokens: event.cache_creation_input_tokens,
+    tokens: event.total_tokens,
+  })
+  const observer = input.pluginRequest ?? context?.pluginRequest
+  const timing = input.requestTiming ?? context?.requestTiming
   if (timing) timing.hasUsage = true
   observer?.setSessionId(event.session_id)
   observer?.recordUsage(event)
@@ -312,22 +349,38 @@ export function recordTokenUsageEvent(input: TokenUsageEventInput): void {
   })
 }
 
+export type UsageRecorder = (
+  usage: UsageTokens,
+  copilotUsage?: CopilotUsageTokens | null,
+  codexPlanType?: string,
+) => void
+
+// One recorder belongs to one upstream call. Separate calls (including tool
+// work and safeguards) settle independently even when they share a trace.
 export function createTokenUsageRecorder(
   options: TokenUsageRecorderOptions,
-): (usage: UsageTokens, copilotUsage?: CopilotUsageTokens | null) => void {
+): UsageRecorder {
   const store = requestContext.getStore()
-  const traceId = options.traceId ?? store?.traceId
+  const traceId = resolveTraceId(options.traceId)
   const apiKey = store?.apiKey
-  const rootSessionId = store?.rootSessionId
+  const rootSessionId = store?.rootSessionId ?? null
   const sessionId = resolveTokenUsageSessionId(
     options.sessionId,
     options.fallbackSessionId,
   )
+  const exchangeRates = getExchangeRates()
+  const pluginRequest = store?.pluginRequest
+  const requestTiming = store?.requestTiming
+  const userAgent = store?.userAgent ?? ""
   const upstreamCredential = resolveUpstreamCredential(options)
 
-  store?.pluginRequest?.setSessionId(sessionId)
-  return (usage, copilotUsage) => {
+  pluginRequest?.setSessionId(sessionId)
+  let settled = false
+  return (usage, copilotUsage, codexPlanType) => {
+    if (settled) return
+    settled = true
     recordTokenUsageEvent({
+      codexPlanType,
       ...usage,
       ...options,
       copilotUsage,
@@ -335,14 +388,23 @@ export function createTokenUsageRecorder(
       rootSessionId,
       sessionId,
       traceId,
-      upstreamCredential,
+      exchangeRates,
+      pluginRequest,
+      requestTiming,
+      userAgent,
+      upstreamCredential:
+        options.upstreamCredential !== undefined ?
+          options.upstreamCredential
+        : (resolveUpstreamCredential(options)
+          ?? resolveUpstreamCredential(options, store)
+          ?? upstreamCredential),
     })
   }
 }
 
 export function createCopilotTokenUsageRecorder(
   options: CopilotTokenUsageRecorderOptions,
-): (usage: UsageTokens, copilotUsage?: CopilotUsageTokens | null) => void {
+): UsageRecorder {
   return createTokenUsageRecorder({
     ...options,
     source: "copilot",
@@ -351,7 +413,7 @@ export function createCopilotTokenUsageRecorder(
 
 export function createProviderTokenUsageRecorder(
   options: ProviderTokenUsageRecorderOptions,
-): (usage: UsageTokens, copilotUsage?: CopilotUsageTokens | null) => void {
+): UsageRecorder {
   return createTokenUsageRecorder({
     ...options,
     source: "provider",
@@ -426,6 +488,8 @@ export function normalizeOpenAIUsage(
 export function normalizeResponsesUsage(
   usage:
     | {
+        cached_tokens?: number
+        cache_write_tokens?: number
         cost?: number
         cost_in_usd_ticks?: number
         input_tokens?: number
@@ -440,10 +504,11 @@ export function normalizeResponsesUsage(
     | undefined,
 ): UsageTokens {
   const cachedTokens = normalizeToken(
-    usage?.input_tokens_details?.cached_tokens,
+    usage?.input_tokens_details?.cached_tokens ?? usage?.cached_tokens,
   )
   const cacheWriteTokens = normalizeToken(
-    usage?.input_tokens_details?.cache_write_tokens,
+    usage?.input_tokens_details?.cache_write_tokens
+      ?? usage?.cache_write_tokens,
   )
   const inputTokens = normalizeToken(usage?.input_tokens)
   return {

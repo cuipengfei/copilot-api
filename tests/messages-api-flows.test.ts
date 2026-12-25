@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test"
 import { Hono } from "hono"
 import { SSEStreamingApi } from "hono/streaming"
 import { z } from "zod"
+import { createFallbackModel } from "~/lib/catalog/provider-model"
 import { HTTPError } from "~/lib/http/error"
 import { requestContext, type RequestTiming } from "~/lib/http/request-context"
 
@@ -35,6 +36,14 @@ import { closeUsageStore, getTokenUsageEventsPage } from "~/lib/token-usage"
 import { traceIdMiddleware } from "~/lib/http/trace"
 
 import { modelsDevCatalogFixture } from "@copilot-api/runtime/testing/models-dev-catalog"
+import {
+  handleWithChatCompletions,
+  handleWithMessagesApi,
+  handleWithResponsesApi,
+  messagesApiFlowDependencies,
+} from "~/routes/messages/api-flows"
+import { tokenUsageRoute } from "~/routes/token-usage/route"
+import { responsesUtilsDependencies } from "~/services/execution/responses/utils"
 
 import { createResponsesResult } from "./fixtures/responses"
 
@@ -93,16 +102,6 @@ const createResponses = mock(
   },
 )
 
-const {
-  handleWithChatCompletions,
-  handleWithMessagesApi,
-  handleWithResponsesApi,
-  messagesApiFlowDependencies,
-} = await import("../src/routes/messages/api-flows")
-const { responsesUtilsDependencies } =
-  await import("../src/routes/responses/utils")
-const { tokenUsageRoute } = await import("../src/routes/token-usage/route")
-
 const defaultMessagesApiFlowDependencies = { ...messagesApiFlowDependencies }
 const defaultResponsesUtilsDependencies = { ...responsesUtilsDependencies }
 
@@ -150,6 +149,75 @@ afterEach(async () => {
   Reflect.deleteProperty(process.env, DB_PATH_ENV)
   Object.assign(messagesApiFlowDependencies, defaultMessagesApiFlowDependencies)
   Object.assign(responsesUtilsDependencies, defaultResponsesUtilsDependencies)
+})
+
+const updatesBeta = "thinking-display-updates-2026-08-18"
+
+test.each([
+  {
+    beta: `unknown, ${updatesBeta} ,other`,
+    display: "updates",
+    expected: "updates",
+  },
+  { beta: undefined, display: "updates", expected: "summarized" },
+  { beta: `${updatesBeta}-other`, display: "updates", expected: "summarized" },
+  { beta: updatesBeta, display: "omitted", expected: "summarized" },
+  { beta: updatesBeta, display: undefined, expected: "summarized" },
+])(
+  "gates adaptive thinking updates on an explicit display and beta %j",
+  async ({ beta, display, expected }) => {
+    const selectedModel = createFallbackModel("claude-opus-4.8")
+    selectedModel.capabilities.supports.adaptive_thinking = true
+    await handleWithMessagesApi(
+      createContext(),
+      {
+        model: selectedModel.id,
+        max_tokens: 128,
+        messages: [{ role: "user", content: "hello" }],
+        thinking: display ? { type: "adaptive", display } : undefined,
+      },
+      {
+        logger,
+        selectedModel,
+        requestId: "thinking-updates",
+        anthropicBetaHeader: beta,
+      },
+    )
+    expect(createMessages.mock.calls[0][0].thinking).toEqual({
+      type: "adaptive",
+      display: expected,
+    })
+  },
+)
+
+test("Messages flow passes the inbound anthropic-version to the Copilot request", async () => {
+  const app = new Hono()
+  app.post("/", (c) =>
+    handleWithMessagesApi(
+      c,
+      {
+        model: "claude-sonnet-5",
+        max_tokens: 16,
+        messages: [{ role: "user", content: "hello" }],
+      },
+      {
+        logger,
+        requestId: "request-version-test",
+        anthropicBetaHeader: "context-management-2025-06-27",
+      },
+    ),
+  )
+
+  const response = await app.request("/", {
+    method: "POST",
+    headers: { "Anthropic-Version": "client-selected-version" },
+  })
+
+  expect(response.status).toBe(200)
+  expect(createMessages.mock.calls[0][1]).toBe("context-management-2025-06-27")
+  expect(createMessages.mock.calls[0][2]).toMatchObject({
+    anthropicVersionHeader: "client-selected-version",
+  })
 })
 
 test("messages Chat Completions flow shares the trace root cache key with dispatched subagents", async () => {

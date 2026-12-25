@@ -32,9 +32,10 @@ import {
   COMPACT_REQUEST,
 } from "@copilot-api/runtime/http/compact"
 import { getConfig, invalidateConfigCache } from "@copilot-api/runtime/config"
+import { DEFAULT_CLIENT_VERSIONS } from "@copilot-api/runtime/config/client-versions"
 import { PATHS } from "@copilot-api/runtime/storage/paths"
 import { state } from "@copilot-api/runtime/state"
-import { translateAnthropicMessagesToResponsesPayload } from "~/routes/messages/responses-translation"
+import { translateAnthropicMessagesToResponsesPayload } from "~/services/routing/translate-request"
 import { HTTPError } from "~/lib/http/error"
 import {
   buildResponsesWebSocketPoolKey,
@@ -156,15 +157,14 @@ beforeEach(() => {
   state.macMachineId = "machine-1"
   state.vsCodeDeviceId = "device-1"
   state.vsCodeSessionId = "session-1"
-  state.vsCodeVersion = "1.144.0"
+  state.vsCodeVersion = DEFAULT_CLIENT_VERSIONS.vsCode
   capturedModelCallId = undefined
   capturedTelemetryContext = undefined
   capturedTrackRequestSentRequestId = undefined
   capturedScheduleFeedbackRequestId = undefined
   capturedSchedulePostResponseRequestId = undefined
   fetchMock = createFetchMock()
-  // @ts-expect-error - Mock fetch doesn't implement all fetch properties
-  ;(globalThis as unknown as { fetch: typeof fetch }).fetch = fetchMock
+  globalThis.fetch = fetchMock as unknown as typeof fetch
 
   // Capture modelCallId using spyOn (can be restored by mock.restore())
   spyOn(telemetryModule, "trackRequestSent").mockImplementation((options) => {
@@ -205,7 +205,7 @@ afterEach(() => {
   state.vsCodeDeviceId = originalState.vsCodeDeviceId
   state.vsCodeSessionId = originalState.vsCodeSessionId
   state.vsCodeVersion = originalState.vsCodeVersion
-  ;(globalThis as unknown as { fetch: typeof fetch }).fetch = originalFetch
+  globalThis.fetch = originalFetch
 })
 
 // ── X-Initiator tests ───────────────────────────────────────────────────────
@@ -656,12 +656,12 @@ describe("Interaction headers (Wave 1/2)", () => {
   })
 
   test.each([
-    { compactType: undefined, attempts: 1 },
-    { compactType: COMPACT_AUTO_CONTINUE, attempts: 1 },
-    { compactType: COMPACT_REQUEST, attempts: 2 },
+    { compactType: undefined, attempts: 1, hinted: true },
+    { compactType: COMPACT_AUTO_CONTINUE, attempts: 1, hinted: true },
+    { compactType: COMPACT_REQUEST, attempts: 2, hinted: false },
   ])(
     "retries rejected history only for an explicit compact request %j",
-    async ({ compactType, attempts }) => {
+    async ({ compactType, attempts, hinted }) => {
       const message = "input item ID does not belong to this connection"
       for (let i = 0; i < attempts; i++) {
         fetchMock.mockImplementationOnce(() =>
@@ -690,7 +690,13 @@ describe("Interaction headers (Wave 1/2)", () => {
       expect(fetchMock).toHaveBeenCalledTimes(attempts)
       expect(error).toBeInstanceOf(HTTPError)
       expect(await (error as HTTPError).response.json()).toEqual({
-        error: { message, code: "" },
+        error: {
+          message:
+            hinted ?
+              `${message}. Copilot no longer accepts earlier items in this conversation, for example after about 30 days or an account switch. Run /compact, then retry.`
+            : message,
+          code: "",
+        },
       })
     },
   )
@@ -1251,8 +1257,8 @@ describe("createResponses websocket helpers", () => {
       Authorization: "Bearer test-token",
       "Copilot-Vision-Request": "true",
       "Editor-Device-Id": "device-1",
-      "Editor-Plugin-Version": "copilot-chat/0.78.0",
-      "Editor-Version": "vscode/1.150.0",
+      "Editor-Plugin-Version": `copilot-chat/${DEFAULT_CLIENT_VERSIONS.copilotChat}`,
+      "Editor-Version": `vscode/${DEFAULT_CLIENT_VERSIONS.vsCode}`,
       "OpenAI-Intent": "conversation-agent",
       "VScode-SessionId": "session-1",
       "VScode-MachineId": "machine-1",
@@ -1342,14 +1348,26 @@ describe("createResponses websocket helpers", () => {
     )
 
     expect(request.payload.initiator).toBe("agent")
-    expect(request.headers).toMatchObject({
+    expect(request.headers).toEqual({
       Authorization: "Bearer test-token",
+      "User-Agent": "opencode/latest/2.5.1/cli",
       "Openai-Intent": "conversation-edits",
+      "X-GitHub-Api-Version": "2026-08-01",
+      "X-Interaction-Type": "conversation-compaction",
+      "X-Interaction-Id": "interaction-1",
+      "x-opencode-session-id": "interaction-1",
+      "x-session-affinity": "interaction-1",
+      "X-Session-Id": "interaction-1",
+      "x-opencode-session": "interaction-1",
+      "x-opencode-project": "global",
+      "x-opencode-client": "cli",
     })
-    expect(request.headers["User-Agent"]).toStartWith("opencode/")
     expect(request.headers["x-initiator"]).toBeUndefined()
+    expect(request.headers["Content-Type"]).toBeUndefined()
     expect(request.headers["X-Request-Id"]).toBeUndefined()
     expect(request.headers["x-interaction-id"]).toBeUndefined()
+    expect(request.headers["x-parent-session-id"]).toBeUndefined()
+    expect(request.headers["x-opencode-parent-session-id"]).toBeUndefined()
   })
 
   test("websocket pool key separates model request and subagent context", () => {

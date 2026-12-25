@@ -1,5 +1,13 @@
-import { expect, test } from "bun:test"
-import { resolveUsdRate, toUsdCostNanos } from "@copilot-api/core/currency"
+import { expect, spyOn, test } from "bun:test"
+import { getConfig } from "@copilot-api/runtime/config"
+import { HTTPError } from "@copilot-api/runtime/http/http-error"
+import { state } from "@copilot-api/runtime/state"
+import { requestContext } from "~/lib/http/request-context"
+import * as attachments from "~/services/copilot/chat-attachments"
+import { createChatCompletions } from "~/services/copilot/create-chat-completions"
+import { createResponses } from "~/services/copilot/create-responses"
+import * as copilotRuntime from "~/services/copilot/runtime"
+
 import {
   getTokenUsagePricingCurrency,
   resolveTokenUsageCost,
@@ -8,16 +16,6 @@ import {
   normalizeOpenAIUsage,
   normalizeResponsesUsage,
 } from "~/lib/token-usage"
-
-test("uses the existing OpenCode USD rate without mixing unsupported currencies", () => {
-  expect(resolveUsdRate("USD")).toBe(1)
-  expect(toUsdCostNanos("USD", 1_234_567)).toBe(1_234_567)
-  expect(toUsdCostNanos("CNY", 6_700_000_000)).toBe(1_000_000_000)
-  expect(toUsdCostNanos("CNY", 0)).toBe(0)
-  expect(toUsdCostNanos("EUR", 100)).toBeNull()
-  expect(toUsdCostNanos("USD", NaN)).toBeNull()
-  expect(toUsdCostNanos("USD", -1)).toBeNull()
-})
 
 test("retains reported costs from JSON or final streaming usage, including explicit zero", () => {
   for (const ticks of [0, 12_345_678]) {
@@ -31,19 +29,24 @@ test("retains reported costs from JSON or final streaming usage, including expli
   }
   expect(normalizeOpenAIUsage({ cost: 0.125 }).cost).toBe(0.125)
   expect(normalizeOpenAIUsage({ cost: -1 }).cost).toBeUndefined()
-  const reported = resolveTokenUsageCost({
-    source: "provider",
-    providerName: "custom",
-    model: "model",
-    cost: 0.125,
-    input_tokens: 1_000_000,
-    pricing: { input: 99, output: 99 },
-  })
-  expect(reported).toEqual({
-    currency: "USD",
-    source: "upstream",
-    total_cost_nanos: 125_000_000,
-  })
+  for (const providerName of ["openrouter", "xai"]) {
+    for (const cost of [0, 0.125]) {
+      expect(
+        resolveTokenUsageCost({
+          source: "provider",
+          providerName,
+          model: "model",
+          cost,
+          input_tokens: 1_000_000,
+          pricing: { input: 99, output: 99 },
+        }),
+      ).toEqual({
+        currency: "USD",
+        source: "upstream",
+        total_cost_nanos: cost * 1_000_000_000,
+      })
+    }
+  }
   expect(
     resolveTokenUsageCost({
       source: "copilot",
@@ -314,8 +317,12 @@ test("settles text, search, image, Copilot and deduplicated video costs into one
 })
 
 test("rejects an unpriced dispatch before any upstream call", async () => {
-  const { requestContext, setPluginRequestActualModel } =
+  const { requestContext, prepareUpstreamAttempt } =
     await import("~/lib/http/request-context")
+  const { state } = await import("@copilot-api/runtime/state")
+  const copilotRuntime = await import("~/services/copilot/runtime")
+  const { createEmbeddings } =
+    await import("~/services/copilot/create-embeddings")
   const context = {
     apiKey: {
       id: "limited",
@@ -330,12 +337,126 @@ test("rejects an unpriced dispatch before any upstream call", async () => {
   }
   expect(() =>
     requestContext.run(context, () =>
-      setPluginRequestActualModel("no-price", "unpriced-provider"),
+      prepareUpstreamAttempt("no-price", "unpriced-provider"),
     ),
   ).toThrow("Model pricing unavailable")
-  expect(() =>
-    requestContext.run(context, () =>
-      setPluginRequestActualModel("embedding", undefined, "embeddings"),
-    ),
-  ).toThrow("Model pricing unavailable")
+  const runtime = spyOn(
+    copilotRuntime,
+    "resolveCopilotRequestRuntime",
+  ).mockResolvedValue({ ...state, copilotToken: "test-token" })
+  const upstream = spyOn(globalThis, "fetch").mockResolvedValue(
+    Response.json({}),
+  )
+  try {
+    const outcome = await requestContext
+      .run(context, () =>
+        createEmbeddings({ model: "embedding", input: ["test"] }),
+      )
+      .catch((error: unknown) => error)
+    expect(outcome).toBeInstanceOf(Error)
+    expect(outcome).toHaveProperty(
+      "message",
+      "Model pricing unavailable for this spending limit",
+    )
+    expect(upstream).not.toHaveBeenCalled()
+  } finally {
+    upstream.mockRestore()
+    runtime.mockRestore()
+  }
 })
+
+test.each(["chat_completions", "responses"] as const)(
+  "rejects a model-policy denied %s image request before preparing or uploading attachments",
+  async (endpoint) => {
+    const config = getConfig()
+    const previousChatUploads = config.useCopilotChatImageUploads
+    const previousResponsesUploads = config.useCopilotResponsesImageUploads
+    const runtime = spyOn(
+      copilotRuntime,
+      "resolveCopilotRequestRuntime",
+    ).mockResolvedValue({
+      ...state,
+      copilotToken: "test-token",
+      githubToken: "gho_fixture",
+      copilotApiUrl: "https://api.githubcopilot.com",
+    })
+    const chatAttachments = spyOn(
+      attachments,
+      "prepareCopilotChatAttachments",
+    ).mockResolvedValue(undefined)
+    const responsesAttachments = spyOn(
+      attachments,
+      "prepareCopilotResponsesAttachments",
+    ).mockResolvedValue(undefined)
+    const upstream = spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json({}),
+    )
+    const imageUrl =
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII="
+    try {
+      config.useCopilotChatImageUploads = true
+      config.useCopilotResponsesImageUploads = true
+      const outcome = await requestContext
+        .run(
+          {
+            apiKey: {
+              id: "model-limited",
+              key: "key",
+              allowedModels: ["allowed-model"],
+            },
+            traceId: `denied-image-${endpoint}`,
+            startTime: Date.now(),
+            userAgent: "test",
+            sessionAffinity: undefined,
+            parentSessionId: undefined,
+          },
+          () =>
+            endpoint === "chat_completions" ?
+              createChatCompletions({
+                model: "blocked-model",
+                messages: [
+                  {
+                    role: "user",
+                    content: [
+                      { type: "image_url", image_url: { url: imageUrl } },
+                    ],
+                  },
+                ],
+              })
+            : createResponses(
+                {
+                  model: "blocked-model",
+                  input: [
+                    {
+                      role: "user",
+                      content: [{ type: "input_image", image_url: imageUrl }],
+                    },
+                  ],
+                },
+                { vision: true, initiator: "user" },
+              ),
+        )
+        .catch((error: unknown) => error)
+      expect(outcome).toBeInstanceOf(HTTPError)
+      expect(outcome).toHaveProperty("isLocalGatewayError", true)
+      const response = (outcome as HTTPError).response
+      expect(response.status).toBe(403)
+      expect(await response.json()).toMatchObject({
+        error: {
+          code: "model_not_allowed",
+          type: "permission_error",
+        },
+      })
+      expect(chatAttachments).not.toHaveBeenCalled()
+      expect(responsesAttachments).not.toHaveBeenCalled()
+      expect(upstream).not.toHaveBeenCalled()
+    } finally {
+      config.useCopilotChatImageUploads = previousChatUploads
+      config.useCopilotResponsesImageUploads = previousResponsesUploads
+      upstream.mockRestore()
+      responsesAttachments.mockRestore()
+      chatAttachments.mockRestore()
+      runtime.mockRestore()
+    }
+  },
+)

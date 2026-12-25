@@ -1,9 +1,10 @@
 import type { useLanguage } from '../../contexts/LanguageContext'
+import { formatUsdFromNano } from '../../lib/token-usage-format'
 import type {
   TokenUsageDailySummary,
   TokenUsagePeriod,
   TokenUsageTotals,
-} from '../../types/ipc'
+} from '../../../shared/types/ipc'
 
 export type DashboardTranslateFn = ReturnType<typeof useLanguage>['t']
 
@@ -32,8 +33,13 @@ export const EMPTY_TOKEN_USAGE_TOTALS: TokenUsageTotals = {
   cache_read_input_tokens: 0,
   costs: [],
   input_tokens: 0,
+  nano_cost_cache_read: null,
+  nano_cost_cache_write: null,
+  nano_cost_input: null,
+  nano_cost_output: null,
   output_tokens: 0,
   request_count: 0,
+  total_nano_aiu: null,
   total_tokens: 0,
 }
 
@@ -66,6 +72,24 @@ function padDatePart(value: number): string {
 
 export function calcTokenTotal(tokens: TokenUsageTotals): number {
   return tokens.total_tokens
+}
+
+export function getTokenUsageCostLines(
+  usage: Pick<
+    TokenUsageTotals,
+    | 'nano_cost_input'
+    | 'nano_cost_output'
+    | 'nano_cost_cache_read'
+    | 'nano_cost_cache_write'
+  >,
+  t: DashboardTranslateFn,
+): Array<string> {
+  return [
+    `${t('dashboard.tokenUsageInputCost')}: ${formatUsdFromNano(usage.nano_cost_input)}`,
+    `${t('dashboard.tokenUsageOutputCost')}: ${formatUsdFromNano(usage.nano_cost_output)}`,
+    `${t('dashboard.tokenUsageCacheReadCost')}: ${formatUsdFromNano(usage.nano_cost_cache_read)}`,
+    `${t('dashboard.tokenUsageCacheWriteCost')}: ${formatUsdFromNano(usage.nano_cost_cache_write)}`,
+  ]
 }
 
 export function formatEventTime(value: number): string {

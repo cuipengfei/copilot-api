@@ -6,7 +6,7 @@
 
 ## API 认证
 
-- **受保护的普通路由：** 当 `auth.apiKeyConfigs` 非空时，除 `/`、`/usage-viewer` 和 `/usage-viewer/` 以外的普通路由都需要认证。非回环监听要求启动时有非空的 Key 配置，运行期间清空 Key 后仍会拒绝请求。
+- **受保护的普通路由：** 当 `auth.apiKeyConfigs` 非空时，普通路由需要认证。`/`、`/health` 和 `/console` 下的静态页面与资源（GET、HEAD）可公开访问。只读用量页仍按网关配置使用普通 API Key 请求 `/token-usage` 和 `/usage` 系列接口。非回环监听要求启动时有非空的 Key 配置，运行期间清空 Key 后仍会拒绝请求。
 - **Admin 路由：** 所有 `/admin/*` 路由都要求 `auth.adminApiKey`。如果缺失，服务会在启动时自动生成并在开始提供服务前写回 `config.json`。
 - **允许的认证头：**
   - `x-api-key: <your_key>`
@@ -41,10 +41,11 @@ curl http://localhost:4141/admin/config/model-mappings \
 
 | 端点                        | 方法 | 说明                                                                                                     |
 | --------------------------- | ---- | -------------------------------------------------------------------------------------------------------- |
-| `POST /v1/responses`        | `POST` | 使用 OpenAI Responses API 格式生成模型响应。支持 `Content-Encoding: zstd` 请求体和 `openai-responses` provider 的 `provider/model` 别名。zstd 请求解压仅作用于 Responses 路由，包括 provider-scoped 别名路由。对于通过 GitHub Copilot Responses API 调用的模型，输入图片（包括消息和工具输出中的图片）达到 45 张或以上的请求不会发往上游，而是返回 `context_length_exceeded`（流式请求为 `response.failed`，非流式请求为 HTTP `400`），以 `compaction_trigger` 结尾的请求除外。部分 Copilot 模型会拒绝图片总数（包括之前各轮）超过 50 张的请求，这样 Codex 等客户端会先进行压缩。 |
+| `POST /v1/responses`        | `POST` | 使用 OpenAI Responses API 格式生成模型响应。支持 `Content-Encoding: zstd` 请求体和 `openai-responses` provider 的 `provider/model` 别名。zstd 请求解压仅作用于 Responses 路由，包括 provider-scoped 别名路由。对于通过 GitHub Copilot Responses API 调用的模型，输入图片（包括消息和工具输出中的图片）达到 `responsesImageSoftLimit` 阈值（默认 45 张）的请求不会发往上游，而是返回 `context_length_exceeded`（流式请求为 `response.failed`，非流式请求为 HTTP `400`），以 `compaction_trigger` 结尾的请求除外。部分 Copilot 模型会拒绝图片总数（包括之前各轮）超过 50 张的请求，这样 Codex 等客户端会先进行压缩。 |
 | `POST /v1/chat/completions` | `POST` | 为给定聊天对话创建模型响应。支持 `openai-compatible` provider 的 `provider/model` 别名；目标 provider 已配置时可在没有 Copilot 的情况下使用。 |
-| `GET /v1/models`            | `GET` | 列出 Copilot 模型以及已启用 provider 的 `provider/model-id` 模型。来自 Codex 客户端（`User-Agent` 以 `codex` 开头）的请求返回合并后的 Codex 格式目录，并排除仅输出图片的模型。 |
+| `GET /v1/models`            | `GET` | 列出 Copilot 模型以及已启用 provider 的 `provider/model-id` 模型。来自 Codex 客户端（`User-Agent` 以 `codex` 开头）的请求返回合并后的 Codex 格式目录，并排除仅输出图片的模型和决策模型。 |
 | `POST /v1/embeddings`       | `POST` | 创建表示输入文本的向量嵌入。                                                                             |
+| `POST /v1/decisions`        | `POST` | 统一 OpenAI Decisions 风格的决策模型接口（兼容 `/decisions`），支持 `predicate`、`choice`、`score` 结构化概率评估（仅非流式）。声明 `/v1/decisions` 的模型（如 `gpt-6-luna-decisions`）直接透传，声明 `/v1/systemone` 的模型（如 `microsoft-decision-1-1`）由网关自动双向适配；System One 路径不支持图片输入。用量记入 `endpoint: "decisions"`。 |
 
 Chat Completions 流收到 `[DONE]` 或带字符串 `finish_reason` 的 chunk 后视为完成，后续收到的 usage 仍会记账。没有这两种终态信号的流结束时返回 `incomplete_stream`；出现上游错误时，即使有终态信号也按失败处理。Messages 流仍要求对应协议的完成事件，异常 JSON 或中断时保留已收到的 usage。
 
@@ -54,9 +55,9 @@ Chat Completions 流收到 `[DONE]` 或带字符串 `finish_reason` 的 chunk �
 
 目录中缺失的聊天模型不补入内置聊天模型列表。provider 级接口没有有效缓存模型时返回 `503`（`service_unavailable`），顶层列表跳过空目录。模型能力、窗口和 USD 价格来自目录，显式模型配置优先。
 
-普通 OpenAI 格式的聚合目录 `GET /models` 和 `GET /v1/models` 默认包含可用 provider 的 GitHub Copilot、Codex 和 xAI 内置图片模型，不受 `agentsModels` 限制。桌面端 Dashboard 的 Available Models 和网页端 Models 标签页直接使用普通模型接口，无需额外查询参数。
+普通 OpenAI 格式的聚合目录 `GET /models`、`GET /v1/models` 和 `GET /admin/models` 默认包含可用 provider 的 GitHub Copilot、Codex 和 xAI 内置图片模型以及 GitHub Copilot 决策模型（如 `gpt-6-luna-decisions`、`microsoft-decision-1-1`），不受 `agentsModels` 限制。桌面端 Dashboard 的 Available Models 和网页端 Models 标签页直接使用普通模型接口，无需额外查询参数。
 
-Claude、Codex 和 DeepSeek 客户端目录始终排除仅输出图片的模型，即使 `agentsModels` 显式选择了这些模型也不会展示。支持图片输入或同时输出文字和图片的聊天模型仍按常规模型筛选规则展示。OpenCode 在 provider 可用且 `agentsModels` 允许时仍会展示仅输出图片的模型；使用显式名单时，需要包含上游原始图片模型 ID，例如在 `codex` 下加入 `gpt-image-2`。
+Claude、Codex 和 DeepSeek 客户端目录始终排除仅输出图片的模型，即使 `agentsModels` 显式选择了这些模型也不会展示；同时 Claude、Codex、DeepSeek 和 OpenCode 客户端目录均排除决策模型。支持图片输入或同时输出文字和图片的聊天模型仍按常规模型筛选规则展示。OpenCode 在 provider 可用且 `agentsModels` 允许时仍会展示仅输出图片的模型；使用显式名单时，需要包含上游原始图片模型 ID，例如在 `codex` 下加入 `gpt-image-2`。
 
 所有 models.dev 模型列表过滤已弃用及 `release_date` 早于 `2026-05-01` 的模型，显式展示名单也遵循此规则；没有有效日期的模型保留。
 
@@ -193,6 +194,12 @@ OpenCode Go 使用已配置的 provider API key 和 base URL 查询 `GET /v1/usa
 刷新接口无需请求体，返回 `{ configPath, reloaded: true }`。修改 admin key 后，用修改前仍在生效的 key 发起刷新；无效 JSON 会保留上一次生效的配置。桌面端保存网关配置后会自动调用此接口。
 
 设置 `COPILOT_API_LOG_FORMAT=json` 可将 handler 日志文件切换为按行分隔的 JSON（包含 `timestamp`、`level`、`logger`、可选 `traceId`、`message`），默认仍为纯文本格式。
+
+使用 `--verbose` 启动网关后，可在 `execution-YYYY-MM-DD.log` 中按 `traceId` 查找同一请求的执行日志。日志目录默认为应用数据目录下的 `logs`，可通过 `COPILOT_API_LOG_DIR` 指定。每个请求的日志种类取决于执行路径。
+
+- `execution.attempt` 记录模型或密钥故障转移流程中的每次尝试，包括首次调用。直接请求 `/:provider/v1/messages` 或 `/:provider/v1/responses` 时，如果只有一个密钥且使用默认策略，可能跳过该流程，因此没有这条日志。
+- `execution.usage` 在网关结算用量时记录输入、输出、缓存和总 token 数。
+- `execution.end` 在网关跟踪的请求结束时记录状态和耗时，包括失败或取消的请求。
 
 Provider 管理支持在保存和删除时校验配置版本。
 

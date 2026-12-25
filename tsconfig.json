@@ -24,10 +24,11 @@
     }
   },
   "include": [
-    "packages/*/src/**/*",
     "src/**/*",
     "tests/**/*",
     "router/**/*",
+    "scripts/check-cluster-bundle.ts",
+    "scripts/cluster-postgres/**/*.ts",
     "bump.config.ts",
     "eslint.config.js",
     "tsdown.config.ts",

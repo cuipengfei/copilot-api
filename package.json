@@ -1,8 +1,8 @@
 {
   "$schema": "https://json.schemastore.org/package.json",
   "name": "@jeffreycao/copilot-api",
-  "version": "2.10.18",
-  "description": "Universal local AI gateway & desktop app for Claude Code, Codex, OpenCode, and Antigravity (AGY) — unify GitHub Copilot, Codex, xAI, Gemini & third-party providers via OpenAI, Anthropic, and Gemini APIs.",
+  "version": "2.11.6",
+  "description": "Universal local AI gateway & desktop app for Claude Code, Codex, OpenCode, and Antigravity (AGY) \u2014 unify GitHub Copilot, Codex, xAI, Gemini & third-party providers via OpenAI, Anthropic, and Gemini APIs.",
   "keywords": [
     "ai-gateway",
     "desktop-app",
@@ -26,24 +26,31 @@
   "type": "module",
   "workspaces": [
     "packages/*",
-    "desktop"
+    "desktop",
+    "website"
   ],
   "bin": {
     "copilot-api": "./dist/main.js"
   },
   "files": [
-    "dist",
-    "pages"
+    "dist"
   ],
   "scripts": {
     "build": "tsdown && bun run build:web",
-    "build:desktop": "tsdown --config tsdown.desktop.config.ts",
+    "build:desktop": "tsdown --config tsdown.desktop.config.ts && bun run build:web",
+    "build:native": "bun run build:web && bun run compile:native --conditions=copilot-api-single-node --outfile ./dist-native/copilot-api-native ./src/main.ts ./src/lib/token-usage/worker.ts",
+    "build:native:cluster": "bun run build:web && bun run compile:native --outfile ./dist-native/copilot-api-native-cluster ./src/main.ts ./src/lib/token-usage/worker.ts",
+    "compile:native": "bun compile --trim --root . --asset dist/web --aot-allow-code-from-disk --compile-exec-argv=--use-system-ca",
+    "build:native:windows:medium": "bun -e \"if (process.platform !== 'win32') throw new Error('Windows only')\" && bun run build:native && icacls.exe ./dist-native/copilot-api-native.exe /setintegritylevel M /L",
     "build:web": "bun run --cwd desktop build:web",
+    "build:website": "bun run --cwd website build",
     "check:all": "bun run lint:all --fix && bun run build && bun run build:desktop && bun run test:full && bun run typecheck:all && bun run lint:all",
     "dev": "NODE_USE_SYSTEM_CA=1 bun run --watch ./src/main.ts",
+    "dev:website": "bun run --cwd website dev",
     "knip": "knip-bun",
     "lint": "eslint --cache --config eslint.config.js",
     "lint:all": "lint_all(){ eslint --config eslint.config.js . \"$@\" && bun run --cwd desktop lint \"$@\"; }; lint_all",
+    "preview:website": "bun run --cwd website preview",
     "lint:desktop": "bun run --cwd desktop lint",
     "prepack": "bun run build",
     "prepare": "simple-git-hooks",
@@ -52,10 +59,12 @@
     "start:web": "bun run build:web && bun run start start",
     "test": "NO_COLOR=1 bun run test:isolated-env test --isolate",
     "test:changed": "NO_COLOR=1 bun tests/run-changed-tests.ts",
-    "test:full": "NO_COLOR=1 bun run test:isolated-env test --isolate --parallel=4 --path-ignore-patterns= tests desktop/tests plugin",
-    "test:isolated-env": "isolated_env() ( dir=$(mktemp -d /tmp/copilot-api-isolated.XXXXXX) && trap 'rm -rf -- \"$dir\"' EXIT && mkdir -p \"$dir/home\" \"$dir/cache\" && HOME=\"$dir/home\" XDG_CACHE_HOME=\"$dir/cache\" COPILOT_API_TEST_HOME=\"$dir/home\" COPILOT_API_SQLITE_DB_PATH=:memory: COPILOT_API_HOME=\"$dir/home\" COPILOT_API_LOG_DIR=\"$dir/log\" bun \"$@\" ); isolated_env",
+    "test:full": "NO_COLOR=1 bun run test:isolated-env test --isolate --parallel=4 --path-ignore-patterns= tests packages/core/tests packages/cluster/tests packages/runtime/tests desktop/tests plugin website/tests",
+    "test:isolated-env": "isolated_env() ( unset COPILOT_API_POSTGRES_URL COPILOT_API_REDIS_URL COPILOT_API_CONFIG_ENCRYPTION_KEY COPILOT_API_SHARED_OAUTH && dir=$(mktemp -d /tmp/copilot-api-isolated.XXXXXX) && trap 'rm -rf -- \"$dir\"' EXIT && mkdir -p \"$dir/home\" \"$dir/cache\" && HOME=\"$dir/home\" XDG_CACHE_HOME=\"$dir/cache\" COPILOT_API_TEST_HOME=\"$dir/home\" COPILOT_API_SQLITE_DB_PATH=:memory: COPILOT_API_HOME=\"$dir/home\" COPILOT_API_LOG_DIR=\"$dir/log\" bun \"$@\" ); isolated_env",
+    "test:packages": "bun run test packages/core/tests packages/cluster/tests packages/runtime/tests",
     "typecheck": "tsc",
-    "typecheck:all": "bun run typecheck && bun run --cwd desktop typecheck",
+    "typecheck:all": "bun run typecheck && bun run typecheck:packages && bun run --cwd desktop typecheck && bun run --cwd website typecheck",
+    "typecheck:packages": "bun run --cwd packages/core typecheck && bun run --cwd packages/cluster typecheck && bun run --cwd packages/runtime typecheck",
     "typecheck:desktop": "bun run --cwd desktop typecheck"
   },
   "simple-git-hooks": {
@@ -63,12 +72,13 @@
     "pre-push": "bun run check:all"
   },
   "lint-staged": {
-    "*": "bun run lint --fix",
-    "desktop/**/*": "eslint --config desktop/eslint.config.mjs --cache --fix"
+    "{*.{ts,tsx,js,mjs,cjs},!(desktop|plugin)/**/*.{ts,tsx,js,mjs,cjs}}": "bun run lint --fix",
+    "desktop/**/*.{ts,tsx,js,mjs,cjs}": "bun run --cwd desktop lint --fix"
   },
   "overrides": {
-    "@hono/node-server": "^2.1.1",
-    "rolldown": "1.2.5"
+    "@hono/node-server": "^2.1.13",
+    "node-gyp": "^13.2.0",
+    "tar": "^8.1.9"
   },
   "dependencies": {
     "@azure/identity": "^4.14.1",
@@ -78,7 +88,6 @@
     "citty": "^0.2.2",
     "consola": "^3.4.2",
     "fetch-event-stream": "^0.1.6",
-    "fzstd": "^0.1.1",
     "gpt-tokenizer": "^4.1.2",
     "hono": "^5.0.3",
     "proxy-from-env": "^2.1.0",
@@ -90,12 +99,13 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@copilot-api/cluster": "workspace:*",
     "@copilot-api/core": "workspace:*",
     "@copilot-api/runtime": "workspace:*",
     "@eslint/js": "^10.0.1",
     "@opencode-ai/models": "0.0.166",
     "@typescript/native": "npm:typescript@^7.0.2",
-    "@types/bun": "^1.4.5",
+    "@types/bun": "1.5.0",
     "@types/proxy-from-env": "^1.0.4",
     "@types/winreg": "^1.2.36",
     "bumpp": "^12.3.0",
@@ -106,9 +116,11 @@
     "eslint-plugin-unused-imports": "^4.4.1",
     "globals": "^17.15.0",
     "happy-dom": "21.0.4",
+    "ioredis": "5.8.2",
     "knip": "^6.56.0",
     "lint-staged": "^17.7.0",
-    "prettier": "^3.10.3",
+    "postgres": "3.4.7",
+    "prettier": "3.10.3",
     "prettier-plugin-packagejson": "^3.1.0",
     "simple-git-hooks": "^2.14.0",
     "tsdown": "^0.23.10",

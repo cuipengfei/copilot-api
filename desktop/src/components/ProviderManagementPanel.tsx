@@ -8,10 +8,11 @@ import type {
   ProviderManagementConfig,
   ProviderModelOptions,
   ProviderPricingSnapshot,
-} from '../types/ipc'
+} from '../../shared/types/ipc'
 import {
   buildProviderManagementUpdate,
   createProviderDrafts,
+  effectiveCustomModels,
   type ModelSelectionMode,
   type ProviderDraft,
 } from '../lib/provider-management-editor'
@@ -29,6 +30,8 @@ import {
 } from '../lib/provider-model-options'
 import { getProviderTypeLabel } from '../lib/provider-type-labels'
 import ProviderModelPicker from './ProviderModelPicker'
+import CustomModelsTab from './providers/CustomModelsTab'
+import ModelPricingEditorModal from './providers/ModelPricingEditorModal'
 import ProviderPricingTab from './providers/ProviderPricingTab'
 import {
   CheckboxSwitch,
@@ -63,10 +66,11 @@ export default function ProviderManagementPanel({
   const [config, setConfig] = useState<ProviderManagementConfig | null>(null)
   const [drafts, setDrafts] = useState<ProviderDraft[]>([])
   const [activeName, setActiveName] = useState('')
-  const [activeDetailTab, setActiveDetailTab] = useState<'models' | 'pricing'>(
-    'models',
-  )
+  const [activeDetailTab, setActiveDetailTab] = useState<
+    'models' | 'pricing' | 'custom'
+  >('models')
   const [modelOptions, setModelOptions] = useState<ProviderModelOptions>({})
+  const [modelEditor, setModelEditor] = useState<string | null>(null)
   const [modelsLoading, setModelsLoading] = useState(false)
   const [modelsError, setModelsError] = useState(false)
   const [pricingSnapshot, setPricingSnapshot] =
@@ -243,6 +247,10 @@ export default function ProviderManagementPanel({
     modelId: string,
     pricing: TokenUsagePricingConfig | null,
   ) => {
+    if (current?.customModels?.[modelId.trim()] === null) {
+      setError(t('customModel.saveRemovalFirst'))
+      return
+    }
     const baseInfo = pricingSnapshot?.providers[name]
     updatePricingDraft(name, (prev) =>
       applyPricingDraftModelUpdate(baseInfo, prev, modelId, pricing),
@@ -258,7 +266,14 @@ export default function ProviderManagementPanel({
     updatePricingDraft(
       name,
       (prev) =>
-        applyModelsDevTemplateImport(baseInfo, prev, models, options).draft,
+        applyModelsDevTemplateImport(
+          baseInfo,
+          prev,
+          models.filter(
+            ({ id }) => current?.customModels?.[id.trim()] !== null,
+          ),
+          options,
+        ).draft,
     )
   }
 
@@ -397,15 +412,74 @@ export default function ProviderManagementPanel({
   )
   const canManagePricing =
     current !== undefined && isPricingManagedProvider(current.name)
-  const effectiveDetailTab = canManagePricing ? activeDetailTab : 'models'
-  const currentCustomPricingCount =
+  const tabs = (['models', 'pricing', 'custom'] as const).filter(
+    (tab) =>
+      tab === 'models'
+      || (tab === 'pricing' ? canManagePricing : current?.customModels),
+  )
+  const tabNames = {
+    models: t('providers.tabModels'),
+    pricing: t('providers.tabPricing'),
+    custom: t('customModel.tab'),
+  }
+  const effectiveDetailTab =
+    tabs.includes(activeDetailTab) ? activeDetailTab : 'models'
+  const saved = persistedCurrent?.customModelDetails ?? {}
+  const details = effectiveCustomModels(saved, current?.customModels)
+  const removedIds = Object.keys(current?.customModels ?? {}).filter(
+    (id) => current?.customModels?.[id] === null,
+  )
+  const selected =
+    current?.mode === 'selected' ? parseModelSelection(current.models) : []
+  const removeModel = (id: string, deselect: boolean) => {
+    if (!current?.customModels) return
+    const customModels = { ...current.customModels }
+    if (Object.hasOwn(saved, id)) customModels[id] = null
+    else delete customModels[id]
+    const remaining = selected.filter((model) => model !== id)
+    editProvider(current.name, {
+      customModels,
+      ...(deselect && current.mode === 'selected' ?
+        {
+          mode: remaining.length ? 'selected' : 'none',
+          models: remaining.join('\n'),
+        }
+      : {}),
+    })
+    updatePricingDraft(current.name, (prev) => {
+      if (Object.hasOwn(saved, id))
+        return applyPricingDraftModelUpdate(
+          pricingSnapshot?.providers[current.name],
+          prev,
+          id,
+          null,
+        )
+      const modelPricing = { ...prev?.modelPricing }
+      delete modelPricing[id]
+      return { ...prev, modelPricing }
+    })
+  }
+  const currentModelIds =
+    current ?
+      [
+        ...new Set([
+          ...(modelOptions[current.name] ?? []).filter(
+            (id) =>
+              !removedIds.includes(id) || saved[id]?.catalog !== 'missing',
+          ),
+          ...Object.keys(details),
+        ]),
+      ]
+    : []
+  const currentPricing =
     current && canManagePricing ?
       buildEffectiveProviderPricing(
         pricingSnapshot?.providers[current.name],
         pricingDrafts[current.name],
-        modelOptions[current.name] ?? [],
-      ).customCount
-    : 0
+        currentModelIds,
+      )
+    : undefined
+  const currentCustomPricingCount = currentPricing?.customCount ?? 0
   const modeDescriptions: Record<ModelSelectionMode, string> = {
     auto: t('providers.autoDescription'),
     selected: t('providers.selectedDescription'),
@@ -583,56 +657,53 @@ export default function ProviderManagementPanel({
                 </button>
               </div>
             </div>
-            {canManagePricing && (
+            {tabs.length > 1 && (
               <div
                 role="tablist"
                 aria-label={current.name}
                 className="flex shrink-0 items-center gap-1 border-b border-line-soft bg-canvas/50 px-5 pt-2"
               >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={effectiveDetailTab === 'models'}
-                  onClick={() => setActiveDetailTab('models')}
-                  className={`border-b-2 px-3 pb-2.5 pt-1 text-[12px] font-medium transition-colors ${
-                    effectiveDetailTab === 'models' ?
-                      'border-blue-500 text-ink'
-                    : 'border-transparent text-ink-faint hover:text-ink-soft'
-                  }`}
-                >
-                  {t('providers.tabModels')}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={effectiveDetailTab === 'pricing'}
-                  onClick={() => setActiveDetailTab('pricing')}
-                  className={`inline-flex items-center gap-1.5 border-b-2 px-3 pb-2.5 pt-1 text-[12px] font-medium transition-colors ${
-                    effectiveDetailTab === 'pricing' ?
-                      'border-blue-500 text-ink'
-                    : 'border-transparent text-ink-faint hover:text-ink-soft'
-                  }`}
-                >
-                  <span>{t('providers.tabPricing')}</span>
-                  {currentCustomPricingCount > 0 && (
-                    <span className="rounded-full bg-blue-100 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-blue-700 dark:bg-blue-500/20 dark:text-blue-300">
-                      {currentCustomPricingCount}
-                    </span>
-                  )}
-                </button>
+                {tabs.map((tab) => (
+                  <button
+                    key={tab}
+                    type="button"
+                    role="tab"
+                    aria-selected={effectiveDetailTab === tab}
+                    onClick={() => setActiveDetailTab(tab)}
+                    className={`inline-flex items-center gap-1.5 border-b-2 px-3 pb-2.5 pt-1 text-[12px] font-medium transition-colors ${effectiveDetailTab === tab ? 'border-blue-500 text-ink' : 'border-transparent text-ink-faint hover:text-ink-soft'}`}
+                  >
+                    <span>{tabNames[tab]}</span>
+                    {tab === 'pricing' && currentCustomPricingCount > 0 && (
+                      <span className="rounded-full bg-blue-100 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-blue-700 dark:bg-blue-500/20 dark:text-blue-300">
+                        {currentCustomPricingCount}
+                      </span>
+                    )}
+                  </button>
+                ))}
               </div>
             )}
             <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-5">
-              {effectiveDetailTab === 'pricing' ?
+              {effectiveDetailTab === 'custom' ?
+                <CustomModelsTab
+                  key={current.name}
+                  models={details}
+                  selected={selected}
+                  savedIds={Object.keys(saved)}
+                  pricingLoading={canManagePricing && pricingLoading}
+                  onOpen={setModelEditor}
+                  onRemove={removeModel}
+                />
+              : effectiveDetailTab === 'pricing' ?
                 <ProviderPricingTab
                   key={current.name}
                   providerName={current.name}
                   pricingInfo={pricingSnapshot?.providers[current.name]}
                   catalogLoaded={pricingSnapshot?.catalogLoaded ?? false}
+                  exchangeRates={pricingSnapshot?.exchangeRates}
                   loading={pricingLoading}
                   loadError={pricingError}
                   draft={pricingDrafts[current.name]}
-                  discoveredModels={modelOptions[current.name] ?? []}
+                  discoveredModels={currentModelIds}
                   onRetryLoad={() => void reloadPricingSnapshot(config)}
                   onCurrencyChange={(currency) =>
                     editProviderCurrency(current.name, currency)
@@ -686,6 +757,15 @@ export default function ProviderManagementPanel({
                     <h4 className="text-[13px] font-semibold text-ink">
                       {t('providers.selection')}
                     </h4>
+                    {current.customModels && (
+                      <button
+                        type="button"
+                        className={`shrink-0 px-3 py-1.5 text-xs font-medium ${secondaryButtonClass}`}
+                        onClick={() => setModelEditor('')}
+                      >
+                        {t('customModel.add')}
+                      </button>
+                    )}
                   </div>
                   <div
                     role="radiogroup"
@@ -716,7 +796,7 @@ export default function ProviderManagementPanel({
                     <ProviderModelPicker
                       key={current.name}
                       provider={current.name}
-                      options={modelOptions[current.name] ?? []}
+                      options={currentModelIds}
                       value={current.models}
                       readOnly={current.mode === 'auto'}
                       loading={modelsLoading}
@@ -738,7 +818,9 @@ export default function ProviderManagementPanel({
             </div>
             <div className="shrink-0 border-t border-line-soft bg-canvas/60 px-5 py-3">
               <p className="text-[11px] leading-5 text-ink-faint">
-                {effectiveDetailTab === 'pricing' ?
+                {effectiveDetailTab === 'custom' ?
+                  t('customModel.tabHint')
+                : effectiveDetailTab === 'pricing' ?
                   t('providerPricing.effectiveScopeHint')
                 : t(
                     modelsError ?
@@ -750,6 +832,59 @@ export default function ProviderManagementPanel({
             </div>
           </div>
         </fieldset>
+      )}
+      {modelEditor !== null && current?.customModels && (
+        <ModelPricingEditorModal
+          currency={currentPricing?.effectiveCustomCurrency ?? null}
+          suggestedModels={currentModelIds}
+          entry={
+            modelEditor ?
+              currentPricing?.models.find(
+                (entry) => entry.modelId === modelEditor,
+              )
+            : undefined
+          }
+          exchangeRates={pricingSnapshot?.exchangeRates}
+          custom={{
+            removedIds,
+            editing:
+              modelEditor ?
+                { id: modelEditor, ...details[modelEditor] }
+              : undefined,
+            allowPricing:
+              canManagePricing
+              && !pricingLoading
+              && !pricingError
+              && !!pricingSnapshot?.providers[current.name]?.editable,
+            onAdd: (id, metadata) => {
+              if (Object.keys(metadata).length) {
+                const previous = current.customModels?.[id]
+                editProvider(current.name, {
+                  customModels: {
+                    ...current.customModels,
+                    [id]: {
+                      ...previous,
+                      ...metadata,
+                      ...(metadata.extraBody ?
+                        {
+                          extraBody: {
+                            ...previous?.extraBody,
+                            ...metadata.extraBody,
+                          },
+                        }
+                      : {}),
+                    },
+                  },
+                })
+              }
+              setModelEditor(null)
+            },
+          }}
+          onApply={(id, pricing) =>
+            editProviderModelPricing(current.name, id, pricing)
+          }
+          onClose={() => setModelEditor(null)}
+        />
       )}
       {confirmTarget && (
         <div

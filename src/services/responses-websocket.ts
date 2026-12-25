@@ -11,12 +11,18 @@ import { createResponsesWebSocketInterruption } from "~/services/responses-webso
 export type { PooledWebSocketConnection }
 
 export const DEFAULT_MAX_POOLED_IDLE_WEBSOCKETS = 64
+// Responses WebSocket servers end connections after 60 minutes. A request
+// sent on an older socket fails with "connection limit reached", so pooled
+// sockets are retired with a margin for responses still in flight.
+export const MAX_POOLED_WEBSOCKET_AGE_MS = 55 * 60 * 1000
 
 export interface PooledWebSocketRequest<TPayload> {
   headers: Record<string, string>
   // A downstream disconnect can interrupt an active response on a pooled socket.
   interruptSignal?: AbortSignal
   payload: TPayload
+  // Clear on each attempt, then report the actual payload after a successful send.
+  onSentPayload?: (payload: TPayload | undefined) => void
   // Refresh request metadata after the socket is ready, immediately before send.
   preparePayload?: (
     payload: TPayload,
@@ -66,6 +72,7 @@ let poolCleanupRegistered = false
 interface PooledWebSocketEntry {
   id: string
   closed: boolean
+  createdAt: number
   interruption?: ReturnType<typeof createResponsesWebSocketInterruption>
   idleMessageListener: WebSocketMessageListener | null
   idleTimer: ReturnType<typeof setTimeout> | null
@@ -124,6 +131,16 @@ export class ResponsesWebSocketMessageTooLargeError extends Error {
 }
 
 const formatMiB = (bytes: number): string => (bytes / (1024 * 1024)).toFixed(1)
+
+class ResponsesWebSocketConnectionLostError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options)
+    this.name = "ResponsesWebSocketConnectionLostError"
+  }
+}
+
+// Below this size a slow upload is an unlikely reason for a dropped request.
+const UNANSWERED_REQUEST_DETAIL_MIN_BYTES = 1024 * 1024
 
 export class WebSocketMessageBuffer {
   private readonly entries: Array<BufferedWebSocketMessage | undefined> = []
@@ -214,6 +231,7 @@ const runPooledWebSocketRequest = async function* <
   options: PooledWebSocketStreamOptions<TChunk>,
 ): AsyncIterable<TChunk> {
   const { interruptSignal, poolKey } = request
+  request.onSentPayload?.(undefined)
   if (interruptSignal?.aborted) return
   if (interruptSignal && getPooledWebSocketActiveRequestCount(poolKey) === 1) {
     const waiting = websocketPool
@@ -230,7 +248,7 @@ const runPooledWebSocketRequest = async function* <
     (
       getPooledWebSocketActiveRequestCount(poolKey) === 0
       && previousEntry
-      && !previousEntry.closed
+      && isReusablePooledWebSocketEntry(previousEntry)
     ) ?
       previousEntry
     : undefined
@@ -249,6 +267,7 @@ const runPooledWebSocketRequest = async function* <
   let interruption: PooledWebSocketEntry["interruption"]
   let messageStream: WebSocketMessageStream | null = null
   let reusable = false
+  let sent: { message: string; at: number } | undefined
   let terminalPendingAck = false
 
   try {
@@ -296,6 +315,8 @@ const runPooledWebSocketRequest = async function* <
     )
     messageStream.start()
     websocket.send(message)
+    request.onSentPayload?.(payload)
+    sent = { message, at: Date.now() }
     entry.interruption = interruption
     interruption?.start()
 
@@ -334,7 +355,7 @@ const runPooledWebSocketRequest = async function* <
 
     throw new Error(options.terminalChunkMissingMessage)
   } catch (error) {
-    throw toError(error)
+    throw describeUnansweredRequest(toError(error), messageStream, sent)
   } finally {
     messageStream?.dispose()
     if (interruption?.failureSignal.aborted) reusable = false
@@ -361,6 +382,31 @@ const getMessageSizeError = (
   return undefined
 }
 
+// The upstream answers a fully received request at once, so a connection lost
+// with no reply suggests a large request was still uploading.
+const describeUnansweredRequest = (
+  error: Error,
+  messageStream: WebSocketMessageStream | null,
+  sent: { message: string; at: number } | undefined,
+): Error => {
+  if (
+    !(error instanceof ResponsesWebSocketConnectionLostError)
+    || !sent
+    || !messageStream
+    || messageStream.hasReceivedMessage()
+  ) {
+    return error
+  }
+  const messageBytes = Buffer.byteLength(sent.message)
+  if (messageBytes < UNANSWERED_REQUEST_DETAIL_MIN_BYTES) return error
+
+  const seconds = Math.round((Date.now() - sent.at) / 1000)
+  return new ResponsesWebSocketConnectionLostError(
+    `${error.message.replace(/[\s:]+$/u, "")} (no response in the ${seconds} s after sending this ${formatMiB(messageBytes)} MiB request; a large request on a slow upload can take longer than the upstream allows, so retry on a faster network or with a smaller conversation)`,
+    { cause: error.cause },
+  )
+}
+
 const getPooledWebSocketRequestTarget = <TPayload, TChunk>(
   request: PooledWebSocketRequest<TPayload>,
   options: PooledWebSocketStreamOptions<TChunk>,
@@ -373,11 +419,12 @@ const getPooledWebSocketRequestTarget = <TPayload, TChunk>(
   }
 
   const existing = websocketPool.get(request.poolKey)
-  if (existing && !existing.closed) {
+  if (existing && isReusablePooledWebSocketEntry(existing)) {
     consola.debug("websocket from pool")
     clearPooledWebSocketIdleState(existing)
     return { entry: existing, pooled: true }
   }
+  if (existing) removePooledWebSocketEntry(request.poolKey, existing)
 
   const entry = createPooledWebSocketEntry(request, options)
   ensurePoolCleanupRegistered()
@@ -399,6 +446,7 @@ const createPooledWebSocketEntry = <TPayload, TChunk>(
   const entry: PooledWebSocketEntry = {
     id: randomUUID(),
     closed: false,
+    createdAt: Date.now(),
     idleMessageListener: null,
     idleTimer: null,
     maxIdleConnections: normalizeMaxIdleConnections(options.maxIdleConnections),
@@ -495,6 +543,7 @@ const schedulePooledWebSocketIdleClose = (
     entry.maxIdleConnections === 0
     || !websocket
     || websocket.readyState !== WebSocket.OPEN
+    || !isReusablePooledWebSocketEntry(entry)
   ) {
     removePooledWebSocketEntry(poolKey, entry)
     return
@@ -576,6 +625,9 @@ export const getResponsesWebSocketPoolDiagnostics = (): {
     totalPooledRequests,
   }
 }
+
+const isReusablePooledWebSocketEntry = (entry: PooledWebSocketEntry): boolean =>
+  !entry.closed && Date.now() - entry.createdAt < MAX_POOLED_WEBSOCKET_AGE_MS
 
 const clearPooledWebSocketIdleState = (entry: PooledWebSocketEntry): void => {
   if (entry.idleTimer) {
@@ -708,6 +760,7 @@ const openWebSocket = async ({
 interface WebSocketMessageStream {
   complete: () => void
   dispose: () => void
+  hasReceivedMessage: () => boolean
   iterable: AsyncIterable<string>
   start: () => void
 }
@@ -726,6 +779,7 @@ const createWebSocketMessageStream = <TChunk>(
   let error: Error | null = null
   let inactivityTimer: ReturnType<typeof setTimeout> | null = null
   let notify: (() => void) | null = null
+  let receivedMessage = false
 
   const wake = () => {
     notify?.()
@@ -760,6 +814,7 @@ const createWebSocketMessageStream = <TChunk>(
   }
 
   const onMessage = (event: { data: unknown }) => {
+    receivedMessage = true
     resetInactivityTimer()
     if (!buffer.enqueue(event.data)) {
       fail(
@@ -786,7 +841,13 @@ const createWebSocketMessageStream = <TChunk>(
 
   const onError = (event: WebSocketErrorEvent) => {
     consola.error("WebSocket error:", event, event.error)
-    fail(createWebSocketError(options.streamErrorMessage, event), false)
+    const lost = createWebSocketError(options.streamErrorMessage, event)
+    fail(
+      new ResponsesWebSocketConnectionLostError(lost.message, {
+        cause: lost.cause,
+      }),
+      false,
+    )
   }
 
   const onAbort = () => fail(toAbortReason(signal?.reason))
@@ -831,6 +892,7 @@ const createWebSocketMessageStream = <TChunk>(
   return {
     complete: clearInactivityTimer,
     dispose,
+    hasReceivedMessage: () => receivedMessage,
     iterable,
     start: resetInactivityTimer,
   }

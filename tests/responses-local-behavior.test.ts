@@ -9,7 +9,7 @@ import {
   prepareNativeResponsesRequest,
   retryResponsesWithoutImages,
   shouldUseChatFallback,
-} from "~/routes/responses/local-behavior"
+} from "~/services/execution/responses/local-behavior"
 
 const CONFIG_DEFAULT_MODEL = "local-effort-config-default"
 

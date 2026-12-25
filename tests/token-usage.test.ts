@@ -9,6 +9,7 @@ import {
 import { Hono } from "hono"
 
 import { installModelsDevCatalog } from "@copilot-api/runtime/catalog/models-dev-cache"
+import { getConfig } from "@copilot-api/runtime/config/config-store"
 import { requestContext } from "~/lib/http/request-context"
 import { copilotHeaders } from "@copilot-api/runtime/providers/api-config"
 import type { ResolvedProviderConfig } from "@copilot-api/core/types/config"
@@ -32,8 +33,8 @@ import {
 } from "~/lib/token-usage/pricing"
 import { traceIdMiddleware } from "~/lib/http/trace"
 import { tokenUsageRoute } from "~/routes/token-usage/route"
-import { translateToOpenAI } from "~/routes/messages/completions-translation"
 import { getApiKeyQuotaUsage } from "~/lib/token-usage/store"
+import { translateToOpenAI } from "~/services/routing/translate-request"
 import { buildCodexRequestHeaders } from "~/services/codex/create-responses"
 import { buildProviderUpstreamHeaders } from "~/services/providers/provider-proxy"
 
@@ -268,6 +269,28 @@ describe("token usage storage", () => {
     expect(row.user_id).toBe("anthropic")
     expect(row.total_tokens).toBe(16)
   })
+
+  test.each(["copilot", "provider"] as const)(
+    "settles each %s upstream call once when terminal and cleanup paths overlap",
+    async (source) => {
+      const options = { endpoint: "responses", model: "same-model" } as const
+      const createRecorder = () =>
+        source === "copilot" ?
+          createCopilotTokenUsageRecorder(options)
+        : createProviderTokenUsageRecorder({
+            ...options,
+            providerName: "test-provider",
+          })
+      const first = createRecorder()
+      first({ input_tokens: 5 })
+      first({ input_tokens: 11 })
+      createRecorder()({ input_tokens: 7 })
+      const page = await fetchEventsPage()
+      expect(page.total).toBe(2)
+      expect(page.items.every((item) => item.source === source)).toBe(true)
+      expect(page.items.map((item) => item.input_tokens).sort()).toEqual([5, 7])
+    },
+  )
 
   test("includes the dispatched Copilot account only in admin events", async () => {
     const app = createTokenUsageApp().get("/fixture", (c) => {
@@ -726,6 +749,8 @@ describe("token usage storage", () => {
 
     const eventsPage = await fetchEventsPage()
     expect(eventsPage.items[0]?.total_nano_aiu).toBe(15_477_500)
+    expect(eventsPage.items[0]?.nano_cost_input).toBe(450_000)
+    expect(eventsPage.items[0]?.nano_cost_cache_read).toBe(7_500)
     expect(eventsPage.items[0]?.nano_cost_cache_write).toBe(20_000)
     expect(eventsPage.items[0]?.nano_cost_output).toBe(15_000_000)
     expect(eventsPage.items[0]?.cost).toEqual({
@@ -734,6 +759,118 @@ describe("token usage storage", () => {
       source: "copilot_aiu",
       total_cost_nanos: 154_775,
     })
+  })
+
+  test.each([
+    ["ent26", null, 20_000],
+    ["ent26", undefined, 20_000],
+    ["plus", null, 40_000],
+    [undefined, undefined, 40_000],
+  ] as const)(
+    "prices priority Codex recorder usage for plan=%s and copilotUsage=%s",
+    async (codexPlanType, copilotUsage, expectedCostNanos) => {
+      const recordUsage = createProviderTokenUsageRecorder({
+        endpoint: "responses",
+        model: "custom-codex-model",
+        pricing: { input: 1, output: 2 },
+        pricingCurrency: "USD",
+        providerName: "codex",
+        serviceTier: "priority",
+      })
+      recordUsage(
+        { input_tokens: 10, output_tokens: 5 },
+        copilotUsage,
+        codexPlanType,
+      )
+      recordUsage(
+        { input_tokens: 100, output_tokens: 50 },
+        { total_nano_aiu: 1_000 },
+        "plus",
+      )
+
+      const page = await fetchEventsPage()
+      expect(page.items).toHaveLength(1)
+      expect(page.items[0]).toMatchObject({
+        input_tokens: 10,
+        output_tokens: 5,
+        total_tokens: 15,
+        total_nano_aiu: null,
+        cost: {
+          amount: expectedCostNanos / 1_000_000_000,
+          currency: "USD",
+          source: "config",
+          total_cost_nanos: expectedCostNanos,
+        },
+      })
+    },
+  )
+
+  test("settles delayed usage with the exchange rates captured when its recorder was created", async () => {
+    const config = getConfig()
+    const previousExchangeRates = config.exchangeRates
+    const apiKey = {
+      id: "exchange-rate-key",
+      key: "secret",
+      name: "Exchange rate key",
+      quota: { period: "lifetime" as const, amount: 1 },
+    }
+    try {
+      config.exchangeRates = { ...previousExchangeRates, CNY: 10 }
+      const createRecorder = (model: string) =>
+        requestContext.run(
+          {
+            apiKey,
+            startTime: Date.now(),
+            traceId: "trace-exchange-rate",
+            userAgent: "test",
+            sessionAffinity: undefined,
+            parentSessionId: undefined,
+          },
+          () =>
+            createProviderTokenUsageRecorder({
+              endpoint: "responses",
+              model,
+              pricing: { input: 1 },
+              pricingCurrency: "CNY",
+              providerName: "test-provider",
+            }),
+        )
+      const beforeChange = createRecorder("before-rate-change")
+      config.exchangeRates.CNY = 20
+      const afterChange = createRecorder("after-rate-change")
+
+      await Promise.resolve()
+      beforeChange({ input_tokens: 1_000_000 })
+      expect(await getApiKeyQuotaUsage(apiKey)).toMatchObject({
+        currency: "USD",
+        usedAmount: 0.1,
+        remainingAmount: 0.9,
+      })
+      afterChange({ input_tokens: 1_000_000 })
+
+      const page = await fetchEventsPage()
+      expect(page.items).toHaveLength(2)
+      expect(page.items.map((item) => item.model).sort()).toEqual([
+        "after-rate-change",
+        "before-rate-change",
+      ])
+      for (const event of page.items) {
+        expect(event.api_key_id).toBe(apiKey.id)
+        expect(event.cost).toEqual({
+          amount: 1,
+          currency: "CNY",
+          source: "config",
+          total_cost_nanos: 1_000_000_000,
+        })
+      }
+      expect(await getApiKeyQuotaUsage(apiKey)).toMatchObject({
+        currency: "USD",
+        usedAmount: 0.15,
+        remainingAmount: 0.85,
+      })
+    } finally {
+      config.exchangeRates = previousExchangeRates
+    }
   })
 
   test("records nested Copilot AIU without standard token counts", async () => {
@@ -794,9 +931,13 @@ describe("token usage storage", () => {
       },
     )
 
-    expect((await fetchEventsPage()).items[0]).toMatchObject({
+    recordUsage({ input_tokens: 8 }, { total_nano_aiu: 200_000_000_000 })
+    const page = await fetchEventsPage()
+    expect(page.items).toHaveLength(1)
+    expect(page.items[0]).toMatchObject({
       api_key_id: "delayed-key",
       api_key_name: "Delayed key",
+      input_tokens: 4,
       nano_cost_input: 100_000,
       session_id: "delayed-session",
       total_nano_aiu: 100_000_000_000,
@@ -1021,7 +1162,7 @@ describe("token usage storage", () => {
     })
   })
 
-  test("prefers reported USD cost for other providers as well", () => {
+  test("uses configured pricing for providers outside the reported-cost list", () => {
     expect(
       resolveTokenUsageCost({
         cost: 0.0002928408,
@@ -1032,16 +1173,40 @@ describe("token usage storage", () => {
           input: 1,
           output: 2,
         },
-        pricingCurrency: "USD",
+        pricingCurrency: "CNY",
         providerName: "anthropic",
         source: "provider",
       }),
     ).toEqual({
-      currency: "USD",
-      source: "upstream",
-      total_cost_nanos: 292_841,
+      currency: "CNY",
+      source: "config",
+      total_cost_nanos: 20_000,
     })
   })
+
+  test.each([0, 0.125])(
+    "estimates OpenCode Go usage locally when the reported cost is %s",
+    async (cost) => {
+      installModelsDevCatalog(modelsDevCatalogFixture)
+      recordTokenUsageEvent({
+        source: "provider",
+        providerName: "opencode-go",
+        endpoint: "responses",
+        model: "deepseek-v4.1-flash",
+        ...normalizeOpenAIUsage({
+          cost,
+          prompt_tokens: 307_189,
+          prompt_tokens_details: { cached_tokens: 3_584 },
+          completion_tokens: 375,
+        }),
+      })
+      expect((await fetchEventsPage()).items[0]?.cost).toMatchObject({
+        currency: "USD",
+        source: "builtin",
+        total_cost_nanos: 45_776_502,
+      })
+    },
+  )
 
   test("keeps GPT-5.6 Terra and Luna standard prices above 272K", () => {
     const expectedCosts = [

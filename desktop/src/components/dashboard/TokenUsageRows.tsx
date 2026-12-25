@@ -4,12 +4,13 @@ import {
   formatOutputSpeed,
   formatTokenCost,
   formatTokenCosts,
+  formatUsdFromNano,
 } from '../../lib/token-usage-format'
 import type {
   TokenUsageEventRecord,
   TokenUsageModelSummary,
   TokenUsageSessionSummary,
-} from '../../types/ipc'
+} from '../../../shared/types/ipc'
 import { TokenUsageValueLines } from '../TokenUsageMetric'
 
 import {
@@ -17,18 +18,27 @@ import {
   formatCellText,
   formatEventTime,
   formatTokenCount,
+  getTokenUsageCostLines,
   type DashboardTranslateFn,
 } from './dashboard-format'
 
 export function TokenUsageModelRow({
   model,
+  t,
 }: {
   model: TokenUsageModelSummary
+  t: DashboardTranslateFn
 }) {
   return (
     <tr className="border-b border-line-soft last:border-b-0">
       <td className="truncate px-2.5 py-1.5 text-ink" title={model.model}>
         {model.model}
+      </td>
+      <td
+        className="whitespace-nowrap px-2.5 py-1.5 text-right font-semibold text-amber-700 dark:text-amber-400"
+        title={getTokenUsageCostLines(model, t).join('\n')}
+      >
+        {formatUsdFromNano(model.total_nano_aiu)}
       </td>
       <td className="px-2.5 py-1.5 text-right text-ink-soft">
         {formatTokenCount(model.request_count)}
@@ -68,8 +78,10 @@ export function TokenUsageModelRow({
 
 export function TokenUsageSessionRow({
   session,
+  t,
 }: {
   session: TokenUsageSessionSummary
+  t: DashboardTranslateFn
 }) {
   const sessionId = formatCellText(session.session_id)
   return (
@@ -79,6 +91,12 @@ export function TokenUsageSessionRow({
         title={sessionId}
       >
         {sessionId}
+      </td>
+      <td
+        className="whitespace-nowrap px-2.5 py-1.5 text-right font-semibold text-amber-700 dark:text-amber-400"
+        title={getTokenUsageCostLines(session, t).join('\n')}
+      >
+        {formatUsdFromNano(session.total_nano_aiu)}
       </td>
       <td className="px-2.5 py-1.5 text-right text-ink-soft">
         {formatTokenCount(session.request_count)}
@@ -113,7 +131,9 @@ export function TokenUsageSessionRow({
 export function TokenUsageEventRow({
   event,
   t,
+  onTrace,
 }: {
+  onTrace?: (id: string) => void
   event: TokenUsageEventRecord
   t: DashboardTranslateFn
 }) {
@@ -130,7 +150,12 @@ export function TokenUsageEventRow({
       })
     : undefined
   return (
-    <tr className="border-b border-line-soft last:border-b-0">
+    <tr
+      className={`border-b border-line-soft last:border-b-0 ${event.request_id && onTrace ? 'cursor-pointer hover:bg-sunken' : ''}`}
+      onClick={() => {
+        if (event.request_id) onTrace?.(event.request_id)
+      }}
+    >
       <td
         className="whitespace-nowrap px-2.5 py-1.5 text-ink-soft"
         title={event.created_at_utc}
@@ -151,13 +176,13 @@ export function TokenUsageEventRow({
         )}
       </td>
       <td
-        className="max-w-[180px] truncate px-2.5 py-1.5 text-ink"
+        className="max-w-[140px] truncate px-2.5 py-1.5 text-ink"
         title={event.model}
       >
         {event.model}
       </td>
       <td
-        className="max-w-[240px] truncate px-2.5 py-1.5 font-mono text-ink-soft"
+        className="max-w-[210px] truncate px-2.5 py-1.5 font-mono text-ink-soft"
         title={formatCellText(event.session_id)}
       >
         {formatCellText(event.session_id)}
@@ -166,7 +191,21 @@ export function TokenUsageEventRow({
         className="max-w-[110px] truncate px-2.5 py-1.5 font-mono text-ink-soft"
         title={event.trace_id}
       >
-        {event.trace_id}
+        {event.request_id && onTrace ?
+          <button
+            className="truncate max-w-full underline decoration-dotted underline-offset-2"
+            title={t('dashboard.traceDetails')}
+            type="button"
+          >
+            {event.trace_id}
+          </button>
+        : event.trace_id}
+      </td>
+      <td
+        className="whitespace-nowrap px-2.5 py-1.5 text-right font-semibold text-amber-700 dark:text-amber-400"
+        title={getTokenUsageCostLines(event, t).join('\n')}
+      >
+        {formatUsdFromNano(event.total_nano_aiu)}
       </td>
       <td className="px-2.5 py-1.5 text-right text-ink-soft">
         {formatTokenCount(event.input_tokens)}

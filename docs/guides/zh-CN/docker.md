@@ -8,7 +8,29 @@
 
 仓库提供的 Compose 文件使用当前已发布的 `ghcr.io/caozhiyuan/copilot-api:latest` 镜像，无需在用户机器上构建镜像。它将 gateway 状态保存在 `/data`，并以非 root 的 `bun` 用户运行服务。
 
-### 使用 Docker Compose 快速启动
+如果发行版本已发布原生镜像，可在 `.env` 中设置 `COPILOT_API_IMAGE=ghcr.io/caozhiyuan/copilot-api:latest-native`。如需固定版本，请使用该版本实际发布的 `v<版本号>-native` 标签。
+
+## 集群版本
+
+多副本共享 PostgreSQL 和 Redis 请参照[集群部署指南](cluster.md)。使用 `-native-cluster` 镜像（`latest-native-cluster` 或固定版本的 `v<版本号>-native-cluster`，支持 Linux amd64/arm64）。本地构建可用 `docker build --target native-cluster -t copilot-api:native-cluster .`，并设置 `COPILOT_API_IMAGE=copilot-api:native-cluster`。同版本源码也支持 `bun run build:native:cluster`，生成宿主机程序 `dist-native/copilot-api-native-cluster`（Windows 带 `.exe`）。
+
+npm、Desktop、普通 Docker 镜像和普通 native 构建不包含集群适配器，检测到共享后端配置会拒绝启动。从实验版集群升级时，保留数据和加密密钥，重启前先切换到集群版。
+
+## 使用本地构建的原生镜像
+
+在 `.env` 中设置 `COPILOT_API_IMAGE=copilot-api:native`，然后在仓库根目录执行以下命令，不用再走下面的远端镜像快速启动流程。将 `YOUR_GATEWAY_API_KEY` 替换为强密钥。如果已配置 GitHub token，可跳过登录命令。
+
+```sh
+docker build --target native -t copilot-api:native .
+mkdir -p copilot-data
+docker compose run --pull never --rm copilot-api --auth keys --add YOUR_GATEWAY_API_KEY
+docker compose run --pull never --rm copilot-api --auth login
+docker compose up -d --pull never
+```
+
+使用本地镜像时，不要执行 `docker compose pull`。
+
+## 使用 Docker Compose 快速启动
 
 在仓库根目录执行以下命令。将 `YOUR_GATEWAY_API_KEY` 替换为客户端访问 gateway 时使用的强密钥：
 

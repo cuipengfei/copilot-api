@@ -4,7 +4,7 @@
 
 ## API Authentication
 
-- **Protected non-admin routes:** All routes except `/`, `/usage-viewer`, and `/usage-viewer/` require authentication when `auth.apiKeyConfigs` is non-empty. Non-loopback listeners require a non-empty key configuration at startup and continue failing closed if the keys are later cleared.
+- **Protected non-admin routes:** When `auth.apiKeyConfigs` is non-empty, ordinary routes require authentication. `/`, `/health`, and GET/HEAD requests for the `/console` shell and static assets are public. Read-only reports use a regular API key for the `/token-usage` and `/usage` endpoints when authentication is enabled. Non-loopback listeners require a non-empty key configuration at startup and continue failing closed if the keys are later cleared.
 - **Admin routes:** All `/admin/*` routes require `auth.adminApiKey`. If it is missing, the server generates one at startup and persists it to `config.json` before serving requests.
 - **Allowed auth headers:**
   - `x-api-key: <your_key>`
@@ -37,10 +37,11 @@ These endpoints mimic the OpenAI API structure.
 
 | Endpoint                    | Method | Description                                                      |
 | --------------------------- | ------ | ---------------------------------------------------------------- |
-| `POST /v1/responses`        | `POST` | Generates model responses using the OpenAI Responses API format. Supports `Content-Encoding: zstd` request bodies and `provider/model` aliases for `openai-responses` providers. Zstd request decompression is limited to Responses routes, including provider-scoped aliases. For models served through GitHub Copilot's Responses API, a request whose input has 45 or more images, counting message and tool-output images, returns `context_length_exceeded` without being sent upstream (`response.failed` when streamed, HTTP `400` otherwise), unless the input ends with `compaction_trigger`. Some Copilot models reject requests with more than 50 images, counting earlier turns, so clients such as Codex compact first. |
+| `POST /v1/responses`        | `POST` | Generates model responses using the OpenAI Responses API format. Supports `Content-Encoding: zstd` request bodies and `provider/model` aliases for `openai-responses` providers. Zstd request decompression is limited to Responses routes, including provider-scoped aliases. For models served through GitHub Copilot's Responses API, a request whose input reaches the `responsesImageSoftLimit` threshold (default: 45 images), counting message and tool-output images, returns `context_length_exceeded` without being sent upstream (`response.failed` when streamed, HTTP `400` otherwise), unless the input ends with `compaction_trigger`. Some Copilot models reject requests with more than 50 images, counting earlier turns, so clients such as Codex compact first. |
 | `POST /v1/chat/completions` | `POST` | Creates a model response for the given chat conversation. Supports `provider/model` aliases for `openai-compatible` providers and can be used without Copilot when the target provider is configured. |
-| `GET /v1/models`            | `GET`  | Lists Copilot models plus enabled provider models using `provider/model-id` IDs. Requests from Codex clients (`User-Agent` beginning with `codex`) receive the merged Codex-format catalog, excluding image-only models. |
+| `GET /v1/models`            | `GET`  | Lists Copilot models plus enabled provider models using `provider/model-id` IDs. Requests from Codex clients (`User-Agent` beginning with `codex`) receive the merged Codex-format catalog, excluding image-only and decision models. |
 | `POST /v1/embeddings`       | `POST` | Creates an embedding vector representing the input text.         |
+| `POST /v1/decisions`        | `POST` | Unified OpenAI Decisions endpoint (also available at `POST /decisions`) for non-streaming `predicate`, `choice`, and `score` probability evaluations. Models advertising `/v1/decisions` (such as `gpt-6-luna-decisions`) pass through natively, while models advertising `/v1/systemone` (such as `microsoft-decision-1-1`) are translated bidirectionally by the gateway (System One routes reject image inputs). Token usage is recorded under `endpoint: "decisions"`. |
 
 Chat Completions streams are complete after `[DONE]` or a chunk with a string `finish_reason`; usage arriving afterward is still recorded. A stream that ends without either terminal signal emits an `incomplete_stream` error. Upstream errors remain failures even when a terminal signal is present. Messages streams require their protocol completion event, and malformed or interrupted streams retain any usage already received.
 
@@ -50,9 +51,9 @@ Chat Completions streams are complete after `[DONE]` or a chunk with a string `f
 
 Chat models missing from the catalog receive no additional built-in entries. A provider-scoped request with no valid cached models returns `503` (`service_unavailable`); aggregation skips empty catalogs. Capabilities, limits, and USD prices come from the catalog, with explicit model settings taking priority.
 
-The ordinary aggregated OpenAI-format `GET /models` and `GET /v1/models` catalogs include built-in GitHub Copilot, Codex, and xAI image models by default for available providers and do not apply `agentsModels`. The desktop Dashboard's Available Models and the web viewer's Models tab use these ordinary model endpoints with no extra query parameter.
+The ordinary aggregated OpenAI-format `GET /models`, `GET /v1/models`, and `GET /admin/models` catalogs include built-in GitHub Copilot, Codex, and xAI image models plus GitHub Copilot decision models (such as `gpt-6-luna-decisions` and `microsoft-decision-1-1`) by default for available providers and do not apply `agentsModels`. The desktop Dashboard's Available Models and the web viewer's Models tab use these ordinary model endpoints with no extra query parameter.
 
-Claude, Codex, and DeepSeek client catalogs always exclude image-only models, even when `agentsModels` explicitly selects them. Chat models that accept image input or produce both text and images remain subject to the normal selection rules. OpenCode discovery continues to include image-only models when their providers are available and `agentsModels` allows them; explicit lists must include the raw upstream image ID, such as `gpt-image-2` under `codex`.
+Claude, Codex, and DeepSeek client catalogs always exclude image-only models, even when `agentsModels` explicitly selects them; Claude, Codex, DeepSeek, and OpenCode client catalogs also exclude decision models. Chat models that accept image input or produce both text and images remain subject to the normal selection rules. OpenCode discovery continues to include image-only models when their providers are available and `agentsModels` allows them; explicit lists must include the raw upstream image ID, such as `gpt-image-2` under `codex`.
 
 All models.dev lists exclude deprecated models and those released before `2026-05-01`, including explicit display selections. Models without a valid `release_date` remain listed.
 
@@ -189,6 +190,12 @@ These endpoints are reserved for local administrative actions and only accept `a
 The reload endpoint requires no request body and returns `{ configPath, reloaded: true }`. After changing the admin key on disk, authenticate the reload with the previous active key. Invalid JSON preserves the last working configuration. The desktop calls this endpoint automatically after saving gateway configuration.
 
 Set `COPILOT_API_LOG_FORMAT=json` to write handler log files as newline-delimited JSON (`timestamp`, `level`, `logger`, optional `traceId`, `message`) instead of plain text.
+
+Start the gateway with `--verbose` and search `execution-YYYY-MM-DD.log` by `traceId` to follow a request. The log directory defaults to `logs` under the application data directory. Set `COPILOT_API_LOG_DIR` to override it. Which events appear depends on how the gateway handles the request.
+
+- `execution.attempt` records each attempt in the model or API key failover loop, including the first call. Direct requests to `/:provider/v1/messages` or `/:provider/v1/responses` with a single API key and the default strategy can bypass this loop and produce no attempt event.
+- `execution.usage` records input, output, cache, and total token counts when the gateway accounts for usage.
+- `execution.end` records the outcome and duration when a tracked request finishes, including failures and cancellations.
 
 Provider management supports revision checks on saves and deletions.
 

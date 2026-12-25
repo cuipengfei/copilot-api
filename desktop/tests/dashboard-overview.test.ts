@@ -6,8 +6,9 @@ import { createTestDom } from './helpers/dom'
 
 import App from '../src/App'
 import { LanguageProvider, useLanguage } from '../src/contexts/LanguageContext'
-import type { LangPreference } from '../src/locales'
+import type { LangPreference } from '../shared/locales'
 import DashboardPage from '../src/pages/DashboardPage'
+import { formatUsdFromNano } from '../src/lib/token-usage-format'
 import type {
   AppUpdateStatus,
   DesktopAuthMode,
@@ -19,12 +20,21 @@ import type {
   TokenUsagePeriod,
   TokenUsageSessionsPage,
   TokenUsageSummary,
-} from '../src/types/ipc'
+} from '../shared/types/ipc'
+
+const aiuCosts = {
+  nano_cost_input: 100_000_000_000,
+  nano_cost_output: 125_000_000_000,
+  nano_cost_cache_read: 20_000_000_000,
+  nano_cost_cache_write: 5_000_000_000,
+  total_nano_aiu: 250_000_000_000,
+}
 
 const summary: TokenUsageSummary = {
   period: 'today',
   range: { start_ms: 0, end_ms: 1, start_utc: '', end_utc: '' },
   totals: {
+    ...aiuCosts,
     request_count: 10,
     input_tokens: 200,
     output_tokens: 9000,
@@ -408,6 +418,9 @@ describe('dashboard overview', () => {
     expect(providerCard.parentElement?.children[1]).toBe(providerCard)
     expect(modelsCard.parentElement?.firstElementChild).toBe(modelsCard)
     expect(providerCard.parentElement).not.toBe(modelsCard.parentElement)
+    const grid = modelsCard.parentElement?.parentElement
+    expect(grid?.classList.contains('flex-none')).toBe(true)
+    expect(grid?.classList.contains('md:flex-1')).toBe(true)
     expect(
       [...container.querySelectorAll('h3')].map((node) => node.textContent),
     ).not.toContain('Token usage')
@@ -416,6 +429,14 @@ describe('dashboard overview', () => {
     expect(container.textContent).not.toContain('GitHub Copilot Quota')
     expect(container.textContent).not.toContain('Premium used')
     expect(container.textContent).not.toContain('Quota reset')
+  })
+
+  test('opens the running desktop gateway console without embedding credentials', async () => {
+    const openUrl = mock(async (_url: string) => {})
+    window.electronAPI.openUrl = openUrl
+    await render()
+    await clickButton('Open Web Console ↗')
+    expect(openUrl).toHaveBeenCalledWith('http://127.0.0.1:4141/console')
   })
 
   test('places a usage snapshot above providers and service addresses', async () => {
@@ -488,11 +509,10 @@ describe('dashboard overview', () => {
 
     const providerCard = cardByTitle('Providers')
     expect(providerCard.textContent).not.toContain('dashscope')
-    expect(
-      [...providerCard.querySelectorAll('div')].some((node) =>
-        node.className.includes('h-[140px]'),
-      ),
-    ).toBe(true)
+    const list = providerCard.querySelector('[aria-label="Loading…"]')
+    expect(list?.className).toContain('max-h-[140px]')
+    expect(list?.className).toContain('min-h-[104px]')
+    expect(list?.className).toContain('md:[@media(height<650px)]:min-h-8')
     expect(
       [...(usageCard.parentElement?.children ?? [])].map(
         (node) => node.querySelector('h3')?.textContent,
@@ -683,7 +703,18 @@ describe('dashboard overview', () => {
       costs: [
         { currency: 'EUR', amount: 2.5, total_cost_nanos: 2_500_000_000 },
       ],
-      expected: [{ label: 'Cost (EUR)', value: 'EUR 2.500000' }],
+      expected: [{ label: 'Cost (EUR)', value: '€2.500000' }],
+    },
+    {
+      name: 'JPY and custom currency',
+      costs: [
+        { currency: 'JPY', amount: 300, total_cost_nanos: 300_000_000_000 },
+        { currency: 'GBP', amount: 1.5, total_cost_nanos: 1_500_000_000 },
+      ],
+      expected: [
+        { label: 'Cost (JPY)', value: 'JP¥300.000000' },
+        { label: 'Cost (GBP)', value: 'GBP 1.500000' },
+      ],
     },
     {
       name: 'no recorded costs',
@@ -703,6 +734,7 @@ describe('dashboard overview', () => {
 
       const labels = metricLabels()
       expect(labels).toEqual([
+        'Copilot AIU Cost',
         'Total',
         'Input',
         'Output',
@@ -717,6 +749,247 @@ describe('dashboard overview', () => {
       }
     })
   }
+})
+
+describe('AIU cost display', () => {
+  const formats: Array<[number | null | undefined, string]> = [
+    [250_000_000_000, '$2.500000'],
+    [123_456_789_000, '$1.234568'],
+    [100_000, '$0.000001'],
+    [0, '$0.000000'],
+    [null, '—'],
+    [undefined, '—'],
+    [Number.NaN, '—'],
+    [Number.POSITIVE_INFINITY, '—'],
+    [Number.NEGATIVE_INFINITY, '—'],
+  ]
+  test.each(formats)('formats %s as %s', (value, expected) => {
+    expect(formatUsdFromNano(value)).toBe(expected)
+  })
+
+  const emptyCosts: Array<[string, number | null | undefined, string]> = [
+    ['zero', 0, '$0.000000'],
+    ['NULL', null, '—'],
+    ['explicit undefined', undefined, '—'],
+  ]
+  test.each(emptyCosts)(
+    'preserves AIU fields containing %s',
+    async (_name, value, expected) => {
+      const costs = {
+        nano_cost_input: value,
+        nano_cost_output: value,
+        nano_cost_cache_read: value,
+        nano_cost_cache_write: value,
+        total_nano_aiu: value,
+      }
+      const totals = { ...summary.totals, ...costs }
+      fetchUsageSummary.mockResolvedValue({
+        ...summary,
+        totals,
+        byModel: [
+          {
+            ...totals,
+            model: 'empty-aiu-model',
+            average_first_token_ms: null,
+            output_tokens_per_second: null,
+          },
+        ],
+      })
+      const events = createEventsPage(1)
+      Object.assign(events.items[0], costs)
+      window.electronAPI.fetchTokenUsageEvents = mock(() =>
+        Promise.resolve(events),
+      )
+      window.electronAPI.fetchTokenUsageSessions = mock(() =>
+        Promise.resolve({
+          ...emptySessionsPage(),
+          items: [{ ...totals, session_id: 'empty-aiu-session' }],
+          total: 1,
+          total_pages: 1,
+        }),
+      )
+      await render()
+      await clickButton('Token usage')
+      const title = `Input Cost: ${expected}\nOutput Cost: ${expected}\nCache Read Cost: ${expected}\nCache Write Cost: ${expected}`
+      expect(metricLabels()[0]).toBe('Copilot AIU Cost')
+      expect(metricText('Copilot AIU Cost')).toBe(`${expected}Copilot AIU Cost`)
+      const label = [...container.querySelectorAll('div')].find(
+        (node) =>
+          node.childElementCount === 0
+          && node.textContent === 'Copilot AIU Cost',
+      )!
+      expect(
+        label.parentElement!.querySelector('div[title]')?.getAttribute('title'),
+      ).toBe(title)
+      const model = container.querySelector('td[title="empty-aiu-model"]')!
+      const modelCell = model.closest('tr')!.querySelectorAll('td')[1]
+      expect(modelCell.textContent).toBe(expected)
+      expect(modelCell.title).toBe(title)
+      const trace = container.querySelector('td[title="trace-0"]')!
+      const eventCell = trace.closest('tr')!.querySelectorAll('td')[5]
+      expect(eventCell.textContent).toBe(expected)
+      expect(eventCell.title).toBe(title)
+      await clickButton('Session breakdown')
+      const session = container.querySelector('td[title="empty-aiu-session"]')!
+      const sessionCell = session.closest('tr')!.querySelectorAll('td')[1]
+      expect(sessionCell.textContent).toBe(expected)
+      expect(sessionCell.title).toBe(title)
+    },
+  )
+
+  test.each([
+    [
+      'en',
+      'Token usage',
+      'Copilot AIU Cost',
+      'Session breakdown',
+      'Input Cost: $1.000000\nOutput Cost: $1.250000\nCache Read Cost: $0.200000\nCache Write Cost: $0.050000',
+    ],
+    [
+      'zh',
+      'Token 使用',
+      'Copilot AIU 成本',
+      'Session 明细',
+      '输入成本: $1.000000\n输出成本: $1.250000\n缓存读取成本: $0.200000\n缓存写入成本: $0.050000',
+    ],
+  ])(
+    'renders AIU costs and breakdowns in %s',
+    async (lang, usageTab, aiuLabel, sessionTab, title) => {
+      window.localStorage.setItem('copilot-api-lang-pref', lang)
+      fetchUsageSummary.mockResolvedValue({
+        ...summary,
+        byModel: [
+          {
+            ...summary.totals,
+            model: 'aiu-model',
+            average_first_token_ms: null,
+            output_tokens_per_second: null,
+          },
+        ],
+      })
+      const events = createEventsPage(1)
+      Object.assign(events.items[0], aiuCosts)
+      events.items[0].cost = {
+        ...summary.totals.costs[0],
+        source: 'model-pricing',
+      }
+      window.electronAPI.fetchTokenUsageEvents = mock(() =>
+        Promise.resolve(events),
+      )
+      window.electronAPI.fetchTokenUsageSessions = mock(() =>
+        Promise.resolve({
+          ...emptySessionsPage(),
+          items: [{ ...summary.totals, session_id: 'aiu-session' }],
+          total: 1,
+          total_pages: 1,
+        }),
+      )
+      await render()
+      await clickButton(usageTab)
+      expect(metricText(aiuLabel)).toBe(`$2.500000${aiuLabel}`)
+      const label = [...container.querySelectorAll('div')].find(
+        (node) => node.childElementCount === 0 && node.textContent === aiuLabel,
+      )!
+      expect(
+        label.parentElement!.querySelector('div[title]')?.getAttribute('title'),
+      ).toBe(title)
+
+      const model = container.querySelector('td[title="aiu-model"]')!
+      const modelCells = model.closest('tr')!.querySelectorAll('td')
+      expect(modelCells[1].textContent).toBe('$2.500000')
+      expect(modelCells[1].title).toBe(title)
+      expect(modelCells[modelCells.length - 1].textContent).toBe('$1.250000')
+
+      const trace = container.querySelector('td[title="trace-0"]')!
+      const eventCells = trace.closest('tr')!.querySelectorAll('td')
+      expect(eventCells[5].textContent).toBe('$2.500000')
+      expect(eventCells[5].title).toBe(title)
+      expect(eventCells[eventCells.length - 1].textContent).toBe('$1.250000')
+
+      await clickButton(sessionTab)
+      const session = container.querySelector('td[title="aiu-session"]')!
+      const sessionCells = session.closest('tr')!.querySelectorAll('td')
+      expect(sessionCells[1].textContent).toBe('$2.500000')
+      expect(sessionCells[1].title).toBe(title)
+      expect(sessionCells[sessionCells.length - 1].textContent).toBe(
+        '$1.250000',
+      )
+    },
+  )
+
+  test('shows component costs when the AIU total is omitted', async () => {
+    const totals = { ...summary.totals }
+    delete totals.total_nano_aiu
+    delete totals.nano_cost_output
+    delete totals.nano_cost_cache_read
+    delete totals.nano_cost_cache_write
+    fetchUsageSummary.mockResolvedValue({ ...summary, totals })
+    await render()
+    await clickButton('Token usage')
+    expect(metricLabels()[0]).toBe('Copilot AIU Cost')
+    expect(metricText('Copilot AIU Cost')).toBe('—Copilot AIU Cost')
+    const label = [...container.querySelectorAll('div')].find(
+      (node) =>
+        node.childElementCount === 0 && node.textContent === 'Copilot AIU Cost',
+    )!
+    expect(
+      label.parentElement!.querySelector('div[title]')?.getAttribute('title'),
+    ).toBe(
+      'Input Cost: $1.000000\nOutput Cost: —\nCache Read Cost: —\nCache Write Cost: —',
+    )
+  })
+
+  test('hides the AIU metric when legacy payloads omit all cost fields', async () => {
+    const totals = { ...summary.totals }
+    delete totals.total_nano_aiu
+    delete totals.nano_cost_input
+    delete totals.nano_cost_output
+    delete totals.nano_cost_cache_read
+    delete totals.nano_cost_cache_write
+    fetchUsageSummary.mockResolvedValue({
+      ...summary,
+      totals,
+      byModel: [
+        {
+          ...totals,
+          model: 'legacy-aiu-model',
+          average_first_token_ms: null,
+          output_tokens_per_second: null,
+        },
+      ],
+    })
+    window.electronAPI.fetchTokenUsageEvents = mock(() =>
+      Promise.resolve(createEventsPage(1)),
+    )
+    window.electronAPI.fetchTokenUsageSessions = mock(() =>
+      Promise.resolve({
+        ...emptySessionsPage(),
+        items: [{ ...totals, session_id: 'legacy-aiu-session' }],
+        total: 1,
+        total_pages: 1,
+      }),
+    )
+    await render()
+    await clickButton('Token usage')
+    expect(metricLabels()).not.toContain('Copilot AIU Cost')
+    expect(metricText('Copilot AIU Cost')).toBeUndefined()
+    expect(metricText('Cost (USD)')).toBe('$1.250000Cost (USD)')
+    const title =
+      'Input Cost: —\nOutput Cost: —\nCache Read Cost: —\nCache Write Cost: —'
+    const model = container.querySelector('td[title="legacy-aiu-model"]')!
+    const modelCell = model.closest('tr')!.querySelectorAll('td')[1]
+    expect(modelCell.textContent).toBe('—')
+    expect(modelCell.title).toBe(title)
+    const trace = container.querySelector('td[title="trace-0"]')!
+    const eventCell = trace.closest('tr')!.querySelectorAll('td')[5]
+    expect(eventCell.textContent).toBe('—')
+    expect(eventCell.title).toBe(title)
+    await clickButton('Session breakdown')
+    const session = container.querySelector('td[title="legacy-aiu-session"]')!
+    const sessionCell = session.closest('tr')!.querySelectorAll('td')[1]
+    expect(sessionCell.textContent).toBe('—')
+    expect(sessionCell.title).toBe(title)
+  })
 })
 
 describe('usage timing display', () => {
@@ -745,7 +1018,7 @@ describe('usage timing display', () => {
     await render()
     await clickButton(label)
     const trace = container.querySelector('td[title="trace-0"]')!
-    const cell = trace.closest('tr')!.querySelectorAll('td')[9]
+    const cell = trace.closest('tr')!.querySelectorAll('td')[10]
     expect(cell.textContent).toBe('5.00 s🛡 +3.00 s')
     expect(cell.title).toBe(title)
     expect(cell.querySelector('div')?.className).toContain('text-ink-faint')
@@ -781,11 +1054,12 @@ describe('usage timing display', () => {
     const details = tables.find((table) =>
       table.textContent?.includes('trace-0'),
     )!
-    expect(details.className).toContain('min-w-[1140px]')
+    expect(details.className).toContain('min-w-[1260px]')
     expect(
       [...models.querySelectorAll('th')].map((cell) => cell.textContent),
     ).toEqual([
       'Model',
+      'Copilot AIU Cost',
       'Requests',
       'Input',
       'Output',
@@ -808,6 +1082,7 @@ describe('usage timing display', () => {
       'Model',
       'Session',
       'Trace',
+      'Copilot AIU Cost',
       'Input',
       'Output',
       'Cache read',
@@ -820,7 +1095,7 @@ describe('usage timing display', () => {
     expect(rows[0].textContent).not.toContain('250 ms')
     expect(rows[0].textContent).not.toContain('10.0 tok/s')
     expect(rows[0].textContent).toContain('2.25 s')
-    expect(rows[0].querySelectorAll('td')).toHaveLength(12)
+    expect(rows[0].querySelectorAll('td')).toHaveLength(13)
   })
 
   test('uses latest translation on unexpected server stop after language switch', async () => {

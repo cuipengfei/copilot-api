@@ -1,6 +1,16 @@
 import type { MiddlewareHandler } from "hono/types"
 
-import { apiKeyPolicyMiddleware } from "./lib/auth/api-key-policy"
+import {
+  isSharedModelConfigReady,
+  withCachedModelConfig,
+  withFreshSharedConfig,
+  usesSharedConfig,
+  ConfigUnavailableError,
+} from "@copilot-api/runtime/config/shared-config-context"
+import {
+  apiKeyPolicyMiddleware,
+  postgresUsageAdmission,
+} from "./lib/auth/api-key-policy"
 import {
   appendGatewayLog,
   GATEWAY_INSTANCE_HEADER,
@@ -19,12 +29,12 @@ import { createConsoleRoutes } from "./routes/console/route"
 import { Hono, type Context } from "hono"
 import { cors } from "hono/cors"
 import { logger } from "hono/logger"
-import fsPromises from "node:fs/promises"
 
 import {
   createAuthMiddleware,
   getConfiguredAdminApiKeys,
 } from "./lib/auth/request-auth"
+import { isRateLimitedRequest } from "./lib/auth/api-key-rate-limit"
 import { traceIdMiddleware } from "./lib/http/trace"
 import type { GatewayPlugins } from "./lib/plugins/gateway-plugins"
 import { requestEventsMiddleware } from "./lib/http/request-events"
@@ -44,7 +54,7 @@ import { providerModelRoutes } from "./routes/provider/models/route"
 import { providerResponsesRoutes } from "./routes/provider/responses/route"
 import { responsesRoutes } from "./routes/responses/route"
 import { systemOneRoutes } from "./routes/systemone/route"
-import { tokenUsageRoute } from "./routes/token-usage/route"
+import { requestTraceRoute, tokenUsageRoute } from "./routes/token-usage/route"
 import { usageRoute } from "./routes/usage/route"
 import { videoRoutes } from "./routes/videos/route"
 import {
@@ -74,29 +84,6 @@ function resolveSameOriginCorsOrigin(
   }
 }
 
-let cachedUsageViewerHtml: Promise<string> | null = null
-
-function readUsageViewerHtml(): Promise<string> {
-  const usageViewerFileUrl = new URL("../pages/index.html", import.meta.url)
-  if (process.env.NODE_ENV !== "production") {
-    return fsPromises.readFile(usageViewerFileUrl, "utf8")
-  }
-
-  if (!cachedUsageViewerHtml) {
-    const pending: Promise<string> = fsPromises
-      .readFile(usageViewerFileUrl, "utf8")
-      .catch((error: unknown) => {
-        if (cachedUsageViewerHtml === pending) {
-          cachedUsageViewerHtml = null
-        }
-        throw error
-      })
-    cachedUsageViewerHtml = pending
-  }
-
-  return cachedUsageViewerHtml
-}
-
 export function createServer(options: CreateServerOptions = {}): Hono {
   const server = new Hono()
   const networkExposed = options.networkExposed ?? false
@@ -112,6 +99,33 @@ export function createServer(options: CreateServerOptions = {}): Hono {
   })
 
   server.use(traceIdMiddleware)
+  if (usesSharedConfig()) {
+    server.use("*", async (c, next) => {
+      try {
+        // Only inference endpoints may use the bounded snapshot. Admin auth,
+        // writes and readiness retain their live primary check.
+        if (
+          !c.req.path.startsWith("/admin/")
+          && isRateLimitedRequest(c.req.method, c.req.path)
+        )
+          return await withCachedModelConfig(next)
+        return await withFreshSharedConfig(() => {
+          if (
+            c.req.path.replace(/\/$/, "") === "/health"
+            && !isSharedModelConfigReady()
+          )
+            throw new ConfigUnavailableError()
+          return next()
+        })
+      } catch (error) {
+        if (!(error instanceof ConfigUnavailableError)) throw error
+        return c.json(
+          { error: { type: "config_unavailable", message: error.message } },
+          503,
+        )
+      }
+    })
+  }
   server.use("*", async (c, next) => {
     // /v1/messages 有自己的 IN/OUT 日志，跳过 Hono logger
     if (c.req.path.startsWith("/v1/messages")) {
@@ -144,17 +158,12 @@ export function createServer(options: CreateServerOptions = {}): Hono {
     "*",
     createAuthMiddleware({
       getApiKeys: options.getApiKeys,
-      allowUnauthenticatedPaths: [
-        "/",
-        "/health",
-        "/usage-viewer",
-        "/usage-viewer/",
-      ],
-      shouldSkipPath: (path) =>
+      allowUnauthenticatedPaths: ["/", "/health"],
+      shouldSkipPath: (path, method) =>
         path.startsWith("/admin/")
-        || path === "/console"
-        || path.startsWith("/console/"),
-      allowWhenNoApiKeys: !networkExposed,
+        || ((method === "GET" || method === "HEAD")
+          && (path === "/console" || path.startsWith("/console/"))),
+      allowWhenNoApiKeys: !networkExposed && !usesSharedConfig(),
     }),
   )
   server.use("/admin/*", async (c, next) => {
@@ -170,6 +179,40 @@ export function createServer(options: CreateServerOptions = {}): Hono {
     }),
   )
 
+  if (usesSharedConfig()) {
+    server.use("/admin/config/document/*", (c) =>
+      Promise.resolve(
+        c.json(
+          {
+            error: {
+              type: "unsupported",
+              message:
+                "The raw config editor is disabled in shared config mode. Use the offline config tool.",
+            },
+          },
+          409,
+        ),
+      ),
+    )
+    server.use("/admin/auth/*", async (c, next) => {
+      if (c.req.method === "GET" || c.req.method === "HEAD") return next()
+      // OAuth/account mutations change node-local credential files before a
+      // config write. They cannot be atomic across replicas.
+      if (c.req.path === "/admin/auth/providers") return next()
+      return c.json(
+        {
+          error: {
+            type: "unsupported",
+            message:
+              "Node-local credential management is disabled in shared config mode.",
+          },
+        },
+        409,
+      )
+    })
+  }
+  if (process.env.COPILOT_API_POSTGRES_URL !== undefined)
+    server.use("*", postgresUsageAdmission)
   server.use("*", apiKeyPolicyMiddleware)
 
   server.use(
@@ -179,8 +222,6 @@ export function createServer(options: CreateServerOptions = {}): Hono {
 
   server.get("/", (c) => c.text("Server running"))
   server.route("/health", createHealthRoute({ startedAtMs: serverStartedAtMs }))
-  server.get("/usage-viewer", async (c) => c.html(await readUsageViewerHtml()))
-  server.get("/usage-viewer/", (c) => c.redirect("/usage-viewer", 301))
   server.route(
     "/console",
     createConsoleRoutes({ webDir: options.consoleWebDir }),
@@ -204,13 +245,15 @@ export function createServer(options: CreateServerOptions = {}): Hono {
   )
   server.route("/models", modelRoutes)
   server.route("/admin/models", modelRoutes)
-  server.route("/embeddings", embeddingRoutes)
   server.route("/decisions", decisionRoutes)
+  server.route("/embeddings", embeddingRoutes)
   server.route("/systemone", systemOneRoutes)
   server.route("/usage", usageRoute)
   server.route("/admin/usage", usageRoute)
   server.route("/token-usage", tokenUsageRoute)
   server.route("/admin/token-usage", tokenUsageRoute)
+  server.route("/token-usage/traces", requestTraceRoute)
+  server.route("/admin/token-usage/traces", requestTraceRoute)
   server.route("/admin/api-keys", apiKeyAdminRoutes)
   server.route("/admin/clients", clientsAdminRoutes)
   server.route("/responses", responsesRoutes)
@@ -221,8 +264,8 @@ export function createServer(options: CreateServerOptions = {}): Hono {
   // Compatibility with tools that expect v1/ prefix
   server.route("/v1/chat/completions", completionRoutes)
   server.route("/v1/models", modelRoutes)
-  server.route("/v1/embeddings", embeddingRoutes)
   server.route("/v1/decisions", decisionRoutes)
+  server.route("/v1/embeddings", embeddingRoutes)
   server.route("/v1/systemone", systemOneRoutes)
   server.route("/v1/responses", responsesRoutes)
   server.route("/v1/alpha/search", alphaSearchRoutes)

@@ -60,6 +60,7 @@ const {
       if (copilotAccountId !== undefined) throw error
       throw new Error(
         `Configuration saved, but refresh failed: ${(error as Error).message}`,
+        { cause: error },
       )
     }
   },

@@ -261,6 +261,7 @@ const {
   closeAllPooledWebSockets,
   createPooledWebSocketStream,
   getResponsesWebSocketPoolDiagnostics,
+  MAX_POOLED_WEBSOCKET_AGE_MS,
   ResponsesWebSocketInactivityTimeoutError,
   ResponsesWebSocketMessageTooLargeError,
   ResponsesWebSocketOpenTimeoutError,
@@ -557,6 +558,45 @@ test("Responses websocket handshake omits Copilot-Session-Token even with a vali
   }
 })
 
+test("Responses websocket pool replaces a connection once it reaches the maximum age", async () => {
+  let now = Date.now()
+  const dateNow = spyOn(Date, "now").mockImplementation(() => now)
+  try {
+    await collectResponsesStream("request-max-age")
+    now += MAX_POOLED_WEBSOCKET_AGE_MS - 1
+    await collectResponsesStream("request-max-age")
+    expect(MockWebSocket.instances).toHaveLength(1)
+
+    now += 1
+    await collectResponsesStream("request-max-age")
+
+    expect(MockWebSocket.instances).toHaveLength(2)
+    expect(MockWebSocket.instances[0]?.sent).toHaveLength(2)
+    expect(MockWebSocket.instances[0]?.readyState).toBe(MockWebSocket.CLOSED)
+    expect(MockWebSocket.instances[1]?.sent).toHaveLength(1)
+  } finally {
+    dateNow.mockRestore()
+  }
+})
+
+test("Responses websocket pool closes a connection that reaches the maximum age during a request", async () => {
+  let now = Date.now()
+  const dateNow = spyOn(Date, "now").mockImplementation(() => now)
+  MockWebSocket.autoComplete = false
+  try {
+    const request = collectResponsesStream("request-aged-in-flight")
+    await waitFor(() => MockWebSocket.instances[0]?.sent.length === 1)
+    now += MAX_POOLED_WEBSOCKET_AGE_MS
+    MockWebSocket.instances[0]?.completeLatestResponse()
+    await request
+
+    expect(MockWebSocket.instances[0]?.readyState).toBe(MockWebSocket.CLOSED)
+    await expectNextRequestUsesNewConnection("request-aged-in-flight")
+  } finally {
+    dateNow.mockRestore()
+  }
+})
+
 test("Responses websocket discards a connection after a server error event", async () => {
   MockWebSocket.autoComplete = false
   const chunksPromise = collectStreamChunks(
@@ -631,10 +671,12 @@ test.each([
   {
     name: "ordinary turn with a previous summary",
     input: replayedCopilotInput,
+    hinted: true,
   },
   {
     name: "nonterminal trigger",
     input: [{ type: "compaction_trigger" }, ...replayedCopilotInput],
+    hinted: true,
   },
   {
     name: "compaction without item state",
@@ -642,10 +684,11 @@ test.each([
       ...replayedCopilotInputWithoutState,
       { type: "compaction_trigger" },
     ],
+    hinted: false,
   },
 ])(
   "Responses websocket forwards rejected input without retry for $name",
-  async ({ input }) => {
+  async ({ input, hinted }) => {
     MockWebSocket.autoComplete = false
     const chunksPromise = collectStreamChunks(
       await startResponsesStream("request-rejected-input", [...input]),
@@ -656,9 +699,16 @@ test.each([
 
     const chunks = await chunksPromise
     expect(chunks.map((chunk) => chunk.event)).toEqual(["error"])
-    expect(chunks[0].data).toContain(
-      "input item ID does not belong to this connection",
-    )
+    const event = JSON.parse(chunks[0].data ?? "") as {
+      error: { message: string }
+      message: string
+    }
+    const expected =
+      hinted ?
+        "input item ID does not belong to this connection. Copilot no longer accepts earlier items in this conversation, for example after about 30 days or an account switch. Run /compact, then retry."
+      : "input item ID does not belong to this connection"
+    expect(event.error.message).toBe(expected)
+    expect(event.message).toBe(expected)
     expect(MockWebSocket.instances).toHaveLength(1)
   },
 )
@@ -1087,6 +1137,71 @@ test("Responses websocket stream failure includes the underlying reason", async 
   )
 })
 
+const largeRequestInput = "x".repeat(1024 * 1024)
+
+test("Responses websocket explains a large request that gets no reply before the connection is lost", async () => {
+  MockWebSocket.autoComplete = false
+  let now = 1_000_000
+  const dateNow = spyOn(Date, "now").mockImplementation(() => now)
+
+  try {
+    const response = await createResponses(
+      { input: largeRequestInput, model: "gpt-test", stream: true },
+      {
+        initiator: "user",
+        requestId: "request-1",
+        transport: "websocket",
+        vision: false,
+      },
+    )
+    const chunksPromise = collectStreamChunks(
+      response as AsyncIterable<unknown>,
+    )
+
+    await waitFor(() => MockWebSocket.instances[0]?.sent.length === 1)
+    now += 64_000
+    MockWebSocket.instances[0]?.emitError({ error: new Error("") })
+
+    const chunks = await chunksPromise
+
+    expect(chunks).toHaveLength(1)
+    expect(chunks[0]?.event).toBe("error")
+    expect(chunks[0]?.data).toContain(
+      '"message":"Upstream connection lost, Responses websocket stream error (no response in the 64 s after sending this 1.0 MiB request; a large request on a slow upload can take longer than the upstream allows, so retry on a faster network or with a smaller conversation)"',
+    )
+  } finally {
+    dateNow.mockRestore()
+  }
+})
+
+test("Responses websocket keeps the original error when the connection is lost after a reply", async () => {
+  MockWebSocket.autoComplete = false
+
+  const response = await createResponses(
+    { input: largeRequestInput, model: "gpt-test", stream: true },
+    {
+      initiator: "user",
+      requestId: "request-1",
+      transport: "websocket",
+      vision: false,
+    },
+  )
+  const chunksPromise = collectStreamChunks(response as AsyncIterable<unknown>)
+
+  await waitFor(() => MockWebSocket.instances[0]?.sent.length === 1)
+  MockWebSocket.instances[0]?.emitMessage(
+    JSON.stringify({ type: "response.created", sequence_number: 0 }),
+  )
+  MockWebSocket.instances[0]?.emitError({ error: new Error("") })
+
+  const chunks = await chunksPromise
+
+  expect(chunks.at(-1)?.event).toBe("error")
+  expect(chunks.at(-1)?.data).toContain(
+    '"message":"Upstream connection lost, Responses websocket stream error: "',
+  )
+})
+
 test("Responses websocket emits an error event when the websocket closes without a terminal response", async () => {
   MockWebSocket.autoComplete = false
 
@@ -1441,13 +1556,14 @@ const collectStreamChunks = async (
 }
 
 const waitFor = async (predicate: () => boolean): Promise<void> => {
-  for (let attempt = 0; attempt < 20; attempt += 1) {
+  const deadline = performance.now() + 500
+  while (performance.now() < deadline) {
     if (predicate()) {
       return
     }
 
     await new Promise<void>((resolve) => {
-      originalSetTimeout(resolve, 0)
+      originalSetTimeout(resolve, 1)
     })
   }
 

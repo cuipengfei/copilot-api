@@ -7,6 +7,7 @@ import {
   spyOn,
   test,
 } from 'bun:test'
+import type { ClientIntegrationsState } from '../shared/client-integrations'
 import type { BrowserWindow } from 'electron'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -29,7 +30,7 @@ import type {
   DesktopSettings,
   ServerKeysConfigUpdate,
   XaiAuthInfo,
-} from '../src/types/ipc'
+} from '../shared/types/ipc'
 
 type IpcHandler = (event: unknown, ...parameters: unknown[]) => unknown
 const handlers = new Map<string, IpcHandler>()
@@ -1429,6 +1430,10 @@ describe('desktop token usage sessions', () => {
   test('exposes session usage through the preload bridge', async () => {
     await import('../electron/preload')
     if (!preloadApi) throw new Error('Preload bridge was not exposed')
+    await preloadApi.fetchRequestTraces({ traceId: 'example' })
+    expect(rendererInvoke).toHaveBeenCalledWith('server:fetch-request-traces', {
+      traceId: 'example',
+    })
     await preloadApi.fetchTokenUsageSessions('today', 2, 5)
     expect(rendererInvoke).toHaveBeenCalledWith(
       'server:fetch-token-usage-sessions',
@@ -1622,7 +1627,7 @@ describe('desktop client integration IPC', () => {
     expect(rendererInvoke).toHaveBeenCalledWith('clients:open-config', 'claude')
     expect(rendererInvoke).toHaveBeenCalledWith('clients:setup', harnessInput)
   })
-  test('uses the actual running or saved gateway address and never supplies the admin key', async () => {
+  test('uses the actual running or saved gateway address and omits API keys from the integration state', async () => {
     spyOn(serverAuth, 'readManagedApiKeys').mockReturnValue([
       {
         id: 'model-restricted',
@@ -1633,42 +1638,22 @@ describe('desktop client integration IPC', () => {
       { id: 'disabled', key: 'disabled-key', name: 'Disabled', enabled: false },
     ])
     const runningState = (await invoke('clients:get-state', 'opencode')) as {
-      data: {
-        baseUrl: string
-        apiKeys: string[]
-        apiKeyNames?: Array<{ key: string; name: string }>
-        clients: Array<{ client: string }>
-        harnessProfiles: string[]
-      }
+      data: ClientIntegrationsState
     }
-    expect(runningState.data.baseUrl).toBe('http://127.0.0.1:4141')
-    expect(runningState.data.apiKeys).toEqual(['old-api'])
-    expect(runningState.data.apiKeyNames).toEqual([
-      { key: 'old-api', name: 'Team Key' },
-    ])
-    expect(runningState.data).toHaveProperty('restrictedKeys', [
-      { id: 'model-restricted', key: 'old-api' },
-    ])
-    expect(runningState.data).not.toHaveProperty('adminApiKey')
+    expect(runningState.data).toEqual({
+      baseUrl: 'http://127.0.0.1:4141',
+      clients: runningState.data.clients,
+      harnessProfiles: [],
+    })
     expect(runningState.data.clients.map((item) => item.client)).toEqual([
       'opencode',
     ])
-    expect(runningState.data.harnessProfiles).toEqual([])
-    const agyState = (await invoke('clients:get-state', 'agy')) as {
+    expect(await invoke('clients:get-state', 'agy')).toEqual({
       data: {
-        baseUrl: string
-        apiKeys: string[]
-        apiKeyNames?: Array<{ key: string; name: string }>
-        clients: Array<{ client: string }>
-        harnessProfiles: string[]
-      }
-    }
-    expect(agyState.data).toMatchObject({
-      baseUrl: 'http://127.0.0.1:4141',
-      apiKeys: ['old-api'],
-      apiKeyNames: [{ key: 'old-api', name: 'Team Key' }],
-      clients: [],
-      harnessProfiles: [],
+        baseUrl: 'http://127.0.0.1:4141',
+        clients: [],
+        harnessProfiles: [],
+      },
     })
     running = false
     settings.lastPort = 6161
@@ -1745,7 +1730,22 @@ describe('IPC submodules: shared, server-usage and window-shell', () => {
     )
 
     await invoke('shell:open-url', 'https://example.com')
-    expect(openExternal).toHaveBeenCalledWith('https://example.com')
+    expect(openExternal).toHaveBeenCalledWith('https://example.com/')
+    openExternal.mockClear()
+
+    await expect(
+      invoke('shell:open-url', 'file:///etc/passwd'),
+    ).rejects.toThrow('Blocked disallowed external URL')
+    await expect(
+      invoke('shell:open-url', 'javascript:alert(1)'),
+    ).rejects.toThrow('Blocked disallowed external URL')
+    await expect(
+      invoke('shell:open-url', 'https://user:pass@example.com'),
+    ).rejects.toThrow('Blocked disallowed external URL')
+    await expect(invoke('shell:open-url', 123)).rejects.toThrow(
+      'Blocked disallowed external URL',
+    )
+    expect(openExternal).not.toHaveBeenCalled()
 
     ipcListeners.get('window:reload')?.()
     ipcListeners.get('window:minimize')?.()
@@ -1869,6 +1869,13 @@ describe('IPC submodules: shared, server-usage and window-shell', () => {
       ok: true,
       url: 'http://127.0.0.1:4141/models',
     })
+    await invoke('server:fetch-request-traces', {
+      traceId: 'example',
+      apiKeyId: 'k/1',
+    })
+    expect(requestedUrls).toContain(
+      'http://127.0.0.1:4141/admin/token-usage/traces?api_key_id=k%2F1&period=today&page=1&trace_id=example',
+    )
     await invoke('server:fetch-token-usage', 'invalid_period', 'k/1')
     await invoke('server:fetch-token-usage-daily', 'last_7_days', 'k1')
     await invoke('server:fetch-token-usage-events', 'today', 0, -5, 'k1')

@@ -1,3 +1,4 @@
+import { usesSharedOAuth } from "@copilot-api/runtime/auth/shared-oauth"
 import { createHash } from "node:crypto"
 
 import type {
@@ -50,7 +51,7 @@ import {
 import { createResponsesHttpEventStream } from "~/services/responses-http"
 import {
   requestContext,
-  setPluginRequestActualModel,
+  prepareUpstreamAttempt,
 } from "~/lib/http/request-context"
 import consola from "consola"
 
@@ -168,6 +169,11 @@ const applyOpencodeCodexHeaders = (headers: Headers): void => {
 }
 
 export const requireCodexAuthContext = (): CodexAuthContext => {
+  if (usesSharedOAuth()) {
+    throw new Error(
+      "Shared Codex requests require an explicit OAuth credential",
+    )
+  }
   const { codexAccessToken: accessToken, codexAccountId: accountId } = state
 
   if (!accessToken) {
@@ -429,7 +435,13 @@ export async function forwardCodexResponses(
 ): Promise<CreateResponsesReturn> {
   consola.log(`<-- model: ${payload.model}`)
   options.clientSignal?.throwIfAborted()
-  setPluginRequestActualModel(payload.model, "codex")
+  const transport = resolveCodexResponsesTransport(options.transport)
+  prepareUpstreamAttempt(
+    payload.model,
+    "codex",
+    "responses",
+    payload.stream ? transport : "http",
+  )
   const auth = options.auth ?? (await getCodexRequestAuth())
   const forwarding = {
     ...options,
@@ -439,7 +451,6 @@ export async function forwardCodexResponses(
       serviceTier: payload.service_tier ?? undefined,
     }),
   }
-  const transport = resolveCodexResponsesTransport(options.transport)
 
   if (payload.stream && transport === "websocket") {
     const stream = forwardCodexResponsesOverWebSocket(

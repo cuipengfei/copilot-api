@@ -22,8 +22,8 @@ import { type Model } from "@copilot-api/core/types/models"
 
 import { findEndpointModel } from "../../lib/catalog/models"
 import { type AnthropicMessagesPayload } from "~/lib/types/anthropic"
-import { translateToOpenAI } from "./completions-translation"
-import { normalizeSystemMessages } from "./preprocess"
+import { translateToOpenAI } from "~/services/routing/translate-request"
+import { normalizeSystemMessages } from "~/services/execution/messages-preprocess"
 
 export const resolveCountTokensModel = (
   modelId: string,

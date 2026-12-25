@@ -1,3 +1,5 @@
+import type { ApiKeyQuotaBucket } from "./api-key"
+
 export type RequestOutcome = "completed" | "cancelled" | "error" | null
 
 export interface RequestTimingSnapshot {
@@ -90,6 +92,8 @@ export interface TokenUsageTiming {
 }
 
 export interface PersistedTokenUsageEvent extends TokenUsageTiming {
+  /** Stable across storage retries, distinct for each billable call. */
+  usage_event_id?: string
   api_key_cost_nanos?: number | null
   api_key_id?: string | null
   api_key_name?: string | null
@@ -261,4 +265,210 @@ export interface VideoUsageJob {
   session_id: string
   settled: number
   next_poll_at_ms: number | null
+}
+
+export type TraceAttempt = {
+  target?: string
+  provider?: string
+  model?: string
+  account?: string
+  protocol?: TokenUsageEndpoint
+  transport?: "http" | "websocket"
+  startMs: number
+  durationMs?: number
+  status?: number
+  failure?: string
+  retry?: "model" | "credential"
+  cooldownMs?: number
+}
+
+export type TraceDetail = {
+  version: 1
+  client: string
+  protocol: TokenUsageEndpoint
+  stream: boolean
+  mapping?: { source: string; targets: string[] }
+  attempts: TraceAttempt[]
+  safeguardMs?: number
+  safeguardStartMs?: number
+  safeguardRequestId?: string
+  failure?: string
+}
+
+export interface TraceSummary {
+  request_id: string
+  trace_id: string
+  created_at_ms: number
+  requested_model: string | null
+  actual_model: string | null
+  provider_name: string | null
+  outcome: NonNullable<RequestOutcome>
+  status: number | null
+  duration_ms: number
+  first_token_ms: number | null
+  attempt_count: number
+}
+
+export interface PersistedTrace extends TraceSummary {
+  api_key_id: string | null
+  detail: TraceDetail
+}
+
+export type TraceUsage = Pick<
+  TokenUsageEventRecord,
+  | "model"
+  | "input_tokens"
+  | "output_tokens"
+  | "cache_read_input_tokens"
+  | "cache_creation_input_tokens"
+  | "cost"
+  | "total_tokens"
+  | "output_tokens_per_second"
+>
+
+export interface RequestTrace extends TraceSummary {
+  detail: TraceDetail
+  usage: TraceUsage[]
+}
+
+export interface TraceFilter {
+  apiKeyId?: string | null
+  traceId?: string
+  outcome?: TraceSummary["outcome"]
+  startMs: number
+  page: number
+  pageSize: number
+}
+
+export interface TracePage {
+  items: TraceSummary[]
+  total: number
+}
+
+// Persistent usage accounting and traces. Attachment caches and OAuth affinity are separate.
+export interface UsageStore {
+  writeRequestTrace: (trace: PersistedTrace) => Promise<void>
+  getRequestTrace: (
+    id: string,
+    apiKeyId?: string | null,
+  ) => Promise<RequestTrace | null>
+  listRequestTraces: (filter: TraceFilter) => Promise<TracePage>
+  pruneRequestTraces: (cutoffMs: number) => Promise<void>
+  writeTokenUsageEvent: (event: PersistedTokenUsageEvent) => Promise<boolean>
+  writeTokenUsageTiming: (timing: RequestTimingSnapshot) => Promise<void>
+  getTokenUsageSummary: (
+    period: TokenUsagePeriod,
+    nowMs: number,
+    query?: TokenUsageQuery,
+  ) => Promise<TokenUsageSummary>
+  getTokenUsageDailySummary: (
+    period: TokenUsagePeriod,
+    nowMs: number,
+    query?: TokenUsageQuery,
+  ) => Promise<TokenUsageDailySummary>
+  getTokenUsageEventsPage: (
+    input: TokenUsagePageInput,
+    nowMs: number,
+  ) => Promise<TokenUsageEventsPage>
+  getTokenUsageSessionsPage: (
+    input: TokenUsagePageInput,
+    nowMs: number,
+  ) => Promise<TokenUsageSessionsPage>
+  pruneTokenUsageEvents: (cutoffMs: number) => Promise<number>
+  flushApiKeyQuotas: () => Promise<void>
+  readQuotaBuckets: (
+    dayStartMs: number,
+    monthStartMs: number,
+    apiKeyId?: string | Array<string>,
+  ) => Promise<Array<ApiKeyQuotaBucket>>
+  getVideoUsageJob: (
+    provider: string,
+    requestId: string,
+  ) => Promise<VideoUsageJob | undefined>
+  saveVideoUsageJob: (
+    job: Omit<VideoUsageJob, "settled" | "next_poll_at_ms">,
+  ) => Promise<void>
+  getDueVideoUsageJobs: (
+    provider: string,
+    now: number,
+    limit: number,
+  ) => Promise<Array<VideoUsageJob>>
+  deferVideoUsageJob: (
+    job: VideoUsageJob,
+    nextPollAt: number,
+  ) => Promise<boolean>
+  stopPollingVideoUsageJob: (job: VideoUsageJob) => Promise<void>
+}
+
+export interface UpstreamQuotaTarget {
+  model?: string
+  serviceTier?: string
+}
+
+export interface UpstreamQuotaCooldown {
+  credentialId: string
+  retryAt: number
+}
+
+export interface CopilotChatAttachment {
+  hash: string
+  url: string
+}
+
+export interface UsageDatabaseOperations extends UsageStore {
+  checkUsageDatabase: (mode?: "readiness") => Promise<void>
+  readCopilotChatAttachments: (
+    accountKey: string,
+    hashes: Array<string>,
+  ) => Promise<Array<CopilotChatAttachment>>
+  saveCopilotChatAttachments: (
+    accountKey: string,
+    attachments: Array<CopilotChatAttachment>,
+  ) => Promise<void>
+  deleteCopilotChatAttachments: (
+    accountKey: string,
+    attachments: Array<CopilotChatAttachment>,
+  ) => Promise<void>
+  resolveOAuthSessionAccount: (
+    provider: string,
+    apiKeyId: string,
+    sessionId: string | undefined,
+    preferredAccountIds: Array<string>,
+    target: UpstreamQuotaTarget,
+    now: number,
+    persist?: boolean,
+  ) => Promise<{ accountId?: string; retryAt?: number }>
+  readUpstreamQuotaCooldowns: (
+    provider: string,
+    target: UpstreamQuotaTarget,
+    now: number,
+  ) => Promise<Array<UpstreamQuotaCooldown>>
+  writeUpstreamQuotaCooldown: (
+    provider: string,
+    credentialId: string,
+    target: UpstreamQuotaTarget,
+    retryAt: number,
+    now: number,
+  ) => Promise<void>
+  closeUsageDatabase: () => Promise<void>
+}
+
+export type UsageQueryParameter = string | number | null
+export type UsageQueryRow = Record<
+  string,
+  string | number | null | bigint | Uint8Array
+>
+
+export interface ScopedUsageQueryReader {
+  traceTable?: string
+  table: (alias?: string) => string
+  all: (
+    statement: string,
+    ...parameters: Array<UsageQueryParameter>
+  ) => Array<UsageQueryRow> | Promise<Array<UsageQueryRow>>
+}
+
+export interface UsageQueryReader {
+  dayTuple: string
+  scope: (filter: TokenUsageFilter) => ScopedUsageQueryReader
 }

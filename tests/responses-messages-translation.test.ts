@@ -19,14 +19,16 @@ import {
   MESSAGES_TOOL_CALL_TIPS,
   ResponsesMessagesTranslationError,
   translateAnthropicToResponses,
-  translateResponsesToMessages,
-} from "~/routes/responses/messages-translation"
+} from "~/protocols/messages-responses/messages-adapter"
 import {
   responsesResultToStreamEvents,
   translateMessagesStream,
-} from "~/routes/responses/messages-stream-translation"
-import { translateAnthropicMessagesToResponsesPayload } from "~/routes/messages/responses-translation"
-import { translateToOpenAI } from "~/routes/messages/completions-translation"
+} from "~/protocols/messages-responses/messages-stream-to-responses"
+import {
+  translateAnthropicMessagesToResponsesPayload,
+  translateResponsesToMessages,
+  translateToOpenAI,
+} from "~/services/routing/translate-request"
 
 const translate = (
   payload: Omit<ResponsesPayload, "model">,
@@ -60,6 +62,18 @@ const expectCanonicalBase64 = (value: string | undefined) => {
 }
 
 describe("Responses Lite to Messages translation", () => {
+  test("ignores configuration updates while preserving surrounding messages", () => {
+    const first = { role: "user" as const, content: "Hello" }
+    const next = { role: "assistant" as const, content: "Hi" }
+    const { messagesPayload } = translate({
+      input: [first, { type: "configuration_update" }, next],
+    })
+
+    expect(messagesPayload.messages).toEqual(
+      translate({ input: [first, next] }).messagesPayload.messages,
+    )
+  })
+
   test("includes yielded execution resume guidance in tool call tips", () => {
     expect(MESSAGES_TOOL_CALL_TIPS).toContain(
       "- Yielded execution is not truncated output. Resume a running `cell_id` with `functions.wait` (tool name: `wait`), and a live `session_id` with `tools.write_stdin`, until the command reaches a terminal result.",

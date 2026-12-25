@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
+import type { CustomModelDetails } from '@copilot-api/core/types/provider-management'
 import type { Window } from 'happy-dom'
 import { act, createElement } from 'react'
 import type { Root } from 'react-dom/client'
@@ -10,7 +11,7 @@ import type {
   ProviderManagementUpdate,
   ProviderModelOptions,
   ProviderPricingSnapshot,
-} from '../src/types/ipc'
+} from '../shared/types/ipc'
 import { createTestDom } from './helpers/dom'
 
 const configFixture: ProviderManagementConfig = {
@@ -243,14 +244,14 @@ function getTabButton(label: string): HTMLButtonElement | undefined {
 }
 
 async function changeInput(
-  node: HTMLInputElement | HTMLSelectElement,
+  node: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement,
   value: string,
 ) {
   await act(async () => {
     const isSelect = node.tagName === 'SELECT'
     const prototype =
-      isSelect ?
-        win.HTMLSelectElement.prototype
+      isSelect ? win.HTMLSelectElement.prototype
+      : node.tagName === 'TEXTAREA' ? win.HTMLTextAreaElement.prototype
       : win.HTMLInputElement.prototype
     Object.getOwnPropertyDescriptor(prototype, 'value')?.set?.call(node, value)
     node.dispatchEvent(
@@ -642,14 +643,16 @@ describe('provider pricing management UI', () => {
       '[role="dialog"] input[aria-label="Input"]',
     )!
     expect(inputField.value).toBe('13.4')
-    expect(container.textContent).toContain('Converted to CNY using fixed rate')
+    expect(container.textContent).toContain(
+      'Converted to CNY using 6.7 CNY/USD.',
+    )
     await act(async () => {
       dialogButton('Cancel').click()
     })
 
-    // Unconvertible custom currency (EUR) leaves fields empty and disables Fill default.
-    const eurFixture = structuredClone(pricingFixture)
-    eurFixture.providers.dashscope.configuredCurrency = 'EUR'
+    // Unconvertible custom currency (CHF) leaves fields empty and disables Fill default.
+    const chfFixture = structuredClone(pricingFixture)
+    chfFixture.providers.dashscope.configuredCurrency = 'CHF'
     await act(async () => {
       root.unmount()
     })
@@ -669,7 +672,7 @@ describe('provider pricing management UI', () => {
           Promise.resolve({ dashscope: ['qwen3.8-max'] }),
         ),
         getProviderPricing: mock(() =>
-          Promise.resolve(structuredClone(eurFixture)),
+          Promise.resolve(structuredClone(chfFixture)),
         ),
         getModelsDevPricingTemplates: getTemplates,
         fetchModels: mock(() => Promise.resolve({ data: [] })),
@@ -680,18 +683,18 @@ describe('provider pricing management UI', () => {
     await act(async () => {
       getTabButton('Pricing')!.click()
     })
-    const eurEditBtn = container.querySelector<HTMLButtonElement>(
+    const chfEditBtn = container.querySelector<HTMLButtonElement>(
       'button[aria-label="qwen3.8-max: Edit"]',
     )!
     await act(async () => {
-      eurEditBtn.click()
+      chfEditBtn.click()
     })
-    const eurInput = container.querySelector<HTMLInputElement>(
+    const chfInput = container.querySelector<HTMLInputElement>(
       '[role="dialog"] input[aria-label="Input"]',
     )!
-    expect(eurInput.value).toBe('')
+    expect(chfInput.value).toBe('')
     expect(container.textContent).toContain(
-      'No automatic conversion from USD to EUR; enter rates in EUR manually.',
+      'No automatic conversion from USD to CHF; enter rates in CHF manually.',
     )
     expect(container.textContent).not.toContain('{{')
     expect(dialogButton('Fill default').disabled).toBe(true)
@@ -740,7 +743,9 @@ describe('provider pricing management UI', () => {
     await act(async () => {
       dialogButton('Fill default').click()
     })
-    expect(container.textContent).toContain('Converted to CNY using fixed rate')
+    expect(container.textContent).toContain(
+      'Converted to CNY using 6.7 CNY/USD.',
+    )
   })
 
   test('blocks editing when pricing fails to load and recovers on Retry, and ignores stale template responses', async () => {
@@ -851,4 +856,422 @@ describe('provider pricing management UI', () => {
     expect(container.textContent).toContain('fast-model')
     expect(container.textContent).not.toContain('stale-slow-model')
   })
+
+  test('uses configured exchangeRates in pricing hints, default prefill conversion, and import presets', async () => {
+    Object.defineProperty(win, 'electronAPI', {
+      configurable: true,
+      value: createMockElectronApi({
+        getProviderPricing: mock(() =>
+          Promise.resolve({
+            ...structuredClone(pricingFixture),
+            exchangeRates: { CNY: 7.2, EUR: 0.92, JPY: 150, GBP: 0.8 },
+          }),
+        ),
+      }),
+    })
+
+    await renderPanel()
+    await selectProvider('dashscope')
+    await act(async () => {
+      getTabButton('Pricing')!.click()
+    })
+
+    expect(container.textContent).toContain('7.2 CNY/USD')
+    expect(container.textContent).toContain('EUR')
+    expect(container.textContent).toContain('JPY')
+    expect(container.textContent).toContain('GBP')
+
+    const editBtn = [
+      ...container.querySelectorAll<HTMLButtonElement>('button'),
+    ].find((btn) => btn.textContent === 'Edit')!
+    await act(async () => {
+      editBtn.click()
+    })
+    expect(container.textContent).toContain('7.2 CNY/USD')
+    expect(
+      container.querySelector<HTMLInputElement>(
+        '[role="dialog"] input[aria-label="Input"]',
+      )?.value,
+    ).toBe('14.4')
+
+    const cancelBtn = [
+      ...container.querySelectorAll<HTMLButtonElement>(
+        '[role="dialog"] button',
+      ),
+    ].find((btn) => btn.textContent === 'Cancel')!
+    await act(async () => {
+      cancelBtn.click()
+    })
+
+    const importBtn = [
+      ...container.querySelectorAll<HTMLButtonElement>('button'),
+    ].find((btn) => btn.textContent === 'Import from models.dev')!
+    await act(async () => {
+      importBtn.click()
+    })
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    })
+    expect(container.textContent).toContain('7.2x (USD→CNY)')
+    expect(container.textContent).toContain('0.92x (USD→EUR)')
+    expect(container.textContent).toContain('150x (USD→JPY)')
+    expect(container.textContent).toContain('0.8x (USD→GBP)')
+  })
 })
+
+const click = async (control: HTMLElement) => {
+  await act(async () => {
+    control.click()
+  })
+}
+const button = (label: string) => {
+  const found = [
+    ...container.querySelectorAll<HTMLButtonElement>('button'),
+  ].find((node) => node.textContent?.trim() === label)
+  if (!found) throw new Error(`Missing button: ${label}`)
+  return found
+}
+const field = (label: string, type = 'input') => {
+  const dialog = container.querySelector('[role="dialog"]')!
+  const labeled = [...dialog.querySelectorAll('label')].find(
+    (node) => node.textContent?.trim() === label,
+  )
+  const found =
+    dialog.querySelector<HTMLInputElement>(`${type}[aria-label="${label}"]`)
+    ?? labeled?.querySelector<HTMLInputElement>(type)
+  if (!found) throw new Error(`Missing dialog field: ${label}`)
+  return found
+}
+
+test('adds a custom DashScope model and peak/off-peak prices in one save without selecting the model', async () => {
+  const config = structuredClone(configFixture)
+  const provider = config.providers.find(({ name }) => name === 'dashscope')!
+  provider.supportsCustomModels = true
+  provider.agentsModels = ['qwen3.8-max']
+  Object.defineProperty(win, 'electronAPI', {
+    configurable: true,
+    value: createMockElectronApi({
+      getProviderManagementConfig: mock(() => Promise.resolve(config)),
+    }),
+  })
+
+  const id = 'deepseek-v4.1-flash-1214'
+
+  await renderPanel()
+  await selectProvider('dashscope')
+  await click(button('Add custom model'))
+  await changeInput(field('Model ID'), id)
+  await changeInput(field('Context window'), '1000000')
+  for (const label of ['text', 'image', 'max']) {
+    const option = field(label, 'input[type="checkbox"]')
+    if (!option.checked) await click(option)
+  }
+  await click(dialogButton('Advanced'))
+  await changeInput(field('Temperature'), '0.25')
+  const extraBody = container.querySelector<HTMLTextAreaElement>(
+    '[role="dialog"] textarea[aria-label="Extra body (JSON)"]',
+  )!
+  await changeInput(extraBody, '[]')
+  await click(dialogButton('Add to draft'))
+  expect(
+    container.querySelector('[role="dialog"] [role="alert"]'),
+  ).not.toBeNull()
+  expect(saveConfig).not.toHaveBeenCalled()
+  await changeInput(extraBody, '{"preserve_thinking":true}')
+  await click(dialogButton('Pricing'))
+  for (const [label, value] of [
+    ['Input', '0.3'],
+    ['Output', '1.2'],
+    ['Cache read', '0.006'],
+  ] as const) {
+    await changeInput(field(label), value)
+  }
+  await click(dialogButton('Peak & off-peak'))
+  await click(dialogButton('Add window'))
+  for (const [label, value] of [
+    ['Start (UTC) #1', '00:00'],
+    ['End (UTC) #1', '14:00'],
+    ['Off-peak rates Input', '0.15'],
+    ['Off-peak rates Output', '0.6'],
+    ['Off-peak rates Cache read', '0.003'],
+  ] as const) {
+    await changeInput(field(label), value)
+  }
+  await click(dialogButton('Add to draft'))
+  expect(saveConfig).not.toHaveBeenCalled()
+  expect(
+    container.querySelector<HTMLInputElement>(
+      `input[aria-label="dashscope: ${id}"]`,
+    )?.checked,
+  ).toBe(false)
+  await click(button('Save'))
+  expect(saveConfig).toHaveBeenCalledTimes(1)
+  expect(saveConfig).toHaveBeenCalledWith({
+    revision: config.revision,
+    providers: {
+      dashscope: {
+        customModels: {
+          [id]: {
+            temperature: 0.25,
+            extraBody: { preserve_thinking: true },
+            contextWindow: 1_000_000,
+            inputModalities: ['text', 'image'],
+            reasoningEfforts: ['max'],
+          },
+        },
+        modelPricing: {
+          [id]: {
+            input: 0.3,
+            output: 1.2,
+            cachedInput: 0.006,
+            peakWindows: [{ startMinuteUtc: 0, endMinuteUtc: 840 }],
+            offPeak: { input: 0.15, output: 0.6, cachedInput: 0.003 },
+          },
+        },
+      },
+    },
+  })
+})
+
+test('requires model metadata, discards canceled edits, and preserves hidden mode without prices', async () => {
+  const config = structuredClone(configFixture)
+  const provider = config.providers.find(({ name }) => name === 'openrouter')!
+  provider.supportsCustomModels = true
+  provider.agentsModels = []
+  Object.defineProperty(win, 'electronAPI', {
+    configurable: true,
+    value: createMockElectronApi({
+      getProviderManagementConfig: mock(() => Promise.resolve(config)),
+    }),
+  })
+  await renderPanel()
+  await selectProvider('openrouter')
+  await click(button('Add custom model'))
+  expect(getTabButton('Pricing')).toBeUndefined()
+  await changeInput(field('Model ID'), 'openrouter/auto')
+  await click(dialogButton('Add to draft'))
+  expect(
+    container.querySelector('[role="dialog"] [role="alert"]')?.textContent,
+  ).toContain('Set at least one basic or advanced model field.')
+  await changeInput(field('Context window'), '1024')
+  await click(dialogButton('Cancel'))
+  expect(container.querySelector('[role="dialog"]')).toBeNull()
+  expect(saveConfig).not.toHaveBeenCalled()
+
+  await click(button('Add custom model'))
+  expect(field('Context window').value).toBe('')
+  await changeInput(field('Model ID'), 'openrouter/auto')
+  await click(dialogButton('Advanced'))
+  const cache = container.querySelector<HTMLSelectElement>(
+    'select[aria-label="Context cache"]',
+  )!
+  const pdf = container.querySelector<HTMLSelectElement>(
+    'select[aria-label="PDF support"]',
+  )!
+  expect(cache.value).toBe('')
+  expect(pdf.value).toBe('')
+  await changeInput(cache, 'false')
+  await changeInput(pdf, 'true')
+  await click(dialogButton('Add to draft'))
+  expect(container.textContent).toContain('No models shown in Coding Agent')
+  await click(button('Save'))
+  expect(saveConfig).toHaveBeenCalledTimes(1)
+  expect(saveConfig).toHaveBeenCalledWith({
+    revision: config.revision,
+    providers: {
+      openrouter: {
+        customModels: {
+          'openrouter/auto': { contextCache: false, supportPdf: true },
+        },
+      },
+    },
+  })
+})
+
+const savedCustomModelId = 'deepseek-v4.1-flash-1214'
+const savedCustomModelPrice = { input: 0.3, output: 1.2, cachedInput: 0.006 }
+
+async function openCustomModelTab(
+  catalog: 'listed' | 'missing' | 'unknown',
+  selected?: string[],
+  saved: Omit<CustomModelDetails, 'catalog'> = {
+    fields: { contextWindow: 1_000_000, reasoningEfforts: ['max'] },
+    hasExtraBody: true,
+  },
+) {
+  const config = structuredClone(configFixture)
+  const provider = config.providers.find(({ name }) => name === 'dashscope')!
+  provider.supportsCustomModels = true
+  provider.agentsModels = selected
+  provider.customModelDetails = {
+    [savedCustomModelId]: { ...saved, catalog },
+  }
+  const prices = structuredClone(pricingFixture)
+  prices.providers.dashscope.models.push({
+    modelId: savedCustomModelId,
+    configuredPricing: savedCustomModelPrice,
+    effectiveSource: 'config',
+    effectiveCurrency: 'CNY',
+    effectivePricing: savedCustomModelPrice,
+  })
+  Object.defineProperty(win, 'electronAPI', {
+    configurable: true,
+    value: createMockElectronApi({
+      getProviderManagementConfig: mock(() => Promise.resolve(config)),
+      getProviderPricing: mock(() => Promise.resolve(prices)),
+    }),
+  })
+  await renderPanel()
+  await selectProvider('codex')
+  expect(getTabButton('Custom models')).toBeUndefined()
+  await selectProvider('dashscope')
+  await click(getTabButton('Custom models')!)
+}
+
+const rowAction = (id: string, action: 'Edit' | 'Remove') =>
+  container.querySelector<HTMLButtonElement>(
+    `button[aria-label="${id}: ${action}"]`,
+  )!
+
+function removeDialog() {
+  const dialog = container.querySelector('[role="alertdialog"]')!
+  return {
+    checkbox: dialog.querySelector<HTMLInputElement>('input[type="checkbox"]'),
+    confirm: [...dialog.querySelectorAll('button')].find(
+      (node) => node.textContent?.trim() === 'Remove',
+    )!,
+  }
+}
+
+test('prefills safe custom model metadata and price, clearing only the edited field', async () => {
+  await openCustomModelTab('listed')
+  await click(rowAction(savedCustomModelId, 'Edit'))
+  const modelIdInput = container.querySelector<HTMLInputElement>(
+    '[role="dialog"] input[aria-label="Model ID"]',
+  )
+  if (modelIdInput)
+    expect(modelIdInput.readOnly || modelIdInput.disabled).toBe(true)
+  expect(
+    modelIdInput?.value
+      ?? container.querySelector('[role="dialog"]')?.textContent,
+  ).toContain(savedCustomModelId)
+  expect(field('Context window').value).toBe('1000000')
+  expect(field('Context window').type).toBe('number')
+  expect(field('Context window').closest('.custom-model-dialog')).not.toBeNull()
+  expect(field('max', 'input[type="checkbox"]').checked).toBe(true)
+  await changeInput(field('Context window'), '')
+  await click(dialogButton('Advanced'))
+  expect(
+    container.querySelector<HTMLTextAreaElement>(
+      '[role="dialog"] textarea[aria-label="Extra body (JSON)"]',
+    )?.value ?? '',
+  ).toBe('')
+  await click(dialogButton('Pricing'))
+  expect(field('Input').value).toBe('0.3')
+  await click(dialogButton('Add to draft'))
+  await click(button('Save'))
+  expect(saveConfig).toHaveBeenCalledWith({
+    revision: configFixture.revision,
+    providers: {
+      dashscope: {
+        customModels: { [savedCustomModelId]: { contextWindow: null } },
+      },
+    },
+  })
+})
+
+test.each([
+  ['missing', [savedCustomModelId], true, []],
+  ['unknown', [savedCustomModelId], false, undefined],
+  ['listed', [savedCustomModelId], undefined, undefined],
+  ['missing', undefined, undefined, undefined],
+  ['missing', [savedCustomModelId, 'qwen3.8-max'], true, ['qwen3.8-max']],
+] as const)(
+  'removes a %s custom model while respecting manual selection',
+  async (catalog, selected, checked, next) => {
+    await openCustomModelTab(catalog, selected ? [...selected] : undefined)
+    if (catalog === 'listed') {
+      await click(rowAction(savedCustomModelId, 'Edit'))
+      await changeInput(field('Max output tokens'), '4096')
+      await click(dialogButton('Add to draft'))
+    }
+    await click(rowAction(savedCustomModelId, 'Remove'))
+    const { checkbox, confirm } = removeDialog()
+    expect(checkbox?.checked).toBe(checked)
+    await click(confirm)
+    await click(button('Save'))
+    expect(saveConfig).toHaveBeenCalledWith({
+      revision: configFixture.revision,
+      providers: {
+        dashscope: {
+          customModels: { [savedCustomModelId]: null },
+          ...(next && { agentsModels: [...next] }),
+        },
+      },
+    })
+  },
+)
+
+test('discarding a newly added model clears its metadata and pricing drafts', async () => {
+  await openCustomModelTab('listed')
+  const id = 'new-unit-model'
+  await click(button('Add custom model'))
+  await changeInput(field('Model ID'), id)
+  await changeInput(field('Context window'), '1024')
+  await click(dialogButton('Pricing'))
+  await changeInput(field('Input'), '0.3')
+  await changeInput(field('Output'), '1.2')
+  await click(dialogButton('Add to draft'))
+  await click(rowAction(id, 'Remove'))
+  await click(removeDialog().confirm)
+  await click(button('Save'))
+  expect(saveConfig).toHaveBeenCalledWith({ revision: configFixture.revision })
+})
+
+test('reopening a draft with only hidden extraBody leaves it intact', async () => {
+  await openCustomModelTab('missing')
+  await click(rowAction(savedCustomModelId, 'Edit'))
+  await changeInput(field('Context window'), '')
+  await click(field('max', 'input[type="checkbox"]'))
+  await click(dialogButton('Add to draft'))
+  await click(rowAction(savedCustomModelId, 'Edit'))
+  expect(field('Context window').value).toBe('')
+  expect(field('max', 'input[type="checkbox"]').checked).toBe(false)
+  await click(dialogButton('Add to draft'))
+  await click(button('Save'))
+  expect(saveConfig).toHaveBeenCalledWith({
+    revision: configFixture.revision,
+    providers: {
+      dashscope: {
+        customModels: {
+          [savedCustomModelId]: { contextWindow: null, reasoningEfforts: null },
+        },
+      },
+    },
+  })
+})
+
+test.each([false, true])(
+  'clearing the last populated field preserves the price (empty list: %s)',
+  async (hasEmptyList) => {
+    await openCustomModelTab('listed', [savedCustomModelId], {
+      fields: {
+        contextWindow: 4096,
+        ...(hasEmptyList ? { reasoningEfforts: [] } : {}),
+      },
+      hasExtraBody: false,
+    })
+    await click(rowAction(savedCustomModelId, 'Edit'))
+    await changeInput(field('Context window'), '')
+    await click(dialogButton('Add to draft'))
+    await click(button('Save'))
+    expect(saveConfig).toHaveBeenCalledWith({
+      revision: configFixture.revision,
+      providers: {
+        dashscope: {
+          customModels: { [savedCustomModelId]: { contextWindow: null } },
+        },
+      },
+    })
+  },
+)

@@ -8,9 +8,12 @@ import type {
 } from "../plugins/gateway-plugins"
 import {
   formatPluginActualModel,
+  getRequestModelObserver,
   requestContext,
   type RequestTiming,
 } from "./request-context"
+import { endTraceAttempt, saveTrace, startTrace } from "./request-trace"
+import { debugExecution } from "../logger"
 import { enqueueTokenUsageTiming } from "../token-usage/store"
 
 const TRACKED =
@@ -18,8 +21,13 @@ const TRACKED =
 const IMAGE_REQUEST = /\/images\/(generations|edits)$/u
 
 // Called only where the handler already has a parsed payload.
-export function setPluginRequestModel(model: string): void {
-  requestContext.getStore()?.pluginRequest?.setModel(model)
+export function setPluginRequestModel(
+  model: string,
+  stream?: boolean | null,
+): void {
+  const trace = requestContext.getStore()?.trace
+  if (trace && stream === true) trace.stream = true
+  getRequestModelObserver()?.setModel(model)
 }
 
 export function startRequestTiming(
@@ -66,7 +74,7 @@ export function startRequestTiming(
       outcome: timing.outcome,
     }
   }
-  return { timing, finish }
+  return { timing, finish, started }
 }
 
 export function requestEventsMiddleware(
@@ -86,12 +94,15 @@ export function requestEventsMiddleware(
     store.port = port
     // Images retain SQLite timing without publishing plugin events.
     const requestPlugins = isImageRequest ? undefined : plugins
-    const { timing, finish: finishTiming } = startRequestTiming(
-      (firstTokenMs) =>
-        requestPlugins?.publish("request.first_token", {
-          ...info,
-          firstTokenMs,
-        }),
+    const {
+      timing,
+      finish: finishTiming,
+      started,
+    } = startRequestTiming((firstTokenMs) =>
+      requestPlugins?.publish("request.first_token", {
+        ...info,
+        firstTokenMs,
+      }),
     )
     const info: PluginRequest = {
       id: timing.id,
@@ -106,10 +117,20 @@ export function requestEventsMiddleware(
     }
     const signal = c.req.raw.signal
     store.requestTiming = timing
+    const traceMode = startTrace(store, info.path, started)
     let status = 0
     const finish = (outcome: GatewayPluginEvents["request.end"]["outcome"]) => {
       const finished = finishTiming(outcome)
       if (!finished) return
+      void saveTrace(store, traceMode, info.startedAt, info.model, status)
+      debugExecution("execution.end", {
+        traceId: info.traceId,
+        requestId: info.id,
+        model: info.model,
+        actualModel: info.actualModel,
+        status,
+        ...finished,
+      })
       requestPlugins?.publish("request.end", {
         ...info,
         ...finished,
@@ -118,31 +139,35 @@ export function requestEventsMiddleware(
       signal.removeEventListener("abort", abort)
     }
     const abort = () => finish("cancelled")
+    // Model names also belong to the request log when plugins are disabled.
+    store.modelObserver = {
+      setModel: (model) => {
+        if (
+          timing.outcome !== null
+          || typeof model !== "string"
+          || !model
+          || info.model === model
+        )
+          return
+        info.model = model
+        requestPlugins?.publish("request.model", info)
+      },
+      setActualModel: (model) => {
+        if (
+          timing.outcome !== null
+          || typeof model !== "string"
+          || !model
+          || info.actualModel === model
+        )
+          return
+        info.actualModel = model
+        requestPlugins?.publish("request.actual_model", info)
+      },
+    }
     if (requestPlugins?.enabled)
       store.pluginRequest = {
         id: info.id,
-        setModel: (model) => {
-          if (
-            timing.outcome !== null
-            || typeof model !== "string"
-            || !model
-            || info.model === model
-          )
-            return
-          info.model = model
-          requestPlugins.publish("request.model", info)
-        },
-        setActualModel: (model) => {
-          if (
-            timing.outcome !== null
-            || typeof model !== "string"
-            || !model
-            || info.actualModel === model
-          )
-            return
-          info.actualModel = model
-          requestPlugins.publish("request.actual_model", info)
-        },
+        ...store.modelObserver,
         setSessionId: (sessionId) => {
           if (!sessionId || info.sessionId === sessionId) return
           info.sessionId = sessionId
@@ -169,6 +194,12 @@ export function requestEventsMiddleware(
       await next()
       const response = c.res
       status = response.status
+      endTraceAttempt({ status })
+      if (
+        store.trace
+        && response.headers.get("content-type")?.includes("text/event-stream")
+      )
+        store.trace.stream = true
       if (!response.body) {
         finish(status >= 400 ? "error" : "completed")
         return

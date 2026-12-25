@@ -17,7 +17,7 @@ import { createResponses } from "../src/services/copilot/create-responses"
 import {
   getResponsesTransportForModel,
   responsesUtilsDependencies,
-} from "../src/routes/responses/utils"
+} from "~/services/execution/responses/utils"
 
 // Real loopback handshakes exercise the unchanged transport decision with both caches.
 const originalState = {

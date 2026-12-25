@@ -9,7 +9,7 @@ import { state } from "@copilot-api/runtime/state"
 import {
   isReasoningItem,
   normalizeResponsesInputForReplay,
-} from "~/routes/responses/utils"
+} from "~/services/execution/responses/utils"
 
 import {
   createHttpErrorWithCause,

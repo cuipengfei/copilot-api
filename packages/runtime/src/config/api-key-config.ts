@@ -1,12 +1,20 @@
+import { z } from "zod"
 import consola from "consola"
 import { createHash } from "node:crypto"
 
-import { isValidCostAmount } from "@copilot-api/core/currency"
+import {
+  isValidCostAmount,
+  normalizeCurrencyCode,
+} from "@copilot-api/core/currency"
 import type {
+  ClientKeyOptions,
+  ClientKeyOptionsQuery,
+  ApiKeyQuotaCurrency,
   ApiKeyRateLimitConfig,
   GatewayApiKeyConfig,
 } from "@copilot-api/core/types/api-key"
 export type {
+  ApiKeyQuotaCurrency,
   ApiKeyQuotaPeriod,
   ApiKeyRateLimitConfig,
   GatewayApiKeyConfig,
@@ -121,7 +129,21 @@ export function normalizeApiKeyRecord(value: unknown): GatewayApiKeyConfig {
         "API key amount must be non-negative and fit in cost nanos",
       )
     }
-    result.quota = { period: quota.period, amount: quota.amount }
+    let currency: ApiKeyQuotaCurrency | undefined
+    if (quota.currency !== undefined) {
+      const normalizedCurrency = normalizeCurrencyCode(quota.currency)
+      if (!normalizedCurrency) {
+        throw new Error(
+          "API key quota currency must be a 3-letter ISO currency code",
+        )
+      }
+      currency = normalizedCurrency
+    }
+    result.quota = {
+      period: quota.period,
+      amount: quota.amount,
+      ...(currency ? { currency } : {}),
+    }
   }
   if (input.rateLimit !== undefined) {
     const rateLimit = record(input.rateLimit)
@@ -180,6 +202,39 @@ export function isApiKeyActive(
     key.enabled !== false
     && (key.expiresAt === undefined || Date.parse(key.expiresAt) > now)
   )
+}
+
+export const clientKeyOptionsSchema = z.object({
+  name: z.string().trim().max(512).default(""),
+  limit: z.number().int().min(1).max(100).default(20),
+  after: z
+    .string()
+    .regex(/^[\w-]{1,128}$/)
+    .optional(),
+  activeOnly: z.boolean().default(false),
+})
+
+export function localClientKeyOptions(
+  keys: GatewayApiKeyConfig[],
+  { name, limit, after = "", activeOnly }: ClientKeyOptionsQuery,
+): ClientKeyOptions {
+  const needle = name.toLowerCase()
+  const now = Date.now()
+  const matches = keys.filter(
+    (key) =>
+      key.id > after
+      && (!activeOnly || isApiKeyActive(key, now))
+      && (!needle || key.name?.toLowerCase().includes(needle)),
+  )
+  matches.sort((a, b) =>
+    a.id < b.id ? -1
+    : a.id > b.id ? 1
+    : 0,
+  )
+  return {
+    items: matches.slice(0, limit).map(({ id, name }) => ({ id, name })),
+    hasMore: matches.length > limit,
+  }
 }
 
 export function isApiKeyModelAllowed(

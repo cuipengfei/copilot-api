@@ -17,7 +17,7 @@ import type {
   TokenUsagePeriod,
   TokenUsageSessionsPage,
   TokenUsageSummary,
-} from '../src/types/ipc'
+} from '../shared/types/ipc'
 
 const fixture: ProviderManagementConfig = {
   configPath: 'config.json',
@@ -373,6 +373,7 @@ describe('provider management UI', () => {
       [...table!.querySelectorAll('th')].map((node) => node.textContent),
     ).toEqual([
       'Model',
+      'Copilot AIU Cost',
       'Requests',
       'Input',
       'Output',
@@ -386,9 +387,9 @@ describe('provider management UI', () => {
     ])
     const rows = [...table!.querySelectorAll('tbody tr')]
     expect(
-      rows.map((row) => row.querySelectorAll('td')[6].textContent),
+      rows.map((row) => row.querySelectorAll('td')[7].textContent),
     ).toEqual(['60.0%', '0.0%', '—'])
-    expect(rows.every((row) => row.querySelectorAll('td').length === 11)).toBe(
+    expect(rows.every((row) => row.querySelectorAll('td').length === 12)).toBe(
       true,
     )
   })
@@ -484,26 +485,39 @@ describe('provider management UI', () => {
       fetchTokenUsageDaily: fetchDaily,
       fetchTokenUsageEvents: fetchEvents,
       fetchTokenUsageSessions: fetchSessions,
-      getManagedApiKeys: () =>
-        Promise.resolve([{ id: 'team', name: 'Team', key: 'fixture-key' }]),
+      getManagedApiKeyOptions: () =>
+        Promise.resolve({
+          items: [{ id: 'team', name: 'Team' }],
+          hasMore: false,
+        }),
     })
 
     const upstream = container.querySelector<HTMLSelectElement>(
       'select[aria-label="Upstream credential"]',
     )!
-    const apiKey = container.querySelector<HTMLSelectElement>(
-      'select[aria-label="API key"]',
+    const apiKey = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="API key"]',
     )!
+    const period = container.querySelector<HTMLSelectElement>(
+      'select[aria-label="Time range"]',
+    )!
+    for (const control of [period, apiKey, upstream]) {
+      for (const token of period.classList) {
+        expect(control.classList.contains(token)).toBe(true)
+      }
+      expect(
+        control.parentElement?.querySelector('svg[aria-hidden="true"]'),
+      ).not.toBeNull()
+    }
     expect(upstream.parentElement?.parentElement).toBe(
       apiKey.parentElement?.parentElement,
     )
     expect(
       [...upstream.querySelectorAll('optgroup')].map((group) => group.label),
     ).toEqual(['xai', 'azure'])
-    await act(async () => {
-      apiKey.value = 'team'
-      apiKey.dispatchEvent(new Event('change', { bubbles: true }))
-    })
+    await act(async () => apiKey.click())
+    await act(async () => button('Team').click())
+    expect(apiKey.textContent).toContain('Team')
     await act(async () => {
       upstream.value = upstream.options[1].value
       upstream.dispatchEvent(new Event('change', { bubbles: true }))
@@ -1233,6 +1247,18 @@ describe('provider management UI', () => {
         Promise.resolve([
           { id: 'desktop-key', key: 'fixture-key', name: 'Desktop key' },
         ]),
+      getManagedApiKeyPage: () =>
+        Promise.resolve({
+          items: [
+            {
+              id: 'desktop-key',
+              keyPreview: 'fixt••••••••-key',
+              name: 'Desktop key',
+            },
+          ],
+          total: 1,
+          usedCurrencies: [],
+        }),
       getApiKeyQuotaUsage: () => Promise.resolve(null),
       getSettings: () =>
         Promise.resolve({ showCreate: true, host: '127.0.0.1' }),

@@ -38,7 +38,7 @@ import {
   createChatCompletions,
 } from "~/services/copilot/create-chat-completions"
 
-import { logResponsesCompletion } from "./local-behavior"
+import { logResponsesCompletion } from "../../services/execution/responses/local-behavior"
 import {
   createChatCompletionToResponsesStreamState,
   flushChatCompletionToResponsesStreamEvents,
@@ -47,8 +47,8 @@ import {
   translateResponsesToChatCompletions,
   type ChatCompletionToResponsesStreamState,
 } from "./responses-from-chat"
-import { createResponsesStreamTerminalTracker } from "./stream-failure"
-import { compactInputByLatestCompaction } from "./utils"
+import { createResponsesStreamTerminalTracker } from "~/services/execution/responses/stream-failure"
+import { compactInputByLatestCompaction } from "~/services/execution/responses/utils"
 
 const logger = createHandlerLogger("responses-chat-handler")
 

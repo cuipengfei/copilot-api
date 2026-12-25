@@ -50,6 +50,8 @@ import {
 import {
   parseApiKeyQuotaUsage,
   readManagedApiKeys,
+  readManagedApiKeyOptions,
+  readManagedApiKeyPage,
   readServerKeysConfig,
   writeServerKeysConfig,
 } from '../server-auth-config'
@@ -58,13 +60,15 @@ import { readSettings, writeSettings } from '../settings-store'
 import type {
   AuthResult,
   CodexLoginInput,
+  ClientKeyOptionsQuery,
+  ClientKeyPageQuery,
   CopilotDeviceCodeInfo,
   CopilotLoginInput,
   GatewayApiKeyConfig,
   ProviderAuthInput,
   ServerKeysConfigUpdate,
   XaiLoginInput,
-} from '../../src/types/ipc'
+} from '../../shared/types/ipc'
 
 import { getServerRequestHeaders, type IpcHandlerContext } from './shared'
 
@@ -354,30 +358,53 @@ export function registerAuthIpcHandlers({
   })
 
   ipcMain.handle('auth:get-managed-api-keys', () => readManagedApiKeys())
+  ipcMain.handle('auth:get-managed-api-key', (_event, id: string) => {
+    const key = readManagedApiKeys().find((record) => record.id === id)
+    if (!key) throw new Error('API key not found')
+    return key
+  })
+  ipcMain.handle(
+    'auth:get-managed-api-key-options',
+    (_event, query: ClientKeyOptionsQuery) => readManagedApiKeyOptions(query),
+  )
+  ipcMain.handle(
+    'auth:get-managed-api-key-page',
+    (_event, query: ClientKeyPageQuery) => readManagedApiKeyPage(query),
+  )
   ipcMain.handle(
     'auth:save-managed-api-key',
     async (_event, key: GatewayApiKeyConfig) => {
       await saveAndRefreshConfig(() =>
         withConfigMutation(() => upsertConfiguredApiKey(key)),
       )
-      return readManagedApiKeys()
+      return []
     },
   )
   ipcMain.handle('auth:remove-managed-api-key', async (_event, id: string) => {
     await saveAndRefreshConfig(() =>
       withConfigMutation(() => removeConfiguredApiKey(id)),
     )
-    return readManagedApiKeys()
+    return []
   })
-  ipcMain.handle('auth:get-api-key-quota-usage', async () => {
-    if (!isRunning()) return null
-    const response = await fetch(getServerBaseUrl() + '/admin/api-keys/usage', {
-      headers: await getServerRequestHeaders('admin'),
-      signal: AbortSignal.timeout(5000),
-    })
-    if (!response.ok) throw new Error('Failed to load API key quotas')
-    return parseApiKeyQuotaUsage(await response.json())
-  })
+  ipcMain.handle(
+    'auth:get-api-key-quota-usage',
+    async (_event, ids?: string[]) => {
+      if (!isRunning()) return null
+      const response = await fetch(
+        getServerBaseUrl() + '/admin/api-keys/usage',
+        {
+          headers: {
+            ...(await getServerRequestHeaders('admin')),
+            ...(ids ? { 'content-type': 'application/json' } : {}),
+          },
+          ...(ids ? { method: 'POST', body: JSON.stringify({ ids }) } : {}),
+          signal: AbortSignal.timeout(5000),
+        },
+      )
+      if (!response.ok) throw new Error('Failed to load API key quotas')
+      return parseApiKeyQuotaUsage(await response.json())
+    },
+  )
   ipcMain.handle('auth:get-server-keys', () => readServerKeysConfig())
   ipcMain.handle(
     'auth:save-server-keys',

@@ -1,3 +1,5 @@
+import { traceDispatch } from "./request-trace"
+import { getExchangeRates } from "@copilot-api/runtime/config"
 import { isApiKeyModelAllowed } from "@copilot-api/runtime/config/api-key-config"
 import { HTTPError } from "@copilot-api/runtime/http/http-error"
 import { getRawProviderConfig } from "@copilot-api/runtime/config/provider-config"
@@ -66,7 +68,7 @@ export function getApiKeyModelAccessError(
       baseUrl: config?.baseUrl,
       modelsDevProviderId: config?.modelsDevProviderId,
     })
-    if (resolveUsdRate(currency) === undefined) {
+    if (resolveUsdRate(currency, getExchangeRates()) === undefined) {
       return new HTTPError(
         "Model pricing unavailable for this spending limit",
         Response.json(
@@ -89,25 +91,38 @@ export function getApiKeyModelAccessError(
   return null
 }
 
-export function setPluginRequestActualModel(
+function assertModelAccess(
   model: string,
   provider?: string | ResolvedProviderConfig,
   endpoint?: TokenUsageEndpoint,
 ): void {
-  const store = requestContext.getStore()
-  const name =
-    (typeof provider === "string" ? provider : provider?.name)
-    ?? "github-copilot"
-  const accessError = getApiKeyModelAccessError(
-    store?.apiKey,
+  const error = getApiKeyModelAccessError(
+    requestContext.getStore()?.apiKey,
     model,
     provider,
     endpoint,
   )
-  if (accessError) {
-    throw accessError
-  }
-  store?.pluginRequest?.setActualModel(formatPluginActualModel(model, name))
+  if (error) throw error
+}
+
+export function getRequestModelObserver() {
+  const store = requestContext.getStore()
+  return store?.modelObserver ?? store?.pluginRequest
+}
+
+// This check is mandatory even when the gateway has no plugin observer.
+export function prepareUpstreamAttempt(
+  model: string,
+  provider?: string | ResolvedProviderConfig,
+  endpoint?: TokenUsageEndpoint,
+  transport?: "http" | "websocket",
+): void {
+  assertModelAccess(model, provider, endpoint)
+  const name = typeof provider === "string" ? provider : provider?.name
+  traceDispatch(model, name ?? "github-copilot", endpoint, transport)
+  getRequestModelObserver()?.setActualModel(
+    formatPluginActualModel(model, name),
+  )
 }
 
 export function generateTraceId(): string {

@@ -24,7 +24,7 @@ systemOneRoutes.post("/", async (c) => {
     setPluginRequestModel(payload.model)
     payload.model = resolveMappedModel(payload.model)
 
-    const response = await createSystemOne(payload)
+    const response = await createSystemOne(payload, c.req.raw.signal)
     if (response.usage) {
       const recordUsage = createCopilotTokenUsageRecorder({
         endpoint: "systemone",

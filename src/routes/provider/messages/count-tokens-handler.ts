@@ -8,8 +8,8 @@ import { resolveProviderConfig } from "~/lib/providers/provider-resolver"
 import { createFallbackModel } from "~/lib/catalog/provider-model"
 import { getTokenCount } from "~/lib/catalog/tokenizer"
 import { type AnthropicMessagesPayload } from "~/lib/types/anthropic"
-import { translateToOpenAI } from "~/routes/messages/completions-translation"
-import { normalizeSystemMessages } from "~/routes/messages/preprocess"
+import { translateToOpenAI } from "~/services/routing/translate-request"
+import { normalizeSystemMessages } from "~/services/execution/messages-preprocess"
 
 const logger = createHandlerLogger("provider-count-tokens-handler")
 

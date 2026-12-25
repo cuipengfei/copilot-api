@@ -1,3 +1,4 @@
+import { providerEndpoints } from "~/lib/catalog/model-capabilities"
 import type { Context, Env } from "hono"
 
 import type {
@@ -19,7 +20,7 @@ import { HTTPError } from "~/lib/http/error"
 import { debugJson } from "~/lib/logger"
 import { resolveProviderConfig } from "~/lib/providers/provider-resolver"
 import { setRequestUpstreamQuotaTarget } from "~/lib/providers/upstream-quota-cooldown"
-import { type TokenUsageEndpoint } from "~/lib/token-usage"
+import type { ProviderMessagesOptions } from "~/services/execution/messages"
 import { setPluginRequestModel } from "~/lib/http/request-events"
 import {
   supportsNativeMessagesSafeguards,
@@ -36,7 +37,7 @@ import {
   applyClaudeNoToolsEffort,
   isClaudeAutoModelRequest,
   normalizeSystemMessages,
-} from "~/routes/messages/preprocess"
+} from "~/services/execution/messages-preprocess"
 
 import {
   forwardProviderMessages,
@@ -68,7 +69,7 @@ export async function handleProviderMessages(
 ): Promise<Response> {
   const provider = c.req.param("provider")
   const payload = await c.req.json<AnthropicMessagesPayload>()
-  setPluginRequestModel(payload.model)
+  setPluginRequestModel(payload.model, payload.stream)
   payload.model = fromClaudeDiscoveryModelId(payload.model)
   const userAgent = c.req.header("user-agent")
   applyClaudeNoToolsEffort(payload, userAgent)
@@ -90,14 +91,7 @@ export async function handleProviderMessages(
 
 export async function handleProviderMessagesForProvider(
   c: Context,
-  options: {
-    payload: AnthropicMessagesPayload
-    provider: string
-    forwardStructuredOutput?: boolean
-    hasFallbackTargets?: boolean
-    omitTrailingThinkingSignature?: boolean
-    usageEndpoint?: TokenUsageEndpoint
-  },
+  options: ProviderMessagesOptions,
 ): Promise<Response> {
   const {
     payload,
@@ -129,10 +123,10 @@ export async function handleProviderMessagesForProvider(
       payload.model,
     )
     c.set("safeguardsProvider", providerConfig.name)
-    const effectiveType = providerConfig.type
+    const { protocol } = providerEndpoints[providerConfig.type]
     c.set(
       "nativeMessagesSafeguards",
-      effectiveType === "anthropic"
+      protocol === "messages"
         && supportsNativeMessagesSafeguards(
           resolveProviderEndpointUrl(providerConfig, "messages"),
         ),
@@ -148,7 +142,7 @@ export async function handleProviderMessagesForProvider(
     applyModelDefaults(payload, modelConfig)
     appendClaudeContinuationMessage(payload)
 
-    if (effectiveType === "google") {
+    if (protocol === "gemini") {
       stripWebSearchServerTool(payload)
       return await handleGoogleProviderMessages(
         c,
@@ -158,7 +152,7 @@ export async function handleProviderMessagesForProvider(
       )
     }
 
-    if (effectiveType === "openai-responses") {
+    if (protocol === "responses") {
       if (hasWebSearchServerTool(payload)) {
         if (isWebSearchOnlyRequest(payload)) {
           return await handleOpenAIResponsesProviderWebSearchMessages(c, {
@@ -184,7 +178,7 @@ export async function handleProviderMessagesForProvider(
       })
     }
 
-    if (effectiveType === "openai-compatible") {
+    if (protocol === "chat") {
       stripWebSearchServerTool(payload)
 
       return await handleOpenAICompatibleProviderMessages(c, {

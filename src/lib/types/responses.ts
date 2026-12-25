@@ -3,6 +3,9 @@
 import type { events } from "fetch-event-stream"
 
 import type { CopilotQuotaSnapshot } from "@copilot-api/core/types/copilot-rate-limit"
+import type { CopilotUsage } from "@copilot-api/core/types/token-usage"
+
+export type { CopilotUsage } from "@copilot-api/core/types/token-usage"
 
 export interface ResponsesPayload {
   model: string
@@ -286,10 +289,6 @@ export interface ResponsesResult {
   tool_choice: unknown
   tools: Array<Tool>
   top_p: number | null
-}
-
-export interface CopilotUsage {
-  total_nano_aiu?: number | null
 }
 
 export type Metadata = { [key: string]: string }

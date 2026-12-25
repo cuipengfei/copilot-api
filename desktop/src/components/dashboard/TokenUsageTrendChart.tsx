@@ -4,7 +4,7 @@ import type {
   TokenUsageDailySummary,
   TokenUsageModelSummary,
   TokenUsagePeriod,
-} from '../../types/ipc'
+} from '../../../shared/types/ipc'
 
 import {
   ALL_METRICS_VALUE,
@@ -52,7 +52,7 @@ export function TokenUsageTrendChart({
     label: string
   }> = [
     {
-      color: 'var(--color-accent)',
+      color: 'var(--color-ink)',
       key: 'total_tokens',
       label: t('dashboard.tokenUsageTotal'),
     },

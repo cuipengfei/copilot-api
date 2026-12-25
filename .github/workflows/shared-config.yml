@@ -1,0 +1,96 @@
+name: Shared config integration
+permissions:
+  contents: read
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/shared-config.yml"
+      - "bun.lock"
+      - "packages/cluster/**"
+      - "packages/core/src/types/oauth.ts"
+      - "packages/core/src/types/api-key.ts"
+      - "packages/core/src/config-editor*"
+      - "packages/runtime/src/config/**"
+      - "packages/runtime/src/storage/paths.ts"
+      - "packages/runtime/tests/*config*.test.ts"
+      - "scripts/cluster-postgres/**"
+      - "packages/runtime/src/auth/**"
+      - "packages/runtime/tests/shared-oauth*.test.ts"
+      - "src/lib/auth/**"
+      - "src/lib/providers/provider-resolver.ts"
+      - "src/services/copilot/**"
+      - "src/services/codex/**"
+      - "tests/*oauth*.test.ts"
+      - "src/server.ts"
+      - "src/start.ts"
+      - "src/lib/auth/request-auth.ts"
+      - "src/routes/admin/**"
+      - "tests/*config*gateway*.test.ts"
+      - "tests/fixtures/postgres-config-gateway.ts"
+      - "src/lib/http/error.ts"
+  push:
+    branches: [dev]
+    paths:
+      - ".github/workflows/shared-config.yml"
+      - "bun.lock"
+      - "packages/cluster/**"
+      - "packages/core/src/types/oauth.ts"
+      - "packages/core/src/types/api-key.ts"
+      - "packages/core/src/config-editor*"
+      - "packages/runtime/src/config/**"
+      - "packages/runtime/src/storage/paths.ts"
+      - "packages/runtime/tests/*config*.test.ts"
+      - "scripts/cluster-postgres/**"
+      - "packages/runtime/src/auth/**"
+      - "packages/runtime/tests/shared-oauth*.test.ts"
+      - "src/lib/auth/**"
+      - "src/lib/providers/provider-resolver.ts"
+      - "src/services/copilot/**"
+      - "src/services/codex/**"
+      - "tests/*oauth*.test.ts"
+      - "src/server.ts"
+      - "src/start.ts"
+      - "src/lib/auth/request-auth.ts"
+      - "src/routes/admin/**"
+      - "tests/*config*gateway*.test.ts"
+      - "tests/fixtures/postgres-config-gateway.ts"
+      - "src/lib/http/error.ts"
+concurrency:
+  group: shared-config-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  shared-config:
+    runs-on: ubuntu-latest
+    services:
+      config-redis:
+        image: redis:7
+        ports:
+          - 6379/tcp
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 3s --health-retries 10
+      config-postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: ci-only
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 3s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-workspace
+      # The reconnect test kills subscribers on its own disposable server,
+      # never on the shared Redis service used by the gateway tests.
+      - name: Provide redis-server for the isolated reconnect test
+        run: |
+          if ! command -v redis-server >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends redis-server
+          fi
+          echo "COPILOT_API_TEST_REDIS_SERVER=$(command -v redis-server)" >> "$GITHUB_ENV"
+      - name: Test shared config against PostgreSQL and Redis
+        env:
+          COPILOT_API_TEST_REDIS_URL: redis://127.0.0.1:${{ job.services['config-redis'].ports['6379'] }}/1
+          COPILOT_API_TEST_CONFIG_REDIS_URL: redis://127.0.0.1:${{ job.services['config-redis'].ports['6379'] }}/0
+          COPILOT_API_TEST_CONFIG_POSTGRES_URL: postgres://postgres:ci-only@127.0.0.1:${{ job.services['config-postgres'].ports['5432'] }}/postgres
+        run: bun run test packages/runtime/tests/postgres-config-store.test.ts packages/runtime/tests/shared-config-context.test.ts packages/cluster/tests/config-revision-notifier.test.ts packages/cluster/tests/redis-client-key-cache.test.ts tests/config-postgres-command.test.ts tests/postgres-config*.test.ts packages/cluster/tests/shared-oauth-store.test.ts tests/postgres-oauth-gateway.test.ts tests/copilot-shared-oauth.test.ts tests/shared-rotating-oauth.test.ts

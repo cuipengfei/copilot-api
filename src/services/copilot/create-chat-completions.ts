@@ -7,6 +7,7 @@ import {
   type CompactType,
 } from "@copilot-api/runtime/http/compact"
 import type { SubagentMarker } from "@copilot-api/runtime/http/subagent"
+import { requestContext } from "@copilot-api/runtime/http/request-context-store"
 import type {
   ChatCompletionErrorResponse,
   ChatCompletionResponse,
@@ -29,7 +30,10 @@ import { logCopilotRateLimits } from "@copilot-api/runtime/providers/copilot-rat
 import { HTTPError } from "~/lib/http/error"
 import { attachPremiumInfo, getPremiumInfoFromHeaders } from "~/lib/logger"
 import { resolveSupportedReasoningEffort } from "~/lib/catalog/reasoning-effort"
-import { setPluginRequestActualModel } from "~/lib/http/request-context"
+import {
+  getApiKeyModelAccessError,
+  prepareUpstreamAttempt,
+} from "~/lib/http/request-context"
 import { attachResponseHeaders } from "~/lib/response-headers"
 import { state, type State } from "@copilot-api/runtime/state"
 import {
@@ -334,6 +338,13 @@ export const createChatCompletions = async (
   const runtime = { ...(await resolveCopilotRequestRuntime(clientSignal)) }
   if (!runtime.copilotToken) throw new Error("Copilot token not found")
   clientSignal?.throwIfAborted()
+  const accessError = getApiKeyModelAccessError(
+    requestContext.getStore()?.apiKey,
+    payload.model,
+    undefined,
+    "chat_completions",
+  )
+  if (accessError) throw accessError
 
   const upstreamPayload = prepareChatUpstreamPayload(payload, runtime)
   const enableVision = hasChatImageContent(upstreamPayload)
@@ -383,7 +394,6 @@ export const createChatCompletions = async (
 
   consola.debug(`<-- model: ${payload.model}`)
   const url = `${baseUrl}/chat/completions`
-  setPluginRequestActualModel(payload.model)
 
   const telemetry: ChatTelemetryMeta = {
     model: payload.model,
@@ -392,6 +402,7 @@ export const createChatCompletions = async (
     modelCallId,
     telemetryContext,
   }
+  prepareUpstreamAttempt(payload.model, undefined, "chat_completions")
   const okResponse = await sendChatCompletionRequest({
     url,
     headers,

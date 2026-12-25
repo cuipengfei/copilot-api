@@ -7,7 +7,14 @@ import {
   isCodexCredentialsExpired,
   type CodexCredentials,
 } from "@copilot-api/runtime/auth/oauth/codex"
-import { refreshCodexCredentialsOnce } from "@copilot-api/runtime/auth/token"
+import {
+  getSharedCodexCredentials,
+  refreshCodexCredentialsOnce,
+} from "@copilot-api/runtime/auth/token"
+import {
+  sharedOAuth,
+  usesSharedOAuth,
+} from "@copilot-api/runtime/auth/shared-oauth"
 import {
   requestContext,
   type RequestContext,
@@ -20,11 +27,16 @@ import {
   unavailableOAuthSessionAccount,
 } from "./oauth-session-account"
 
+type CodexAccess = Pick<
+  CodexCredentials,
+  "accountId" | "accessToken" | "expiresAt"
+>
+
 const requestCredentials = new WeakMap<
   RequestContext,
   {
     targetKey: string | undefined
-    pending: Promise<CodexCredentials | undefined>
+    pending: Promise<CodexAccess | undefined>
   }
 >()
 
@@ -32,17 +44,27 @@ export function getCodexSessionAccount(options?: { persist?: boolean }) {
   return resolveOAuthSessionAccount(
     "codex",
     async () =>
-      (await readCodexCredentialStore())?.accounts.map(
-        ({ accountId }) => accountId,
-      ) ?? [],
+      usesSharedOAuth() ?
+        await sharedOAuth().list("codex")
+      : ((await readCodexCredentialStore())?.accounts.map(
+          ({ accountId }) => accountId,
+        ) ?? []),
     options,
   )
 }
 
-export async function getCodexSessionCredentials(): Promise<
-  CodexCredentials | undefined
-> {
+export async function getCodexSessionCredentials(options?: {
+  oauthAccountId?: string
+  skipOAuthSession?: boolean
+}): Promise<CodexAccess | undefined> {
   const request = requestContext.getStore()
+  const shared = usesSharedOAuth()
+  if (
+    shared
+    && (!request || options?.skipOAuthSession || options?.oauthAccountId)
+  ) {
+    return await getSharedCodexCredentials(options?.oauthAccountId)
+  }
   if (!request) return
   const targetKey = getOAuthRequestCacheKey()
   const cached = requestCredentials.get(request)
@@ -50,6 +72,13 @@ export async function getCodexSessionCredentials(): Promise<
 
   const pending = (async () => {
     const accountId = await getCodexSessionAccount()
+    if (shared) {
+      const sharedCredentials = await getSharedCodexCredentials(accountId)
+      if (accountId && !sharedCredentials) {
+        throw unavailableOAuthSessionAccount("codex")
+      }
+      return sharedCredentials
+    }
     if (!accountId) return
     const credentials = await readCodexCredentials(accountId)
     if (!credentials) throw unavailableOAuthSessionAccount("codex")

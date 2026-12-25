@@ -24,7 +24,7 @@ import { COMPACT_REQUEST } from "@copilot-api/runtime/http/compact"
 import { getAttachedPremiumInfo } from "~/lib/logger"
 import { getAttachedResponseHeaders } from "~/lib/response-headers"
 import { state } from "@copilot-api/runtime/state"
-import { translateToOpenAI } from "~/routes/messages/completions-translation"
+import { translateToOpenAI } from "~/protocols/messages-chat/translation"
 import { translateResponsesToChatCompletions } from "~/routes/responses/responses-from-chat"
 import {
   CopilotChatCompletionsContextLengthError,

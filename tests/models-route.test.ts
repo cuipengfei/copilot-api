@@ -15,6 +15,7 @@ import path from "node:path"
 import type { ResolvedProviderConfig } from "@copilot-api/runtime/config"
 import { fromClaudeDiscoveryModelId } from "~/lib/catalog/claude-models"
 import { CODEX_MODEL_CATALOG_MAX_BYTES } from "~/lib/catalog/codex-model-catalog"
+import { builtinProviderModelRegistry } from "@copilot-api/runtime/catalog/builtin-provider-models"
 import { installModelsDevCatalog } from "@copilot-api/runtime/catalog/models-dev-cache"
 import { PATHS } from "@copilot-api/runtime/storage/paths"
 import {
@@ -23,10 +24,8 @@ import {
 } from "@copilot-api/runtime/config/config-store"
 import type { ModelsResponse } from "@copilot-api/core/types/models"
 import type { CodexModelsResponse } from "~/lib/types/codex-models"
-import {
-  isOpencodeUserAgent,
-  type OpencodeModel,
-} from "~/routes/models/opencode-models"
+import { isOpencodeUserAgent } from "~/lib/cli/user-agent"
+import { type OpencodeModel } from "~/routes/models/opencode-models"
 import bundledCodexCatalogJson from "~/routes/models/models.json"
 
 import rawModelsResponse from "./fixtures/copilot-models-raw-response.json"
@@ -98,6 +97,7 @@ await mock.module("@copilot-api/runtime/auth/token", () => ({
 const { state } = await import("@copilot-api/runtime/state")
 const { googleRoutes } = await import("~/routes/google/route")
 const { modelRoutes } = await import("~/routes/models/route")
+const { getModelMetadata } = await import("~/routes/models/model-metadata")
 const { providerModelRoutes } = await import("~/routes/provider/models/route")
 const { filterCopilotModels } = await import("~/services/copilot/models-cache")
 
@@ -729,6 +729,50 @@ describe("model routes", () => {
       "https://chatgpt.com/backend-api/codex/models",
     )
   })
+
+  test.each([
+    { selection: undefined, visible: true },
+    { selection: ["deepseek-v4.1-flash-1214"], visible: true },
+    { selection: ["qwen3.8-max"], visible: false },
+    { selection: [], visible: false },
+  ])(
+    "discovers custom DashScope models with selection $selection",
+    async ({ selection, visible }) => {
+      const modelId = "deepseek-v4.1-flash-1214"
+      enabledProviders = ["dashscope"]
+      providerConfigs.dashscope = {
+        ...createProviderConfig("dashscope", "https://reject.example"),
+        agentsModels: selection ? [...selection] : undefined,
+        models: {
+          [modelId]: {
+            inputModalities: ["text", "image"],
+            reasoningEfforts: ["max"],
+            contextWindow: 1_000_000,
+          },
+        },
+      }
+      const app = createApp()
+      const raw = await app.request("/dashscope/v1/models")
+      expect(raw.status).toBe(200)
+      const rawBody = (await raw.json()) as { data: Array<{ id: string }> }
+      const rawCustom = rawBody.data.filter(({ id }) => id === modelId)
+      expect(rawCustom).toHaveLength(1)
+      expect(rawCustom[0]).toMatchObject({ context_window: 1_000_000 })
+      const response = await app.request("/v1/models", {
+        headers: { "user-agent": "opencode/2.0" },
+      })
+      expect(response.status).toBe(200)
+      const { data } = (await response.json()) as { data: Array<OpencodeModel> }
+      const custom = data.filter(({ id }) => id === `dashscope/${modelId}`)
+      expect(custom).toHaveLength(visible ? 1 : 0)
+      if (visible)
+        expect(custom[0]).toMatchObject({
+          capabilities: { input: ["text", "image"] },
+          variants: [{ id: "max" }],
+        })
+      expect(fetchMock).not.toHaveBeenCalled()
+    },
+  )
 
   test.each(["curl/8.0", "claude-cli/2.1", "opencode/2.0", "codex/1.0"])(
     "serves cached Alibaba CN discovery for %s without remote requests",
@@ -1783,6 +1827,56 @@ describe("model routes", () => {
     ])
   })
 
+  test("converts CNY and custom currency provider pricing using configured exchangeRates for OpenCode", async () => {
+    setRouteConfig({ exchangeRates: { CNY: 7.2, GBP: 0.8 } })
+    enabledProviders = ["custom"]
+    providerConfigs.custom = {
+      ...createProviderConfig("custom", "https://custom.example"),
+      pricingCurrency: "CNY",
+      agentsModels: ["model-cny"],
+      models: {
+        "model-cny": {
+          pricing: { input: 7.2, output: 14.4, cachedInput: 0.72 },
+        },
+      },
+    }
+    const response = await createApp().request("/v1/models", {
+      headers: { "user-agent": "opencode" },
+    })
+    const { data } = (await response.json()) as { data: Array<OpencodeModel> }
+    expect(data[0].cost).toEqual([
+      {
+        input: 1,
+        output: 2,
+        cache: { read: 0.1, write: 0 },
+      },
+    ])
+
+    providerConfigs.custom = {
+      ...createProviderConfig("custom", "https://custom.example"),
+      pricingCurrency: "GBP",
+      agentsModels: ["model-gbp"],
+      models: {
+        "model-gbp": {
+          pricing: { input: 0.8, output: 1.6 },
+        },
+      },
+    }
+    const gbpResponse = await createApp().request("/v1/models", {
+      headers: { "user-agent": "opencode" },
+    })
+    const { data: gbpData } = (await gbpResponse.json()) as {
+      data: Array<OpencodeModel>
+    }
+    expect(gbpData[0].cost).toEqual([
+      {
+        input: 1,
+        output: 2,
+        cache: { read: 0, write: 0 },
+      },
+    ])
+  })
+
   test("tolerates malformed models.dev metadata and unsupported efforts", async () => {
     enabledProviders = ["custom"]
     providerConfigs.custom = createProviderConfig(
@@ -2006,6 +2100,29 @@ describe("model routes", () => {
       expect(data[0].capabilities.input).toEqual(
         expectedPdf ? ["text", "pdf"] : ["text"],
       )
+    },
+  )
+
+  test.each([false, true])(
+    "lets supportPdf=%s override a conflicting built-in model default",
+    (supportPdf) => {
+      const defaults = spyOn(
+        builtinProviderModelRegistry,
+        "getModelConfig",
+      ).mockReturnValue({ supportPdf: !supportPdf })
+      try {
+        const metadata = getModelMetadata(
+          "custom",
+          "pdf-test",
+          {},
+          {
+            models: { "pdf-test": { supportPdf } },
+          },
+        )
+        expect(metadata.supportPdf).toBe(supportPdf)
+      } finally {
+        defaults.mockRestore()
+      }
     },
   )
 
@@ -3875,15 +3992,133 @@ describe("model routes", () => {
     )
   })
 
+  test("keeps Codex's persistent level for Copilot models whose catalog entry offers it", async () => {
+    const copilotModels = createCopilotModels(["gpt-6.3-astra", "gpt-test"])
+    for (const model of copilotModels.data) {
+      model.supported_endpoints = ["/responses"]
+      model.capabilities.limits.max_prompt_tokens = 1_050_000
+      model.capabilities.supports.reasoning_effort = [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+      ]
+      model.capabilities.supports.tool_calls = true
+    }
+    state.models = copilotModels
+
+    const response = await createApp().request("/v1/models?client=codex", {
+      headers: { "user-agent": "codex-cli/1.0.0" },
+    })
+
+    expect(response.status).toBe(200)
+    const body = (await response.json()) as CodexModelsResponse
+    const catalogEntry = bundledCodexModels.find(
+      (model) => model.slug === "gpt-6.3-astra",
+    )
+    const persistentLevel = catalogEntry?.supported_reasoning_levels.find(
+      (level) => level.effort === "persistent",
+    )
+    if (!catalogEntry || !persistentLevel) {
+      throw new Error("Bundled GPT-6.3 Astra entry has no persistent level")
+    }
+    const astra = body.models.find((model) => model.slug === "gpt-6.3-astra")
+    expect(astra?.supported_reasoning_levels.at(-1)).toEqual(persistentLevel)
+    expect(
+      astra?.supported_reasoning_levels.map((level) => level.effort),
+    ).toEqual(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"])
+    expect(astra?.context_window).toBe(1_050_000)
+    expect(astra?.model_messages.persistent_instructions).toBe(
+      catalogEntry.model_messages.persistent_instructions,
+    )
+    expect(astra?.model_messages.persistent_turn_budget).toEqual(
+      catalogEntry.model_messages.persistent_turn_budget,
+    )
+
+    const other = body.models.find((model) => model.slug === "gpt-test")
+    expect(
+      other?.supported_reasoning_levels.map((level) => level.effort),
+    ).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"])
+    expect(other?.model_messages.persistent_turn_budget).toBeUndefined()
+  })
+
+  test("keeps Copilot Persistent when the live Codex catalog omits the model", async () => {
+    enableCodexCatalog()
+    const copilotModels = createCopilotModels(["gpt-6.3-astra"])
+    const [model] = copilotModels.data
+    model.supported_endpoints = ["/responses"]
+    model.capabilities.supports.reasoning_effort = ["low", "high", "max"]
+    model.capabilities.supports.tool_calls = true
+    state.models = copilotModels
+
+    const response = await createApp().request("/v1/models?client=codex", {
+      headers: { "user-agent": "codex-cli/1.0.0" },
+    })
+
+    expect(response.status).toBe(200)
+    const body = (await response.json()) as CodexModelsResponse
+    expect(body.models.some((entry) => entry.slug === "gpt-native")).toBe(true)
+    const astra = body.models.find((entry) => entry.slug === "gpt-6.3-astra")
+    const bundled = bundledCodexModels.find(
+      (entry) => entry.slug === "gpt-6.3-astra",
+    )
+    expect(
+      astra?.supported_reasoning_levels.map((level) => level.effort),
+    ).toEqual(["low", "high", "max", "ultra", "persistent"])
+    expect(astra?.model_messages.persistent_instructions).toBe(
+      bundled?.model_messages.persistent_instructions,
+    )
+    expect(astra?.model_messages.persistent_turn_budget).toEqual(
+      bundled?.model_messages.persistent_turn_budget,
+    )
+  })
+
+  test("does not add the persistent level to other providers' models with the same ID", async () => {
+    enabledProviders = ["custom"]
+    providerConfigs.custom = createProviderConfig(
+      "custom",
+      "https://custom.example",
+    )
+    fetchMock.mockImplementation((url, init) => {
+      const requestUrl = url instanceof Request ? url.url : url.toString()
+      if (!requestUrl.startsWith("https://custom.example")) {
+        return fetchModels(url, init)
+      }
+      return Promise.resolve(
+        Response.json({
+          data: [
+            { id: "gpt-6.3-astra", reasoning_efforts: ["low", "high", "max"] },
+          ],
+        }),
+      )
+    })
+
+    const response = await createApp().request("/v1/models?client=codex", {
+      headers: { "user-agent": "codex-cli/1.0.0" },
+    })
+
+    expect(response.status).toBe(200)
+    const body = (await response.json()) as CodexModelsResponse
+    const providerModel = body.models.find(
+      (model) => model.slug === "custom/gpt-6.3-astra",
+    )
+    expect(
+      providerModel?.supported_reasoning_levels.map((level) => level.effort),
+    ).toEqual(["low", "high", "max", "ultra"])
+    expect(providerModel?.model_messages.persistent_turn_budget).toBeUndefined()
+  })
+
   test.each([
-    ["/v1/models", "headers"],
-    ["/v1/models", "body"],
-    ["/codex/v1/models", "headers"],
-    ["/codex/v1/models", "body"],
+    ["/v1/models", "headers", undefined],
+    ["/v1/models", "body", 4_500],
+    ["/codex/v1/models", "headers", 3_500],
+    ["/codex/v1/models", "body", undefined],
   ])(
     "%s falls back to the bundled Codex catalog when %s time out",
-    async (endpoint, phase) => {
+    async (endpoint, phase, codexCatalogTimeoutMs) => {
       enableCodexCatalog()
+      setRouteConfig({ upstreamTransport: { codexCatalogTimeoutMs } })
       state.codexAccountId = "cold-catalog-account"
       const copilotModels = createCopilotModels(["claude-sonnet-4.6"])
       copilotModels.data[0].supported_endpoints = ["/v1/messages"]
@@ -3930,7 +4165,7 @@ describe("model routes", () => {
 
         expect(response.status).toBe(200)
         expect(receivedHeaders).toBe(phase === "body")
-        expect(timeoutSpy).toHaveBeenCalledWith(3_000)
+        expect(timeoutSpy).toHaveBeenCalledWith(codexCatalogTimeoutMs ?? 4_000)
         expect(fetchMock.mock.calls[0]?.[1]?.signal?.aborted).toBe(true)
         const body = (await response.json()) as CodexModelsResponse
         const slugs = body.models.map((model) => model.slug)

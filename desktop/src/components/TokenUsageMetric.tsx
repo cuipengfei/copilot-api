@@ -27,11 +27,13 @@ export function TokenUsageValueLines({
 export function TokenUsageMetric({
   label,
   loading,
+  title: tooltip,
   tone,
   value,
 }: {
   label: string
   loading: boolean
+  title?: string
   tone: 'amber' | 'blue' | 'cyan' | 'green' | 'slate' | 'violet'
   value: TokenUsageMetricValue
 }) {
@@ -46,7 +48,7 @@ export function TokenUsageMetric({
     violet:
       'bg-violet-50/75 border-violet-200/80 text-violet-700 dark:bg-violet-500/10 dark:border-violet-500/25 dark:text-violet-300',
   }[tone]
-  const title = getTokenUsageValueLines(value).join('\n')
+  const title = tooltip ?? getTokenUsageValueLines(value).join('\n')
 
   return (
     <div className={`min-w-0 rounded-lg border px-2.5 py-2 ${toneClasses}`}>
@@ -68,16 +70,19 @@ export function TokenUsageMetric({
 export function TokenUsageCostMetric({
   label,
   loading,
+  title,
   value,
 }: {
   label: string
   loading: boolean
+  title?: string
   value: TokenUsageMetricValue
 }) {
   return (
     <TokenUsageMetric
       label={label}
       loading={loading}
+      title={title}
       tone="amber"
       value={value}
     />

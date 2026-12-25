@@ -1,6 +1,7 @@
 import type { ResolvedProviderConfig } from "@copilot-api/runtime/config"
 import { GITHUB_COPILOT_PROVIDER } from "@copilot-api/runtime/providers/github-copilot-provider"
 import { ImageJsonMetadataReader } from "~/lib/images/image-json-metadata"
+import { markDeferredRateLimitStreamResponse } from "~/lib/auth/api-key-policy"
 import { requestContext } from "~/lib/http/request-context"
 import { createProviderProxyResponse } from "~/lib/http/proxy-response"
 import type {
@@ -74,6 +75,7 @@ export function observeImagesResponse(
   if (!response.body) return createProviderProxyResponse(response)
   const context = requestContext.getStore()
   const provider = options.providerConfig
+  // Capture request metadata and exchange rates before deferred body reads.
   const recordUsage = createTokenUsageRecorder({
     source: provider.name === GITHUB_COPILOT_PROVIDER ? "copilot" : "provider",
     endpoint:
@@ -139,5 +141,7 @@ export function observeImagesResponse(
       reader.releaseLock()
     },
   })
-  return createProviderProxyResponse(response, body)
+  return markDeferredRateLimitStreamResponse(
+    createProviderProxyResponse(response, body),
+  )
 }

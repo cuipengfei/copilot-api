@@ -1,7 +1,17 @@
+import {
+  currentSharedSnapshot,
+  stageSharedConfig,
+  usesSharedConfig,
+} from "./shared-config-context"
 import consola from "consola"
 import { randomBytes } from "node:crypto"
 import fs from "node:fs"
 
+import {
+  getExchangeRatePerUsd,
+  normalizeExchangeRates,
+  type ExchangeRatesConfig,
+} from "@copilot-api/core/currency"
 import { writeFileAtomically } from "../storage/atomic-file"
 import {
   normalizeApiKeyRecord,
@@ -34,13 +44,22 @@ export type {
   UpstreamTransportConfig,
 } from "@copilot-api/core/types/config"
 
+// A label for admin/UI responses. Never put connection strings in the response.
+export function getConfigSourceName(): string {
+  return usesSharedConfig() ?
+      "postgres:copilot_config.document"
+    : PATHS.CONFIG_PATH
+}
+
 export const defaultUpstreamTransportConfig = {
+  codexCatalogTimeoutMs: 4_000,
   headersTimeoutMs: 5 * 60 * 1000,
   streamInactivityTimeoutMs: 5 * 60 * 1000,
   websocketMaxBufferedBytes: 8 * 1024 * 1024,
   websocketMaxBufferedMessages: 1024,
   websocketOpenTimeoutMs: 30_000,
   websocketPoolIdleTimeoutMs: 270_000,
+  zstdMaxOutputBytes: 64 * 1024 * 1024,
 } satisfies Required<UpstreamTransportConfig>
 
 export const SUPPORTED_PROVIDER_TYPES = [
@@ -61,6 +80,7 @@ export const defaultContextManagement = {
 } satisfies Required<ContextManagementConfig>
 
 export const defaultOpencodeModelContextWindow = 400_000
+const defaultResponsesImageSoftLimit = 45
 
 export const defaultConfig: AppConfig = {
   auth: {
@@ -81,6 +101,8 @@ export const defaultConfig: AppConfig = {
   useMessagesApi: true,
   useResponsesApiWebSocket: true,
   useCopilotChatImageUploads: false,
+  useCopilotResponsesImageUploads: false,
+  responsesImageSoftLimit: defaultResponsesImageSoftLimit,
   codexMultiAgentV1: false,
   noEncryptedOutputModels: [],
   upstreamTransport: defaultUpstreamTransportConfig,
@@ -181,6 +203,12 @@ function readConfigFromDisk(): AppConfig {
 }
 
 export function readEditableConfigFromDisk(): AppConfig {
+  if (usesSharedConfig())
+    return structuredClone(
+      migrateProviderAgentModels(
+        migrateApiKeyConfig(currentSharedSnapshot().config),
+      ).mergedConfig,
+    )
   try {
     const raw = fs.readFileSync(PATHS.CONFIG_PATH, "utf8")
     if (!raw.trim()) {
@@ -209,6 +237,7 @@ export function writeConfigToDisk(config: AppConfig): void {
   const { mergedConfig } = migrateProviderAgentModels(
     migrateApiKeyConfig(config),
   )
+  if (usesSharedConfig()) return stageSharedConfig(mergedConfig)
   writeFileAtomically(
     PATHS.CONFIG_PATH,
     `${JSON.stringify(mergedConfig, null, 2)}\n`,
@@ -422,7 +451,7 @@ interface LegacyUpstreamTransportConfig extends UpstreamTransportConfig {
   headersTimeoutMsV2?: number
 }
 
-const migrateUpstreamTransportConfig = (
+export const migrateUpstreamTransportConfig = (
   config: AppConfig,
 ): { changed: boolean; migrated: UpstreamTransportConfig } => {
   const legacyBlock = (config as LegacyAppConfig).responsesTransport
@@ -484,6 +513,7 @@ function ensureAdminApiKey(config: AppConfig): {
 }
 
 export function mergeConfigWithDefaults(): AppConfig {
+  if (usesSharedConfig()) return getConfig()
   const config = readConfigFromDisk()
   const { mergedConfig, changed } = mergeDefaultConfig(config)
   const {
@@ -521,7 +551,25 @@ export function mergeConfigWithDefaults(): AppConfig {
   return migratedConfig
 }
 
+// Cache only normalized views of immutable, independently versioned snapshots.
+const sharedViews = new WeakMap<AppConfig, AppConfig>()
+const sharedClientVersions = new WeakMap<
+  AppConfig,
+  Required<ClientVersionsConfig>
+>()
 export function getConfig(): AppConfig {
+  if (usesSharedConfig()) {
+    const raw = currentSharedSnapshot().config
+    let view = sharedViews.get(raw)
+    if (!view) {
+      const merged = mergeDefaultConfig(migrateApiKeyConfig(raw)).mergedConfig
+      const config = migrateRetiredRoleModels(merged).mergedConfig
+      // Shared usage is always per client key, including for older stored documents.
+      view = { ...config, auth: { ...config.auth, isolateApiKeyUsage: true } }
+      sharedViews.set(raw, view)
+    }
+    return view
+  }
   return getCachedConfig().config
 }
 
@@ -535,6 +583,15 @@ export function reloadConfig(): AppConfig {
 }
 
 export function getClientVersions(): Required<ClientVersionsConfig> {
+  if (usesSharedConfig()) {
+    const config = currentSharedSnapshot().config
+    let clientVersions = sharedClientVersions.get(config)
+    if (!clientVersions) {
+      clientVersions = normalizeClientVersions(config.clientVersions)
+      sharedClientVersions.set(config, clientVersions)
+    }
+    return clientVersions
+  }
   return getCachedConfig().clientVersions
 }
 
@@ -569,6 +626,14 @@ export function getTokenUsageRetentionDays(
   return resolveTokenUsageRetentionDays(config.tokenUsageRetentionDays)
 }
 
+export function getResponsesImageSoftLimit(): number {
+  const limit =
+    getConfig().responsesImageSoftLimit ?? defaultResponsesImageSoftLimit
+  return Number.isSafeInteger(limit) && limit > 0 ?
+      limit
+    : defaultResponsesImageSoftLimit
+}
+
 export function getOpencodeModelContextWindow(): number {
   return positiveIntegerOrDefault(
     getConfig().opencodeModelContextWindow,
@@ -586,6 +651,10 @@ export function getUpstreamTransportConfig(): Required<UpstreamTransportConfig> 
 export const normalizeUpstreamTransportConfig = (
   configured: UpstreamTransportConfig | undefined,
 ): Required<UpstreamTransportConfig> => ({
+  codexCatalogTimeoutMs: positiveIntegerOrDefault(
+    configured?.codexCatalogTimeoutMs,
+    defaultUpstreamTransportConfig.codexCatalogTimeoutMs,
+  ),
   headersTimeoutMs: positiveIntegerOrDefault(
     configured?.headersTimeoutMs,
     defaultUpstreamTransportConfig.headersTimeoutMs,
@@ -609,6 +678,10 @@ export const normalizeUpstreamTransportConfig = (
   websocketPoolIdleTimeoutMs: positiveIntegerOrDefault(
     configured?.websocketPoolIdleTimeoutMs,
     defaultUpstreamTransportConfig.websocketPoolIdleTimeoutMs,
+  ),
+  zstdMaxOutputBytes: positiveIntegerOrDefault(
+    configured?.zstdMaxOutputBytes,
+    defaultUpstreamTransportConfig.zstdMaxOutputBytes,
   ),
 })
 
@@ -650,6 +723,22 @@ export function getClaudeTokenMultiplier(): number {
   return config.claudeTokenMultiplier ?? 1.15
 }
 
+export function getExchangeRates(
+  config: AppConfig = getConfig(),
+): ExchangeRatesConfig {
+  return normalizeExchangeRates(config.exchangeRates)
+}
+
+export function getQuotaCurrencyError(keys: unknown, rates: unknown) {
+  const effective = normalizeExchangeRates(rates)
+  for (const { quota } of normalizeApiKeyRecords(keys)) {
+    const currency = quota?.currency
+    if (currency && getExchangeRatePerUsd(currency, effective) === undefined)
+      return `Cannot remove currency '${currency}' while it is used by an API key spending limit`
+  }
+  return null
+}
+
 // Retain the old field for reference. Presence of the new field, including an
 // empty array, means migration has finished and old keys must never be revived.
 export function migrateApiKeyConfig(config: AppConfig): AppConfig {
@@ -674,6 +763,15 @@ export function upsertConfiguredApiKey(
 ): GatewayApiKeyConfig {
   const key = normalizeApiKeyRecord(value)
   const config = readEditableConfigFromDisk()
+  if (
+    key.quota?.currency
+    && getExchangeRatePerUsd(key.quota.currency, getExchangeRates(config))
+      === undefined
+  ) {
+    throw new Error(
+      `Exchange rate for currency '${key.quota.currency}' is not configured`,
+    )
+  }
   const entries = normalizeApiKeyRecords(config.auth?.apiKeyConfigs)
   if (entries.some((entry) => entry.id !== key.id && entry.key === key.key))
     throw new Error("API key is already configured")

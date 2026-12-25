@@ -1,8 +1,13 @@
+import { usesSharedConfig } from "@copilot-api/runtime/config/shared-config-context"
 import { Hono } from "hono"
 import { z } from "zod"
 
 import type { ModelMappingsConfig } from "@copilot-api/core/types/admin"
-import { getModelMappings, setModelMappings } from "@copilot-api/runtime/config"
+import {
+  getConfigSourceName,
+  getModelMappings,
+  setModelMappings,
+} from "@copilot-api/runtime/config"
 import {
   configEditorReply,
   readAppConfigDocument,
@@ -13,7 +18,8 @@ import {
 import { withConfigMutation } from "@copilot-api/runtime/config/config-mutation"
 import { reloadServerConfig } from "~/services/config-reload"
 import { forwardError } from "~/lib/http/error"
-import { PATHS } from "@copilot-api/runtime/storage/paths"
+
+import { readSharedForm, writeSharedForm } from "./shared-form"
 
 export const configRoutes = new Hono()
 
@@ -68,10 +74,24 @@ configRoutes.post("/reload", async (c) => {
       )
     }
     copilotAccountId = result.data.copilotAccountId
+    if (copilotAccountId && usesSharedConfig())
+      return c.json(
+        {
+          error: {
+            type: "unsupported",
+            message:
+              "Node-local account switching is disabled in shared config mode.",
+          },
+        },
+        409,
+      )
   }
   try {
     await reloadServerConfig(copilotAccountId)
-    return c.json({ configPath: PATHS.CONFIG_PATH, reloaded: true })
+    return c.json({
+      configPath: getConfigSourceName(),
+      reloaded: true,
+    })
   } catch (error) {
     return await forwardError(c, error)
   }
@@ -79,7 +99,7 @@ configRoutes.post("/reload", async (c) => {
 
 configRoutes.get("/model-mappings", (c) => {
   const payload: ModelMappingsConfig = {
-    configPath: PATHS.CONFIG_PATH,
+    configPath: getConfigSourceName(),
     modelMappings: getModelMappings(),
   }
   return c.json(payload)
@@ -106,7 +126,7 @@ configRoutes.post("/model-mappings", async (c) => {
     )
 
     const payload: ModelMappingsConfig = {
-      configPath: PATHS.CONFIG_PATH,
+      configPath: getConfigSourceName(),
       modelMappings: updatedModelMappings,
     }
     return c.json(payload)
@@ -115,16 +135,35 @@ configRoutes.post("/model-mappings", async (c) => {
   }
 })
 
+// The original raw-document endpoints remain unavailable in shared mode.
+configRoutes.get("/editor", async (c) => {
+  return c.json(
+    await configEditorReply(
+      usesSharedConfig() ? readSharedForm : readAppConfigDocument,
+      "readFailed",
+    ),
+  )
+})
+
 configRoutes.get("/document", async (c) => {
   return c.json(await configEditorReply(readAppConfigDocument, "readFailed"))
 })
 
-configRoutes.post("/document", async (c) => {
+configRoutes.on("POST", ["/document", "/editor"], async (c) => {
   let body: unknown
   try {
     body = await c.req.json()
   } catch {
     body = null
+  }
+  if (usesSharedConfig() && c.req.path.endsWith("/editor")) {
+    return c.json(
+      await configEditorReply(async () => {
+        await withConfigMutation(() => writeSharedForm(body))
+        // Shared reads use the committed PG snapshot; no file or local reload.
+        return { ...readSharedForm(), saved: true, applied: true }
+      }, "saveFailed"),
+    )
   }
   return c.json(
     await configEditorReply(

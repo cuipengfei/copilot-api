@@ -23,6 +23,7 @@ const isJsonLogFormat = () =>
 
 const logStreams = new Map<string, fs.WriteStream>()
 const logBuffers = new Map<string, Array<string>>()
+let executionLogger: ConsolaInstance | undefined
 
 let runtimeInitialized = false
 let flushInterval: ReturnType<typeof setInterval> | undefined
@@ -500,4 +501,15 @@ export const formatStreamLog = ({
   const reset = "\x1b[0m"
   const dim = "\x1b[2m"
   return `${base} [${numColor}${formatPremiumRemaining(premium.remaining)}${reset} ${dim}left${reset}]`
+}
+
+export function debugExecution(
+  event: "execution.attempt" | "execution.usage" | "execution.end",
+  fields: Record<string, string | number | boolean | null | undefined>,
+): void {
+  if (!state.verbose) return
+
+  // The gateway can import this module before the CLI sets the log level.
+  executionLogger ??= createHandlerLogger("execution")
+  executionLogger.debug(event, JSON.stringify(fields))
 }

@@ -31,12 +31,14 @@ export interface ContextManagementConfig {
 }
 
 export interface UpstreamTransportConfig {
+  codexCatalogTimeoutMs?: number
   headersTimeoutMs?: number
   streamInactivityTimeoutMs?: number
   websocketMaxBufferedBytes?: number
   websocketMaxBufferedMessages?: number
   websocketOpenTimeoutMs?: number
   websocketPoolIdleTimeoutMs?: number
+  zstdMaxOutputBytes?: number
 }
 
 export interface ModelConfig {
@@ -142,6 +144,8 @@ export interface AppConfig {
   useMessagesApi?: boolean
   useResponsesApiWebSocket?: boolean
   useCopilotChatImageUploads?: boolean
+  useCopilotResponsesImageUploads?: boolean
+  responsesImageSoftLimit?: number
   codexMultiAgentV1?: boolean
   // Copilot model IDs that must not request output.encrypted_content.
   noEncryptedOutputModels?: Array<string>
@@ -173,7 +177,13 @@ export interface AppConfig {
   claudeSafeguardsModel?: string
   claudeTokenMultiplier?: number
   autoDiscovery?: { models?: Array<string> }
+  // Custom currency exchange rates expressed per 1 USD (default includes CNY: 6.7).
+  exchangeRates?: Record<string, number>
   // Days of token_usage_events to keep. Unset means keep every row.
+  requestTrace?: {
+    mode?: "all" | "errors" | "off"
+    retentionDays?: number
+  }
   tokenUsageRetentionDays?: number
   // Client versions this gateway identifies as when talking to the Copilot
   // backend. Invalid values fall back to defaults at load time; the raw

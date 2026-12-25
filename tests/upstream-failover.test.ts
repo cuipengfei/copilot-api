@@ -13,6 +13,9 @@ import os from "node:os"
 import path from "node:path"
 
 import { invalidateCodexRuntime } from "@copilot-api/runtime/auth/token"
+import { currentAttempt } from "~/lib/http/attempt"
+import * as gatewayLogger from "~/lib/logger"
+import { requestContext, type RequestContext } from "~/lib/http/request-context"
 import { createFallbackModel } from "~/lib/catalog/provider-model"
 import {
   getModelMappings,
@@ -384,6 +387,140 @@ describe("executeWithProviderKeyFailover and selectPreferredProviderConfig", () 
     apiKeys: ["sk-1", "sk-2", "sk-3"],
     authType: "x-api-key",
   }
+
+  test.each([
+    { limit: 1, expected: ["primary"] },
+    { limit: 2, expected: ["primary", "backup"] },
+    { limit: 3, expected: ["primary", "primary", "backup"] },
+  ])(
+    "shares $limit attempts across models and keys without leaking state",
+    async ({ limit, expected }) => {
+      writeTempConfig({})
+      const parent: RequestContext = {
+        traceId: "budget-test",
+        startTime: Date.now(),
+        userAgent: "test",
+        sessionAffinity: undefined,
+        parentSessionId: undefined,
+        upstreamQuotaTarget: { model: "parent" },
+      }
+      const calls: string[] = []
+      const debug = spyOn(gatewayLogger, "debugExecution")
+      try {
+        const result = await requestContext.run(parent, () =>
+          executeWithModelTargetFailover({
+            requestedModel: "alias",
+            targets: ["primary", "backup", "last"],
+            maxAttempts: limit,
+            execute: async (model) => {
+              const attempt = requestContext.getStore()!
+              expect(attempt.upstreamQuotaTarget?.model).toBe(model)
+              expect(attempt.copilotRuntime).toBeUndefined()
+              expect(attempt.upstreamCredentials).toBeUndefined()
+              expect(attempt.apiKeyUsageIds).toBe(parent.apiKeyUsageIds)
+              attempt.copilotRuntime = state
+              const response = await executeWithProviderKeyFailover(
+                { ...multiKeyProvider, name: model },
+                () => {
+                  const key = requestContext.getStore()!
+                  expect(key.upstreamCredentials?.has(model)).toBe(false)
+                  key.upstreamCredentials?.set(model, "masked")
+                  calls.push(model)
+                  expect(currentAttempt.getStore()?.number).toBe(calls.length)
+                  return Promise.resolve(new Response(model, { status: 503 }))
+                },
+              )
+              expect(attempt.upstreamCredentials).toBeUndefined()
+              return response
+            },
+          }),
+        )
+        expect(calls).toEqual([...expected])
+        expect(result.response.status).toBe(503)
+        expect(await result.response.text()).toBe(expected.at(-1)!)
+        expect(parent.upstreamQuotaTarget?.model).toBe("parent")
+        expect(parent.copilotRuntime).toBeUndefined()
+        expect(currentAttempt.getStore()).toBeUndefined()
+        const traced = debug.mock.calls.filter(
+          ([event]) => event === "execution.attempt",
+        )
+        expect(traced.length).toBeGreaterThanOrEqual(limit)
+        expect(JSON.stringify(traced)).not.toContain("sk-")
+      } finally {
+        debug.mockRestore()
+      }
+    },
+  )
+
+  test("keeps the shared budget above the default credential limit", async () => {
+    const apiKeys = [
+      "sk-budget-1",
+      "sk-budget-2",
+      "sk-budget-3",
+      "sk-budget-4",
+      "sk-budget-5",
+    ]
+    const attemptedKeys: Array<string | undefined> = []
+    const tracker = new UpstreamCooldownTracker()
+    const result = await executeWithModelTargetFailover({
+      requestedModel: "primary",
+      targets: ["primary"],
+      maxAttempts: 5,
+      tracker,
+      execute: (model) =>
+        executeWithProviderKeyFailover(
+          {
+            ...multiKeyProvider,
+            name: model,
+            apiKey: apiKeys[0],
+            apiKeys,
+          },
+          (config) => {
+            attemptedKeys.push(config.apiKey)
+            return Promise.resolve(new Response(null, { status: 503 }))
+          },
+          { tracker },
+        ),
+    })
+
+    expect(attemptedKeys).toEqual(apiKeys)
+    expect(result.response.status).toBe(503)
+  })
+
+  test("only the successful key and its attempt number reach model settlement", async () => {
+    writeTempConfig({})
+    const request = {
+      traceId: "trace",
+      startTime: 0,
+      userAgent: "",
+      sessionAffinity: undefined,
+      parentSessionId: undefined,
+    }
+    await requestContext.run(request, () =>
+      executeWithModelTargetFailover({
+        requestedModel: "primary",
+        targets: ["primary"],
+        execute: async () => {
+          const response = await executeWithProviderKeyFailover(
+            multiKeyProvider,
+            () => {
+              const id = currentAttempt.getStore()!.number
+              requestContext
+                .getStore()!
+                .upstreamCredentials!.set("deepseek", "masked-" + id)
+              if (id === 1) throw new TypeError("fetch failed")
+              return Promise.resolve(new Response("ok"))
+            },
+          )
+          expect(currentAttempt.getStore()?.number).toBe(2)
+          expect(
+            requestContext.getStore()?.upstreamCredentials?.get("deepseek"),
+          ).toBe("masked-2")
+          return response
+        },
+      }),
+    )
+  })
 
   test("keeps a balanced session pinned to the key that succeeded after a 429", async () => {
     const provider: ResolvedProviderConfig = {
@@ -830,6 +967,100 @@ describe("provider forwarding multi-key failover integration", () => {
 })
 
 describe("modelMappings cross-provider failover across HTTP routes", () => {
+  test("replans a Responses request for a Messages backup without remapping the selected model", async () => {
+    writeTempConfig({
+      providers: {
+        primary: {
+          type: "openai-responses",
+          baseUrl: "https://primary.example/v1",
+          apiKey: "primary",
+        },
+        backup: {
+          type: "openai-compatible",
+          baseUrl: "https://backup.example/v1",
+          apiKey: "backup",
+          models: { second: { type: "anthropic", maxOutputTokens: 1234 } },
+        },
+      },
+      modelMappings: {
+        smart: ["primary/first", "backup/second"],
+        "backup/second": "primary/never",
+      },
+    })
+    const attempts: Array<{ url: string; body: unknown }> = []
+    spyOn(globalThis, "fetch").mockImplementation(
+      Object.assign(
+        async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+          const request =
+            input instanceof Request ?
+              new Request(input, init)
+            : new Request(input.toString(), init)
+          attempts.push({
+            url: request.url,
+            body: await request.json(),
+          })
+          if (attempts.length === 1) return new Response(null, { status: 503 })
+          return Response.json({
+            id: "msg_backup",
+            type: "message",
+            role: "assistant",
+            model: "second",
+            content: [{ type: "text", text: "backup answer" }],
+            stop_reason: "end_turn",
+            stop_sequence: null,
+            usage: { input_tokens: 4, output_tokens: 2 },
+          })
+        },
+        { preconnect: fetch.preconnect },
+      ),
+    )
+    try {
+      const response = await createServer().request("/v1/responses", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "session-id": "cross-protocol",
+        },
+        body: JSON.stringify({ model: "smart", input: "hello" }),
+      })
+      expect(response.status).toBe(200)
+      expect(response.headers.get(UPSTREAM_PROVIDER_HEADER)).toBe("backup")
+      expect(response.headers.get(UPSTREAM_MODEL_HEADER)).toBe("second")
+      expect(await response.json()).toMatchObject({
+        object: "response",
+        status: "completed",
+      })
+      expect(attempts).toHaveLength(2)
+      expect(attempts[0]).toMatchObject({
+        url: "https://primary.example/v1/responses",
+        body: { model: "first", input: "hello" },
+      })
+      expect(attempts[1]).toMatchObject({
+        url: "https://backup.example/v1/messages",
+        body: { model: "second", max_tokens: 1234 },
+      })
+      expect(attempts[1].body).not.toHaveProperty("input")
+      const page = await getTokenUsageEventsPage({
+        period: "today",
+        page: 1,
+        pageSize: 100,
+      })
+      expect(
+        page.items.filter((item) => item.session_id === "cross-protocol"),
+      ).toMatchObject([
+        {
+          endpoint: "responses",
+          provider_name: "backup",
+          model: "second",
+          total_tokens: 6,
+        },
+      ])
+    } finally {
+      mock.restore()
+      await closeUsageStore()
+    }
+  })
+
   test("balances model targets by root session only for configured aliases", async () => {
     const targets = ["primary/gpt-test", "backup/gpt-test"]
     writeTempConfig({
@@ -1838,7 +2069,7 @@ describe("modelMappings cross-provider failover across HTTP routes", () => {
 
   test("/v1/messages preserves claudeAutoModel mapping even when requested model uses array modelMappings", async () => {
     const { claudeAutoModelStopSequence, claudeAutoModelSystemPromptStart } =
-      await import("~/routes/messages/preprocess")
+      await import("~/services/execution/messages-preprocess")
 
     writeTempConfig({
       claudeAutoModel: "auto-review-alias",

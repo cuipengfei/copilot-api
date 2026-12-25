@@ -20,7 +20,7 @@ import {
 import { forwardError } from "~/lib/http/error"
 import {
   requestContext,
-  setPluginRequestActualModel,
+  prepareUpstreamAttempt,
 } from "~/lib/http/request-context"
 import { traceIdMiddleware } from "~/lib/http/trace"
 import { PATHS, reconfigurePaths } from "@copilot-api/runtime/storage/paths"
@@ -83,7 +83,9 @@ test.each(["default", "explicit"] as const)(
             baseUrl: "https://example.com",
             apiKey: "unused",
             pricingCurrency: "USD",
-            models: { "gpt-good": { pricing: { input: 1, output: 2 } } },
+            models: {
+              "gpt-good": { pricing: { input: 1_000_000, output: 2 } },
+            },
           },
         },
         modelMappings: { alias: "codex/gpt-good" },
@@ -126,14 +128,14 @@ test.each(["default", "explicit"] as const)(
         const payload = await c.req.json<{ model: string; tokens?: number }>()
         const target = resolveMappedModel(payload.model)
         const parts = target.split("/")
-        setPluginRequestActualModel(parts.slice(1).join("/"), parts[0])
+        prepareUpstreamAttempt(parts.slice(1).join("/"), parts[0])
         const usage = {
           source: "provider" as const,
           providerName: "codex",
           endpoint: "responses" as const,
           model: parts.slice(1).join("/"),
           input_tokens: payload.tokens ?? 10,
-          cost: payload.tokens ?? 10,
+          pricing: config.providers.codex.models["gpt-good"].pricing,
           upstreamRequestId: "up-" + requestContext.getStore()!.traceId,
         }
         recordTokenUsageEvent(usage)

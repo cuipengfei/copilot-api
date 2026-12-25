@@ -2,13 +2,15 @@ import {
   formatCacheHitRate,
   formatTokenCost,
   formatTokenCosts,
+  formatUsdFromNano,
 } from '../../lib/token-usage-format'
-import type { TokenUsageTotals } from '../../types/ipc'
+import type { TokenUsageTotals } from '../../../shared/types/ipc'
 import { TokenUsageCostMetric, TokenUsageMetric } from '../TokenUsageMetric'
 
 import {
   calcTokenTotal,
   formatTokenCount,
+  getTokenUsageCostLines,
   type DashboardTranslateFn,
 } from './dashboard-format'
 
@@ -24,9 +26,25 @@ export function TokenUsageSummaryMetrics({
   totals: TokenUsageTotals
 }) {
   const costCurrencies = [...new Set(totals.costs.map((cost) => cost.currency))]
+  const hasAiuCost =
+    'total_nano_aiu' in totals
+    || 'nano_cost_input' in totals
+    || 'nano_cost_output' in totals
+    || 'nano_cost_cache_read' in totals
+    || 'nano_cost_cache_write' in totals
 
   return (
-    <div className={className}>
+    <div
+      className={`${className} ${hasAiuCost ? 'xl:grid-cols-9' : 'xl:grid-cols-8'}`}
+    >
+      {hasAiuCost && (
+        <TokenUsageCostMetric
+          label={t('dashboard.tokenUsageAiuCost')}
+          value={formatUsdFromNano(totals.total_nano_aiu)}
+          title={getTokenUsageCostLines(totals, t).join('\n')}
+          loading={loading}
+        />
+      )}
       <TokenUsageMetric
         label={t('dashboard.tokenUsageTotal')}
         value={formatTokenCount(calcTokenTotal(totals))}

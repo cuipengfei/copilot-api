@@ -1,26 +1,34 @@
-import { useEffect, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 import { tokenUsageFilterArgs } from '../../shared/token-usage-filters'
 import type {
-  GatewayApiKeyConfig,
+  ClientKeyOption,
   TokenUsageDailySummary,
   TokenUsageEventsPage,
   TokenUsagePeriod,
   TokenUsageSessionsPage,
   TokenUsageSummary,
   TokenUsageUpstreamCredential,
-} from '../types/ipc'
+} from '../../shared/types/ipc'
 
 const TOKEN_USAGE_EVENTS_PAGE_SIZE = 10
 const TOKEN_USAGE_SESSIONS_PAGE_SIZE = 5
 
 interface UseTokenUsageOptions {
-  isTokenUsageTab: boolean
   serverActive: boolean
+  initialPeriod?: TokenUsagePeriod
+  api?: Pick<
+    Window['electronAPI'],
+    | 'fetchTokenUsage'
+    | 'fetchTokenUsageDaily'
+    | 'fetchTokenUsageEvents'
+    | 'fetchTokenUsageSessions'
+  >
 }
 
 export function useTokenUsage({
-  isTokenUsageTab,
   serverActive,
+  api = window.electronAPI,
+  initialPeriod = 'today',
 }: UseTokenUsageOptions) {
   const [tokenUsage, setTokenUsage] = useState<TokenUsageSummary | null>(null)
   const [tokenUsageDaily, setTokenUsageDaily] =
@@ -32,8 +40,8 @@ export function useTokenUsage({
     useState<TokenUsageSessionsPage | null>(null)
   const [tokenUsageSessionsPage, setTokenUsageSessionsPage] = useState(1)
   const [tokenUsagePeriod, setTokenUsagePeriod] =
-    useState<TokenUsagePeriod>('today')
-  const [apiKeyFilter, setApiKeyFilter] = useState('')
+    useState<TokenUsagePeriod>(initialPeriod)
+  const [apiKeyFilter, setApiKeyFilter] = useState<ClientKeyOption>({ id: '' })
   const apiKeyFilterRef = useRef('')
   const [upstreamCredential, setUpstreamCredential] =
     useState<TokenUsageUpstreamCredential>()
@@ -41,9 +49,6 @@ export function useTokenUsage({
   const [upstreamCredentials, setUpstreamCredentials] = useState<
     TokenUsageUpstreamCredential[]
   >([])
-  const [managedApiKeys, setManagedApiKeys] = useState<GatewayApiKeyConfig[]>(
-    [],
-  )
   const [tokenUsageLoading, setTokenUsageLoading] = useState(false)
   const [tokenUsageSettled, setTokenUsageSettled] = useState(false)
   const [tokenUsageEventsLoading, setTokenUsageEventsLoading] = useState(false)
@@ -68,13 +73,12 @@ export function useTokenUsage({
     const requestId = ++tokenUsageEventsRequestId.current
     setTokenUsageEventsLoading(true)
     try {
-      const tokenUsageEventsData =
-        await window.electronAPI.fetchTokenUsageEvents(
-          period,
-          page,
-          TOKEN_USAGE_EVENTS_PAGE_SIZE,
-          ...filterArgs(),
-        )
+      const tokenUsageEventsData = await api.fetchTokenUsageEvents(
+        period,
+        page,
+        TOKEN_USAGE_EVENTS_PAGE_SIZE,
+        ...filterArgs(),
+      )
       if (
         requestId === tokenUsageEventsRequestId.current
         && tokenUsageEventsData
@@ -98,13 +102,12 @@ export function useTokenUsage({
     setTokenUsageSessionsLoading(true)
     setTokenUsageSessionsError(false)
     try {
-      const tokenUsageSessionsData =
-        await window.electronAPI.fetchTokenUsageSessions(
-          period,
-          page,
-          TOKEN_USAGE_SESSIONS_PAGE_SIZE,
-          ...filterArgs(),
-        )
+      const tokenUsageSessionsData = await api.fetchTokenUsageSessions(
+        period,
+        page,
+        TOKEN_USAGE_SESSIONS_PAGE_SIZE,
+        ...filterArgs(),
+      )
       if (requestId === tokenUsageSessionsRequestId.current) {
         setTokenUsageSessions(
           tokenUsageSessionsData ?
@@ -137,9 +140,9 @@ export function useTokenUsage({
     try {
       const [tokenUsageData, tokenUsageDailyData, tokenUsageEventsData] =
         await Promise.all([
-          window.electronAPI.fetchTokenUsage(period, ...filterArgs()),
-          window.electronAPI.fetchTokenUsageDaily(period, ...filterArgs()),
-          window.electronAPI.fetchTokenUsageEvents(
+          api.fetchTokenUsage(period, ...filterArgs()),
+          api.fetchTokenUsageDaily(period, ...filterArgs()),
+          api.fetchTokenUsageEvents(
             period,
             page,
             TOKEN_USAGE_EVENTS_PAGE_SIZE,
@@ -174,22 +177,6 @@ export function useTokenUsage({
     }
   }
 
-  useEffect(() => {
-    if (!isTokenUsageTab) return
-    let active = true
-    void (async () => {
-      try {
-        const keys = await window.electronAPI.getManagedApiKeys()
-        if (active) setManagedApiKeys(keys)
-      } catch {
-        /* Global and unattributed views remain available. */
-      }
-    })()
-    return () => {
-      active = false
-    }
-  }, [isTokenUsageTab])
-
   const resetTokenUsageState = () => {
     setTokenUsage(null)
     setUpstreamCredentials([])
@@ -215,8 +202,8 @@ export function useTokenUsage({
     if (serverActive) void fetchTokenUsageData(tokenUsagePeriod, 1, 1)
   }
 
-  const handleApiKeyFilterChange = (value: string) => {
-    apiKeyFilterRef.current = value
+  const handleApiKeyFilterChange = (value: ClientKeyOption) => {
+    apiKeyFilterRef.current = value.id
     setApiKeyFilter(value)
     refreshFilteredUsage()
   }
@@ -260,7 +247,6 @@ export function useTokenUsage({
     handleTokenUsageSessionsPageChange,
     isRefreshing:
       tokenUsageLoading || tokenUsageEventsLoading || tokenUsageSessionsLoading,
-    managedApiKeys,
     resetTokenUsageState,
     tokenUsage,
     tokenUsageDaily,

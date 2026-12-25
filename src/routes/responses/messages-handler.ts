@@ -1,37 +1,43 @@
 import { events } from "fetch-event-stream"
 import type { Context } from "hono"
-import { streamSSE } from "hono/streaming"
+import { streamSSE, type SSEStreamingApi } from "hono/streaming"
 
 import { COMPACT_REQUEST } from "@copilot-api/runtime/http/compact"
 import { createHandlerLogger, debugJson } from "~/lib/logger"
-import { applyForwardableResponseHeaders } from "~/lib/response-headers"
+import {
+  applyForwardableResponseHeaders,
+  getAttachedResponseHeaders,
+} from "~/lib/response-headers"
 import { writeSSEIfConnected } from "~/lib/http/sse"
 import type { SubagentMarker } from "@copilot-api/runtime/http/subagent"
 import type { AnthropicResponse } from "~/lib/types/anthropic"
 import type {
   ResponseErrorEvent,
   ResponsesPayload,
+  ResponseStreamEvent,
 } from "~/lib/types/responses"
-import { handleCompletionPayload } from "~/routes/messages/handler"
-import { isCodexUserAgent } from "~/routes/models/codex-models"
+import type { RenderChatMessagesStream } from "~/services/execution/messages"
+import { executeMessagesTarget } from "~/routes/messages/http-execution"
+import { isCodexUserAgent } from "~/lib/cli/user-agent"
 import { CopilotChatCompletionsContextLengthError } from "~/services/copilot/create-chat-completions"
 
 import {
+  createMessagesEventTranslator,
   responsesResultToStreamEvents,
   translateMessagesStream,
-} from "./messages-stream-translation"
+} from "~/protocols/messages-responses/messages-stream-to-responses"
+import { translateResponsesToMessages } from "~/services/routing/translate-request"
 import {
   ResponsesMessagesTranslationError,
   translateAnthropicToResponses,
-  translateResponsesToMessages,
   type MessagesResponseTranslationContext,
-} from "./messages-translation"
-import { createResponsesStreamTerminalTracker } from "./stream-failure"
+} from "~/protocols/messages-responses/messages-adapter"
+import { createResponsesStreamTerminalTracker } from "~/services/execution/responses/stream-failure"
 
 const logger = createHandlerLogger("responses-messages-handler")
 
 export const responsesMessagesDependencies = {
-  handleCompletionPayload,
+  executeMessagesTarget,
 }
 
 export async function handleResponsesViaMessages(
@@ -45,6 +51,7 @@ export async function handleResponsesViaMessages(
     sessionId?: string
   },
 ): Promise<Response> {
+  const gatewayTraceId = c.res.headers.get("x-trace-id")
   try {
     if (
       isCodexUserAgent(c.req.header("user-agent"))
@@ -72,25 +79,40 @@ export async function handleResponsesViaMessages(
       userAgent: c.req.header("user-agent") ?? "",
     })
 
+    let renderedChatStream = false
+    const renderChatMessagesStream: RenderChatMessagesStream = (produce) => {
+      renderedChatStream = true
+      return streamTranslatedChatMessages(c, produce, context)
+    }
     const messagesResponse =
-      await responsesMessagesDependencies.handleCompletionPayload(
+      await responsesMessagesDependencies.executeMessagesTarget(
         c,
         translation.messagesPayload,
         {
           compactType: translation.compaction ? COMPACT_REQUEST : undefined,
-          skipClaudeAutoModel: true,
-          skipModelMapping: true,
-          skipWebSearch: true,
           usageEndpoint: "responses",
           subagentMarker: options.subagentMarker,
           requestId: options.requestId,
           sessionId: options.sessionId,
+          renderChatMessagesStream:
+            translation.messagesPayload.stream ?
+              renderChatMessagesStream
+            : undefined,
         },
       )
 
-    applyForwardableResponseHeaders(c, messagesResponse.headers)
+    applyForwardableResponseHeaders(
+      c,
+      getAttachedResponseHeaders(messagesResponse) ?? messagesResponse.headers,
+      { "x-trace-id": gatewayTraceId },
+    )
 
-    if (!messagesResponse.ok) {
+    if (renderedChatStream || !messagesResponse.ok) {
+      if (gatewayTraceId !== null) {
+        messagesResponse.headers.set("x-trace-id", gatewayTraceId)
+      } else {
+        messagesResponse.headers.delete("x-trace-id")
+      }
       return messagesResponse
     }
 
@@ -121,10 +143,7 @@ export async function handleResponsesViaMessages(
     return streamSSE(c, async (stream) => {
       try {
         for (const event of responsesResultToStreamEvents(result)) {
-          await writeSSEIfConnected(stream, {
-            event: event.type,
-            data: JSON.stringify(event),
-          })
+          if (!(await writeTranslatedEvent(stream, event))) break
         }
       } finally {
         if (!stream.closed) await stream.close()
@@ -161,11 +180,7 @@ export async function handleResponsesViaMessages(
       const failure = tracker.finalize()
       return streamSSE(c, async (stream) => {
         try {
-          await writeSSEIfConnected(stream, {
-            event: event.type,
-            data: JSON.stringify(event),
-          })
-          if (failure) {
+          if ((await writeTranslatedEvent(stream, event)) && failure) {
             await writeSSEIfConnected(stream, failure.sse)
           }
         } finally {
@@ -199,15 +214,63 @@ function streamTranslatedMessagesEvents(
         events(response),
         context,
       )) {
-        debugJson(logger, "Translated Responses stream event:", event)
-        await writeSSEIfConnected(stream, {
-          event: event.type,
-          data: JSON.stringify(event),
-        })
+        if (!(await writeTranslatedEvent(stream, event))) break
       }
     } finally {
       if (!stream.closed) await stream.close()
     }
+  })
+}
+
+function streamTranslatedChatMessages(
+  c: Context,
+  produce: Parameters<RenderChatMessagesStream>[0],
+  context: MessagesResponseTranslationContext,
+): Response {
+  const translator = createMessagesEventTranslator(context)
+  return streamSSE(c, async (stream) => {
+    const write = async (events: Iterable<ResponseStreamEvent>) => {
+      for (const event of events) {
+        if (!(await writeTranslatedEvent(stream, event))) return false
+      }
+      return true
+    }
+    try {
+      await produce(async (event) => {
+        if (stream.aborted || stream.closed) return
+        try {
+          if (!(await write(translator.translate(event)))) {
+            if (!stream.closed) await stream.close()
+            return
+          }
+        } catch (error) {
+          try {
+            if (!stream.aborted && !stream.closed) {
+              await write(translator.fail(error))
+            }
+          } finally {
+            if (!stream.closed) await stream.close()
+          }
+          return
+        }
+        // The client can finish while Chat Completions still drains late usage.
+        if (translator.stopped && !stream.closed) await stream.close()
+      })
+      if (!stream.aborted && !stream.closed) await write(translator.finish())
+    } finally {
+      if (!stream.closed) await stream.close()
+    }
+  })
+}
+
+function writeTranslatedEvent(
+  stream: SSEStreamingApi,
+  event: ResponseStreamEvent,
+): Promise<boolean> {
+  debugJson(logger, "Translated Responses stream event:", event)
+  return writeSSEIfConnected(stream, {
+    event: event.type,
+    data: JSON.stringify(event),
   })
 }
 

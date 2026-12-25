@@ -14,7 +14,11 @@ import {
   createEmptyEventsPage,
   createEmptySummary,
 } from "./period"
-import { getUsageWorker, isTokenUsageStorageEnabled } from "./runtime"
+import {
+  getUsageWorker,
+  isTokenUsageStorageEnabled,
+  markLedgerWriteFailed,
+} from "./runtime"
 
 export { usageDatabaseOperations } from "./operations"
 
@@ -90,6 +94,7 @@ export function enqueueTokenUsageTiming(timing: RequestTiming): void {
         outcome,
       })
     } catch (error) {
+      markLedgerWriteFailed()
       consola.warn("Failed to record token usage timing", error)
     }
   })()

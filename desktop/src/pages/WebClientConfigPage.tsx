@@ -9,12 +9,14 @@ import {
   type ClientModelOption,
   type ClientPlugin,
 } from '../../shared/client-integrations'
+import ClientKeySelect from '../components/ClientKeySelect'
 import {
   CheckboxSwitch,
   formFieldClass,
   secondaryButtonClass,
 } from '../components/ui/FormControls'
 import { useLanguage } from '../contexts/LanguageContext'
+import { useClientKey } from '../hooks/useClientKey'
 import { copyTextToClipboard, downloadTextFile } from '../lib/browser-compat'
 import {
   CLIENT_AGENT_LABELS,
@@ -25,10 +27,8 @@ import {
   type WebClientAgent,
   type WebClientConfigInput,
 } from '../lib/web-client-config'
-import type { GatewayApiKeyConfig } from '../types/ipc'
 
 const AGENT_PREF_KEY = 'copilot-api-web-client-agent'
-const CUSTOM_KEY_SENTINEL = '__custom__'
 type ClientModelReply = Awaited<
   ReturnType<Window['electronAPI']['getClientModels']>
 >
@@ -60,12 +60,6 @@ function defaultGatewayUrl(initialBaseUrl?: string): string {
     return window.location.origin
   }
   return 'http://localhost:4141'
-}
-
-function isKeyActive(key: GatewayApiKeyConfig): boolean {
-  if (key.enabled === false) return false
-  if (!key.expiresAt) return true
-  return Date.parse(key.expiresAt) > Date.now()
 }
 
 function pickHighestEffort(efforts: string[] | undefined): string {
@@ -102,16 +96,12 @@ export default function WebClientConfigPage({
     ...createDefaultWebClientInput(defaultGatewayUrl(initialBaseUrl)),
     agent: readInitialAgent(),
   }))
-  const [activeKeys, setActiveKeys] = useState<GatewayApiKeyConfig[]>([])
-  const [selectedKeyOption, setSelectedKeyOption] = useState<string>('dummy')
-  const [customApiKey, setCustomApiKey] = useState<string>('')
-  const [keysLoadedForTick, setKeysLoadedForTick] = useState(-1)
+  const [customApiKey, setCustomApiKey] = useState('')
   const [modelResult, setModelResult] = useState<{
     scope: string
     reply: ClientModelReply
   } | null>(null)
   const [platform, setPlatform] = useState<ShellPlatform>(detectInitialPlatform)
-  const [refreshTick, setRefreshTick] = useState(0)
   const [copiedId, setCopiedId] = useState('')
   const [downloadedId, setDownloadedId] = useState('')
   const feedbackTimer = useRef<ReturnType<typeof setTimeout>>()
@@ -123,36 +113,15 @@ export default function WebClientConfigPage({
     [],
   )
 
-  // Load active gateway API keys for convenient selection.
-  useEffect(() => {
-    let active = true
-    const acceptKeys = (list: GatewayApiKeyConfig[]) => {
-      if (!active) return
-      const usable = list.filter(isKeyActive)
-      setActiveKeys(usable)
-      setSelectedKeyOption((current) => {
-        if (current === CUSTOM_KEY_SENTINEL) return current
-        if (usable.some((entry) => `key:${entry.id}` === current))
-          return current
-        return usable[0] ? `key:${usable[0].id}` : 'dummy'
-      })
-      setKeysLoadedForTick(refreshTick)
-    }
-    void window.electronAPI
-      .getManagedApiKeys()
-      .then(acceptKeys, () => acceptKeys([]))
-    return () => {
-      active = false
-    }
-  }, [refreshTick])
-
-  const keysLoading = keysLoadedForTick !== refreshTick
-  const usingCustomKey = selectedKeyOption === CUSTOM_KEY_SENTINEL
-  const selectedKey = activeKeys.find((entry) =>
-    usingCustomKey ?
-      entry.key === customApiKey.trim()
-    : `key:${entry.id}` === selectedKeyOption,
-  )
+  const {
+    selectedKey,
+    usingCustomKey,
+    keysLoading,
+    keyError,
+    refreshTick,
+    refreshKeys,
+    keySelectProps,
+  } = useClientKey(customApiKey)
   const selectedKeyId = selectedKey?.id
   const keyRestrictsModels = selectedKey?.allowedModels !== undefined
   const currentAgent = input.agent
@@ -162,7 +131,8 @@ export default function WebClientConfigPage({
   const models: ClientModelOption[] =
     catalog && 'data' in catalog ? catalog.data : []
   const modelError = catalog !== null && 'error' in catalog
-  const modelsLoading = modelClient && (keysLoading || catalog === null)
+  const modelsLoading =
+    modelClient && (keysLoading || (!keyError && catalog === null))
   const noModelsForKey =
     modelClient
     && Boolean(selectedKeyId)
@@ -175,6 +145,7 @@ export default function WebClientConfigPage({
   useEffect(() => {
     if (
       keysLoading
+      || keyError
       || (currentAgent !== 'codex' && currentAgent !== 'claude')
     ) {
       return
@@ -241,17 +212,24 @@ export default function WebClientConfigPage({
     return () => {
       active = false
     }
-  }, [currentAgent, keyRestrictsModels, keysLoading, modelScope, selectedKeyId])
+  }, [
+    currentAgent,
+    keyError,
+    keyRestrictsModels,
+    keysLoading,
+    modelScope,
+    selectedKeyId,
+  ])
 
   const effectiveApiKey =
     usingCustomKey ? customApiKey : (selectedKey?.key ?? 'dummy')
 
   const generated = useMemo(
     () =>
-      keysLoading || modelSelectionUnavailable ? null : (
-        generateWebClientConfig({ ...input, apiKey: effectiveApiKey })
-      ),
-    [effectiveApiKey, input, keysLoading, modelSelectionUnavailable],
+      keysLoading || keyError || modelSelectionUnavailable ?
+        null
+      : generateWebClientConfig({ ...input, apiKey: effectiveApiKey }),
+    [effectiveApiKey, input, keyError, keysLoading, modelSelectionUnavailable],
   )
 
   const selectAgent = (next: WebClientAgent) => {
@@ -332,7 +310,7 @@ export default function WebClientConfigPage({
           type="button"
           className={buttonClass}
           disabled={modelsLoading}
-          onClick={() => setRefreshTick((value) => value + 1)}
+          onClick={refreshKeys}
         >
           {modelsLoading ? t('clients.loading') : t('clients.refresh')}
         </button>
@@ -393,46 +371,42 @@ export default function WebClientConfigPage({
           </label>
 
           <div className="space-y-2">
-            <label className="block text-xs text-ink-soft">
+            <div className="text-xs text-ink-soft">
               {t('clients.apiKey')}
-              <select
-                aria-label={t('clients.apiKey')}
-                className={fieldClass}
-                value={selectedKeyOption}
-                onChange={(event) => setSelectedKeyOption(event.target.value)}
+              <ClientKeySelect {...keySelectProps} />
+            </div>
+            {keyError && (
+              <p
+                role="alert"
+                className="text-xs text-amber-600 dark:text-amber-400"
               >
-                {activeKeys.length > 0 ?
-                  activeKeys.map((entry, index) => (
-                    <option key={entry.id} value={`key:${entry.id}`}>
-                      {entry.name?.trim()
-                        || t('clients.keyNumber', { n: index + 1 })}
-                    </option>
-                  ))
-                : <option value="dummy">{t('clients.noAuth')}</option>}
-                <option value={CUSTOM_KEY_SENTINEL}>
-                  {t('clients.web.customKeyOption')}
-                </option>
-              </select>
-            </label>
+                {t('apiKeys.loadError')}
+              </p>
+            )}
 
             {usingCustomKey && (
-              <input
-                type="text"
-                name="web-client-custom-api-key"
-                aria-label={t('clients.web.customKeyPlaceholder')}
-                placeholder={t('clients.web.customKeyPlaceholder')}
-                autoComplete="off"
-                autoCorrect="off"
-                autoCapitalize="off"
-                spellCheck={false}
-                data-1p-ignore="true"
-                data-lpignore="true"
-                data-bwignore="true"
-                data-form-type="other"
-                className={`${formFieldClass} font-mono`}
-                value={customApiKey}
-                onChange={(event) => setCustomApiKey(event.target.value)}
-              />
+              <>
+                <input
+                  type="text"
+                  name="web-client-custom-api-key"
+                  aria-label={t('clients.web.customKeyPlaceholder')}
+                  placeholder={t('clients.web.customKeyPlaceholder')}
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="off"
+                  spellCheck={false}
+                  data-1p-ignore="true"
+                  data-lpignore="true"
+                  data-bwignore="true"
+                  data-form-type="other"
+                  className={`${formFieldClass} font-mono`}
+                  value={customApiKey}
+                  onChange={(event) => setCustomApiKey(event.target.value)}
+                />
+                <p className="text-[11px] text-ink-faint">
+                  {t('clients.web.managedKeyHint')}
+                </p>
+              </>
             )}
           </div>
         </div>

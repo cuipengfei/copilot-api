@@ -1,6 +1,14 @@
 import { z } from "zod"
 
-import { isValidCostAmount } from "./currency"
+import {
+  getExchangeRatePerUsd,
+  isValidCostAmount,
+  isValidExchangeRate,
+  MAX_EXCHANGE_RATE,
+  MIN_EXCHANGE_RATE,
+  normalizeCurrencyCode,
+  normalizeExchangeRates,
+} from "./currency"
 import { ConfigEditorError } from "./config-editor-errors"
 
 export type ConfigObject = Record<string, unknown>
@@ -28,7 +36,7 @@ const pricingTier = z.looseObject({
   explicitCachedInput: z.number().nonnegative().optional(),
   maxInputTokens: positiveInteger.optional(),
 })
-const modelSchema = z.looseObject({
+const customModelFields = {
   temperature: z.number().optional(),
   topP: z.number().optional(),
   topK: z.number().optional(),
@@ -45,6 +53,38 @@ const modelSchema = z.looseObject({
     .enum(["anthropic", "openai-compatible", "openai-responses", "google"])
     .optional(),
   reasoningField: z.enum(["reasoning", "reasoning_content"]).optional(),
+}
+
+export const customModelSchema = z
+  .strictObject(customModelFields)
+  .refine(
+    (model) => Object.values(model).some((value) => value !== undefined),
+    "Set at least one model field.",
+  )
+
+const { extraBody: customModelExtraBody, ...customModelDetailFields } =
+  customModelFields
+
+export const customModelDetailsSchema = z.object(customModelDetailFields)
+
+function nullableFields<T extends Record<string, z.ZodType>>(fields: T) {
+  return Object.fromEntries(
+    Object.entries(fields).map(([key, schema]) => [key, schema.nullable()]),
+  ) as { [K in keyof T]: z.ZodNullable<T[K]> }
+}
+
+export const customModelPatchSchema = z
+  .strictObject({
+    ...nullableFields(customModelDetailFields),
+    extraBody: customModelExtraBody,
+  })
+  .refine(
+    (model) => Object.values(model).some((value) => value !== undefined),
+    "Set at least one model field.",
+  )
+
+const modelSchema = z.looseObject({
+  ...customModelFields,
   pricing: pricingTier
     .extend({
       offPeak: pricingTier.optional(),
@@ -100,98 +140,170 @@ const providerSchema = z.looseObject({
 
 // Validate known fields without stripping future or provider-specific fields.
 // The original parsed document is persisted, not Zod's transformed output.
-export const appConfigSchema = z.looseObject({
-  auth: z
-    .looseObject({
-      apiKeyConfigs: z
-        .array(
-          z.looseObject({
-            id: z.string().regex(/^[\w-]{1,128}$/),
-            key: nonEmptyString,
-            name: nonEmptyString.optional(),
-            enabled: z.boolean().optional(),
-            expiresAt: z
-              .string()
-              .refine(
-                (value) => Number.isFinite(Date.parse(value)),
-                "Invalid expiry date",
-              )
-              .optional(),
-            allowedModels: z.array(nonEmptyString).optional(),
-            quota: z
-              .looseObject({
-                period: z.enum(["day", "month", "lifetime"]),
-                amount: z
-                  .number()
-                  .refine(
-                    isValidCostAmount,
-                    "Amount must be non-negative and fit in cost nanos",
-                  ),
-              })
-              .optional(),
-            rateLimit: z
-              .looseObject({
-                rpm: positiveInteger.optional(),
-                tpm: positiveInteger.optional(),
-                maxConcurrency: positiveInteger.optional(),
-              })
-              .optional(),
-          }),
-        )
-        .optional(),
-      adminApiKey: z.string().optional(),
-      isolateApiKeyUsage: z.boolean().optional(),
-    })
-    .optional(),
-  providers: z.record(z.string(), providerSchema).optional(),
-  modelMappings: z
-    .record(
-      nonEmptyString,
-      z.union([nonEmptyString, z.array(nonEmptyString).min(1)]),
-    )
-    .optional(),
-  listedModelMappings: z.array(nonEmptyString).optional(),
-  modelMappingStrategies: z
-    .record(nonEmptyString, upstreamRoutingStrategySchema)
-    .optional(),
-  extraPrompts: stringMap.optional(),
-  smallModels: stringMap.optional(),
-  contextManagement: z
-    .looseObject({
-      messages: z.boolean().optional(),
-      responses: z.boolean().optional(),
-    })
-    .optional(),
-  opencodeModelContextWindow: positiveInteger.optional(),
-  modelResponsesApiCompactThresholds: z
-    .record(z.string(), positiveInteger)
-    .optional(),
-  modelReasoningEfforts: z.record(z.string(), reasoningEffort).optional(),
-  useMessagesApi: z.boolean().optional(),
-  useResponsesApiWebSocket: z.boolean().optional(),
-  useCopilotChatImageUploads: z.boolean().optional(),
-  codexMultiAgentV1: z.boolean().optional(),
-  noEncryptedOutputModels: z.array(nonEmptyString).optional(),
-  upstreamTransport: z
-    .looseObject({
-      headersTimeoutMs: positiveInteger.optional(),
-      streamInactivityTimeoutMs: positiveInteger.optional(),
-      websocketMaxBufferedBytes: positiveInteger.optional(),
-      websocketMaxBufferedMessages: positiveInteger.optional(),
-      websocketOpenTimeoutMs: positiveInteger.optional(),
-      websocketPoolIdleTimeoutMs: positiveInteger.optional(),
-    })
-    .optional(),
-  anthropicApiKey: z.string().optional(),
-  useResponsesApiWebSearch: z.boolean().optional(),
-  alphaSearchCodexPriority: z.boolean().optional(),
-  alphaSearchModel: z.string().optional(),
-  messageApiWebSearchModel: z.string().optional(),
-  claudeAutoModel: z.string().optional(),
-  claudeSafeguardsModel: z.string().optional(),
-  claudeTokenMultiplier: z.number().positive().optional(),
-  tokenUsageRetentionDays: positiveInteger.optional(),
-})
+export const appConfigSchema = z
+  .looseObject({
+    auth: z
+      .looseObject({
+        apiKeyConfigs: z
+          .array(
+            z.looseObject({
+              id: z.string().regex(/^[\w-]{1,128}$/),
+              key: nonEmptyString,
+              name: nonEmptyString.optional(),
+              enabled: z.boolean().optional(),
+              expiresAt: z
+                .string()
+                .refine(
+                  (value) => Number.isFinite(Date.parse(value)),
+                  "Invalid expiry date",
+                )
+                .optional(),
+              allowedModels: z.array(nonEmptyString).optional(),
+              quota: z
+                .looseObject({
+                  period: z.enum(["day", "month", "lifetime"]),
+                  amount: z
+                    .number()
+                    .refine(
+                      isValidCostAmount,
+                      "Amount must be non-negative and fit in cost nanos",
+                    ),
+                  currency: z
+                    .string()
+                    .refine(
+                      (value) => normalizeCurrencyCode(value) !== null,
+                      "API key quota currency must be a 3-letter ISO currency code",
+                    )
+                    .optional(),
+                })
+                .optional(),
+              rateLimit: z
+                .looseObject({
+                  rpm: positiveInteger.optional(),
+                  tpm: positiveInteger.optional(),
+                  maxConcurrency: positiveInteger.optional(),
+                })
+                .optional(),
+            }),
+          )
+          .optional(),
+        adminApiKey: z.string().optional(),
+        isolateApiKeyUsage: z.boolean().optional(),
+      })
+      .optional(),
+    providers: z.record(z.string(), providerSchema).optional(),
+    modelMappings: z
+      .record(
+        nonEmptyString,
+        z.union([nonEmptyString, z.array(nonEmptyString).min(1)]),
+      )
+      .optional(),
+    listedModelMappings: z.array(nonEmptyString).optional(),
+    modelMappingStrategies: z
+      .record(nonEmptyString, upstreamRoutingStrategySchema)
+      .optional(),
+    extraPrompts: stringMap.optional(),
+    smallModels: stringMap.optional(),
+    contextManagement: z
+      .looseObject({
+        messages: z.boolean().optional(),
+        responses: z.boolean().optional(),
+      })
+      .optional(),
+    opencodeModelContextWindow: positiveInteger.optional(),
+    modelResponsesApiCompactThresholds: z
+      .record(z.string(), positiveInteger)
+      .optional(),
+    modelReasoningEfforts: z.record(z.string(), reasoningEffort).optional(),
+    useMessagesApi: z.boolean().optional(),
+    useResponsesApiWebSocket: z.boolean().optional(),
+    useCopilotChatImageUploads: z.boolean().optional(),
+    useCopilotResponsesImageUploads: z.boolean().optional(),
+    responsesImageSoftLimit: positiveInteger.optional(),
+    codexMultiAgentV1: z.boolean().optional(),
+    noEncryptedOutputModels: z.array(nonEmptyString).optional(),
+    upstreamTransport: z
+      .looseObject({
+        codexCatalogTimeoutMs: positiveInteger.optional(),
+        headersTimeoutMs: positiveInteger.optional(),
+        streamInactivityTimeoutMs: positiveInteger.optional(),
+        websocketMaxBufferedBytes: positiveInteger.optional(),
+        websocketMaxBufferedMessages: positiveInteger.optional(),
+        websocketOpenTimeoutMs: positiveInteger.optional(),
+        websocketPoolIdleTimeoutMs: positiveInteger.optional(),
+        zstdMaxOutputBytes: positiveInteger.optional(),
+      })
+      .optional(),
+    anthropicApiKey: z.string().optional(),
+    useResponsesApiWebSearch: z.boolean().optional(),
+    alphaSearchCodexPriority: z.boolean().optional(),
+    alphaSearchModel: z.string().optional(),
+    messageApiWebSearchModel: z.string().optional(),
+    claudeAutoModel: z.string().optional(),
+    claudeSafeguardsModel: z.string().optional(),
+    claudeTokenMultiplier: z.number().positive().optional(),
+    exchangeRates: z
+      .record(z.string(), z.number())
+      .superRefine((rates, ctx) => {
+        const seen = new Set<string>()
+        for (const [rawCode, rate] of Object.entries(rates)) {
+          const code = normalizeCurrencyCode(rawCode)
+          if (!code || code === "USD") {
+            ctx.addIssue({
+              code: "custom",
+              path: [rawCode],
+              message:
+                "Exchange rate currency must be a 3-letter ISO code other than USD",
+            })
+            continue
+          }
+          if (seen.has(code)) {
+            ctx.addIssue({
+              code: "custom",
+              path: [rawCode],
+              message: `Duplicate exchange rate currency '${code}'`,
+            })
+            continue
+          }
+          seen.add(code)
+          if (!isValidExchangeRate(rate)) {
+            ctx.addIssue({
+              code: "custom",
+              path: [rawCode],
+              message: `Exchange rate must be between ${MIN_EXCHANGE_RATE} and ${MAX_EXCHANGE_RATE}`,
+            })
+          }
+        }
+      })
+      .optional(),
+    requestTrace: z
+      .strictObject({
+        mode: z.enum(["off", "errors", "all"]).optional(),
+        retentionDays: positiveInteger.optional(),
+      })
+      .optional(),
+    tokenUsageRetentionDays: positiveInteger.optional(),
+  })
+  .superRefine((config, ctx) => {
+    const keys = config.auth?.apiKeyConfigs
+    if (!keys?.length) return
+    const effectiveRates = normalizeExchangeRates(config.exchangeRates)
+    for (let index = 0; index < keys.length; index++) {
+      const rawCurrency = keys[index]?.quota?.currency
+      if (!rawCurrency) continue
+      const currency = normalizeCurrencyCode(rawCurrency)
+      if (
+        currency
+        && getExchangeRatePerUsd(currency, effectiveRates) === undefined
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["auth", "apiKeyConfigs", index, "quota", "currency"],
+          message: `API key quota currency '${currency}' requires an entry in exchangeRates`,
+        })
+      }
+    }
+  })
 
 export function isConfigObject(value: unknown): value is ConfigObject {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -223,12 +335,14 @@ function legacyField(path: Array<PropertyKey>): Array<string> | undefined {
   if (
     keys[0] === "upstreamTransport"
     && [
+      "codexCatalogTimeoutMs",
       "headersTimeoutMs",
       "streamInactivityTimeoutMs",
       "websocketMaxBufferedBytes",
       "websocketMaxBufferedMessages",
       "websocketOpenTimeoutMs",
       "websocketPoolIdleTimeoutMs",
+      "zstdMaxOutputBytes",
     ].includes(keys[1])
   ) {
     return keys.slice(0, 2)
@@ -367,6 +481,20 @@ export function setConfigValue(
     })
   }
   return next
+}
+
+// JSONB can reorder nested keys. Both editor revisions and storage authentication
+// need stable object ordering while preserving arrays such as failover targets.
+export function canonicalConfigJson(config: ConfigObject): string {
+  return JSON.stringify(config, (_, value: unknown) =>
+    isConfigObject(value) ?
+      Object.fromEntries(
+        Object.keys(value)
+          .sort()
+          .map((key) => [key, value[key]]),
+      )
+    : value,
+  )
 }
 
 export function serializeConfig(config: ConfigObject): string {

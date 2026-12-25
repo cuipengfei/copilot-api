@@ -2,17 +2,18 @@ import { AsyncLocalStorage } from "node:async_hooks"
 
 import type { SubagentMarker } from "./subagent"
 import type {
-  ApiKeyRateLimitLease,
+  SharedApiKeyRateLimitLease,
   GatewayApiKeyConfig,
 } from "@copilot-api/core/types/api-key"
 import type { RequestEventObserver } from "@copilot-api/core/types/gateway-plugins"
-import type { RequestTiming } from "@copilot-api/core/types/token-usage"
+import type {
+  TraceDetail,
+  RequestTiming,
+  UpstreamQuotaTarget,
+} from "@copilot-api/core/types/token-usage"
 import type { State } from "../state"
 
-export interface UpstreamQuotaTarget {
-  model?: string
-  serviceTier?: string
-}
+export type { UpstreamQuotaTarget } from "@copilot-api/core/types/token-usage"
 
 export interface RequestContext {
   apiKey?: GatewayApiKeyConfig
@@ -20,7 +21,7 @@ export interface RequestContext {
   upstreamCredentials?: Map<string, string>
   copilotRuntime?: State
   upstreamQuotaTarget?: UpstreamQuotaTarget
-  rateLimitLease?: ApiKeyRateLimitLease
+  rateLimitLease?: SharedApiKeyRateLimitLease
   traceId: string
   startTime: number
   port?: number
@@ -31,8 +32,11 @@ export interface RequestContext {
   safeguardsReview?: boolean
   parentSessionId: string | undefined
   subagent?: SubagentMarker | null
+  modelObserver?: Pick<RequestEventObserver, "setModel" | "setActualModel">
   pluginRequest?: RequestEventObserver
   requestTiming?: RequestTiming
+  trace?: TraceDetail
+  traceStarted?: number
 }
 
 const asyncLocalStorage = new AsyncLocalStorage<RequestContext>()

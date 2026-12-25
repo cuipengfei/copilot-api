@@ -1,6 +1,6 @@
 services:
   data-init:
-    image: ghcr.io/caozhiyuan/copilot-api:latest
+    image: ${COPILOT_API_IMAGE:-ghcr.io/caozhiyuan/copilot-api:latest}
     pull_policy: always
     user: "0:0"
     entrypoint: ["/bin/sh", "-c"]
@@ -99,7 +99,7 @@ services:
     restart: "no"
 
   copilot-api:
-    image: ghcr.io/caozhiyuan/copilot-api:latest
+    image: ${COPILOT_API_IMAGE:-ghcr.io/caozhiyuan/copilot-api:latest}
     pull_policy: always
     user: bun
     depends_on:
@@ -117,6 +117,13 @@ services:
       - "${COPILOT_API_BIND:-127.0.0.1}:${COPILOT_API_PORT:-4141}:4141"
     environment:
       COPILOT_API_HOME: /data
+      # Keep quota day/month boundaries consistent with the original gateway.
+      TZ:
+      # Optional cluster backend settings. Unset keys stay absent (never empty URLs).
+      COPILOT_API_POSTGRES_URL:
+      COPILOT_API_CONFIG_ENCRYPTION_KEY:
+      COPILOT_API_REDIS_URL:
+      COPILOT_API_SHARED_OAUTH:
       COPILOT_API_SQLITE_DB_PATH: ${COPILOT_API_SQLITE_DB_PATH:-/data/copilot-api.sqlite}
       COPILOT_API_ENTERPRISE_URL: ${COPILOT_API_ENTERPRISE_URL:-}
       COPILOT_API_OAUTH_APP: ${COPILOT_API_OAUTH_APP:-}

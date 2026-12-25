@@ -1,10 +1,15 @@
-import type { ConsolaInstance } from "consola"
+import type {
+  ChatCompletionsFlowOptions,
+  MessagesFlowOptions,
+  ProduceChatMessages,
+  RenderChatMessagesStream,
+  ResponsesFlowOptions,
+} from "~/services/execution/messages"
 import type { Context } from "hono"
+import type { ConsolaInstance } from "consola"
 
 import { streamSSE, type SSEStreamingApi } from "hono/streaming"
 
-import type { CompactType } from "@copilot-api/runtime/http/compact"
-import type { SubagentMarker } from "@copilot-api/runtime/http/subagent"
 import type { Model } from "@copilot-api/core/types/models"
 import type { State } from "@copilot-api/runtime/state"
 
@@ -50,23 +55,21 @@ import {
   type CopilotUsageTokens,
   type TokenUsageEndpoint,
   type UsageTokens,
+  type UsageRecorder,
 } from "~/lib/token-usage"
 import { isAsyncIterable, isResponsesStream } from "~/lib/utils"
 import {
   buildErrorEvent,
   createResponsesStreamState,
   translateResponsesStreamEvent,
-} from "~/routes/messages/responses-stream-translation"
-import {
-  translateAnthropicMessagesToResponsesPayload,
-  translateResponsesResultToAnthropic,
-} from "~/routes/messages/responses-translation"
+} from "~/protocols/messages-responses/responses-stream-to-messages"
+import { translateResponsesResultToAnthropic } from "~/protocols/messages-responses/responses-adapter"
 import {
   applyResponsesApiContextManagement,
   compactInputByLatestCompaction,
   getResponsesTransportForModel,
   getResponsesRequestOptions,
-} from "~/routes/responses/utils"
+} from "~/services/execution/responses/utils"
 import type {
   ChatCompletionChunk,
   ChatCompletionErrorResponse,
@@ -81,9 +84,12 @@ import {
   applyCopilotContextCache,
   isCopilotGeminiModel,
 } from "~/services/copilot/context-cache"
-import { isCodexUserAgent } from "~/routes/models/codex-models"
+import { isCodexUserAgent } from "~/lib/cli/user-agent"
 import { createChatCompletions as createCopilotChatCompletions } from "~/services/copilot/create-chat-completions"
-import { createMessages as createCopilotMessages } from "~/services/copilot/create-messages"
+import {
+  createMessages as createCopilotMessages,
+  hasThinkingDisplayUpdatesBeta,
+} from "~/services/copilot/create-messages"
 import { createResponses as createCopilotResponses } from "~/services/copilot/create-responses"
 import { resolveCopilotRequestRuntime } from "~/services/copilot/runtime"
 import { peekResponsesStreamForFailover } from "~/services/upstream-failover"
@@ -97,15 +103,16 @@ import {
 } from "~/lib/types/anthropic"
 import { resolveResponsesStreamCopilotUsage } from "./local-behavior"
 import {
-  translateToAnthropic,
+  translateAnthropicMessagesToResponsesPayload,
   translateToOpenAI,
-} from "./completions-translation"
-import { prepareMessagesApiPayload } from "./preprocess"
+} from "~/services/routing/translate-request"
+import { translateToAnthropic } from "~/protocols/messages-chat/translation"
+import { prepareMessagesApiPayload } from "~/services/execution/messages-preprocess"
 import {
   flushPendingAnthropicStreamEvents,
   translateChunkToAnthropicEvents,
   translateErrorToAnthropicErrorEvent,
-} from "./completions-stream-translation"
+} from "~/protocols/messages-chat/stream"
 
 // 只有上游流正常结束才打印 ✓；失败或取消只结束数字行。
 const finishMessagesStreamLog = ({
@@ -134,30 +141,6 @@ export const messagesApiFlowDependencies = {
   createMessages: createCopilotMessages,
   createResponses: createCopilotResponses,
   getRawProviderConfig,
-}
-
-export interface FlowBaseOptions {
-  logger: ConsolaInstance
-  subagentMarker?: SubagentMarker | null
-  requestId: string
-  sessionId?: string
-  compactType?: CompactType
-  forwardStructuredOutput?: boolean
-  usageEndpoint?: TokenUsageEndpoint
-}
-
-interface ResponsesFlowOptions extends FlowBaseOptions {
-  selectedModel?: Model
-}
-
-interface MessagesFlowOptions extends FlowBaseOptions {
-  anthropicBetaHeader?: string
-  selectedModel?: Model
-}
-
-interface ChatCompletionsFlowOptions extends FlowBaseOptions {
-  selectedModel?: Model
-  omitTrailingThinkingSignature?: boolean
 }
 
 const assertStructuredOutputSupport = (
@@ -230,11 +213,6 @@ type CopilotMessagesStream = Extract<
 type CopilotMessagesStreamEvent =
   CopilotMessagesStream extends AsyncIterable<infer Event> ? Event : never
 
-type UsageRecorder = (
-  usage: UsageTokens,
-  copilotUsage?: CopilotUsageTokens | null,
-) => void
-
 interface AnthropicEventWriter {
   stream: SSEStreamingApi
   logger: ConsolaInstance
@@ -254,9 +232,15 @@ interface StreamMessagesViaChatOptions {
   drainAbort: AbortController
   recordUsage: UsageRecorder
   omitTrailingThinkingSignature?: boolean
+  renderStream?: RenderChatMessagesStream
 }
 
-interface MessagesChatStreamSession extends AnthropicEventWriter {
+interface MessagesChatStreamSession extends Omit<
+  AnthropicEventWriter,
+  "stream"
+> {
+  emit: Parameters<ProduceChatMessages>[0]
+  isAborted: () => boolean
   model: string
   response: CopilotChatStream
   clientSignal: AbortSignal | undefined
@@ -288,6 +272,7 @@ interface StreamMessagesViaResponsesOptions {
   anthropicPayload: AnthropicMessagesPayload
   responsesModel: string
   recordUsage: UsageRecorder
+  drainAbort: AbortController
 }
 
 interface MessagesResponsesStreamSession extends AnthropicEventWriter {
@@ -302,6 +287,8 @@ interface MessagesResponsesStreamSession extends AnthropicEventWriter {
   chunks: number
   terminalEventType: ResponseStreamEvent["type"] | undefined
   loopCompleted: boolean
+  failureEvents: Array<AnthropicStreamEventData> | undefined
+  failureDrainTimedOut: boolean
 }
 
 interface StreamNativeMessagesOptions {
@@ -318,6 +305,7 @@ interface NativeMessagesStreamSession extends AnthropicEventWriter {
   clientSignal: AbortSignal | undefined
   recordUsage: UsageRecorder
   usage: UsageTokens
+  copilotUsage: CopilotUsageTokens | null
   chunks: number
   messageStopSeen: boolean
   errorSeen: boolean
@@ -331,9 +319,19 @@ const TERMINAL_RESPONSES_EVENT_TYPES = new Set<ResponseStreamEvent["type"]>([
 ])
 
 const writeAnthropicStreamEvent = async (
-  writer: AnthropicEventWriter,
+  writer: AnthropicEventWriter | MessagesChatStreamSession,
   event: AnthropicStreamEventData,
 ): Promise<void> => {
+  if ("emit" in writer) {
+    if (event.type !== "error") {
+      debugLazy(writer.logger, () => [
+        "Translated Anthropic event:",
+        JSON.stringify(event),
+      ])
+    }
+    await writer.emit(event)
+    return
+  }
   const eventData = JSON.stringify(event)
   if (event.type !== "error") {
     debugLazy(writer.logger, () => ["Translated Anthropic event:", eventData])
@@ -425,12 +423,15 @@ const emitMessagesChatEvents = async (
   events: ReadonlyArray<AnthropicStreamEventData>,
 ): Promise<void> => {
   for (const event of events) {
-    // A tool-call finish can be followed by more output or a failure.
     if (event.type === "message_delta") {
-      session.terminalEvent = event
-      continue
+      // A tool-call finish can be followed by more output or a failure.
+      if (event.delta.stop_reason === "tool_use") {
+        session.terminalEvent = event
+        continue
+      }
+      session.terminalEvent = undefined
     }
-    if (event.type === "message_stop") {
+    if (event.type === "message_stop" && session.terminalEvent) {
       continue
     }
     await writeAnthropicStreamEvent(session, event)
@@ -489,34 +490,25 @@ const flushMessagesChatStream = async (
       "Chat completions stream ended without completion; sending error event",
     )
     const errorEvent = translateErrorToAnthropicErrorEvent()
-    await writeSSEIfConnected(session.stream, {
-      event: errorEvent.type,
-      data: JSON.stringify(errorEvent),
-    })
+    await writeAnthropicStreamEvent(session, errorEvent)
   }
 }
 
-const finalizeMessagesChatStream = async (
+const finalizeMessagesChatStream = (
   session: MessagesChatStreamSession,
-): Promise<void> => {
-  try {
-    session.recordUsage(session.usage, session.copilotUsage)
-    finishMessagesStreamLog({
-      response: session.response,
-      model: session.model,
-      chunks: session.chunks,
-      completed:
-        session.loopCompleted
-        && session.streamState.messageCompleted
-        && !session.streamInterrupted
-        && !session.stream.aborted
-        && !session.clientSignal?.aborted,
-    })
-  } finally {
-    if (!session.stream.closed) {
-      await session.stream.close()
-    }
-  }
+): void => {
+  session.recordUsage(session.usage, session.copilotUsage)
+  finishMessagesStreamLog({
+    response: session.response,
+    model: session.model,
+    chunks: session.chunks,
+    completed:
+      session.loopCompleted
+      && session.streamState.messageCompleted
+      && !session.streamInterrupted
+      && !session.isAborted()
+      && !session.clientSignal?.aborted,
+  })
 }
 
 const streamMessagesViaChat = (
@@ -531,9 +523,11 @@ const streamMessagesViaChat = (
   }
   applyForwardableResponseHeaders(c, options.sourceHeaders)
   const clientSignal = c.req?.raw?.signal
-  return streamGeneratedMessages(c, async (stream) => {
+  let outputStream: SSEStreamingApi | undefined
+  const produce: ProduceChatMessages = async (emit) => {
     const session: MessagesChatStreamSession = {
-      stream,
+      emit,
+      isAborted: () => outputStream?.aborted ?? false,
       logger: options.logger,
       model: options.model,
       response: options.response,
@@ -574,15 +568,28 @@ const streamMessagesViaChat = (
         )) {
           await processMessagesChatStreamEvent(session, guarded)
         }
-      } catch {
+      } catch (error) {
         session.streamInterrupted = true
-        session.logger.warn("Chat completions stream interrupted")
+        session.logger.warn("Chat completions stream interrupted:", error)
       }
-
       await flushMessagesChatStream(session)
       session.loopCompleted = true
     } finally {
-      await finalizeMessagesChatStream(session)
+      finalizeMessagesChatStream(session)
+    }
+  }
+  if (options.renderStream) return options.renderStream(produce)
+  return streamGeneratedMessages(c, async (stream) => {
+    outputStream = stream
+    try {
+      await produce(async (event) => {
+        await writeSSEIfConnected(stream, {
+          event: event.type,
+          data: JSON.stringify(event),
+        })
+      })
+    } finally {
+      if (!stream.closed) await stream.close()
     }
   })
 }
@@ -618,6 +625,11 @@ export const handleWithChatCompletions = async (
       AbortSignal.any([clientSignal, drainAbort.signal])
     : drainAbort.signal
 
+  const recordUsage = createCopilotUsageRecorder({
+    endpoint: options.usageEndpoint ?? "chat_completions",
+    fallbackSessionId: sessionId,
+    model: openAIPayload.model,
+  })
   const response = await messagesApiFlowDependencies.createChatCompletions(
     openAIPayload,
     {
@@ -631,11 +643,6 @@ export const handleWithChatCompletions = async (
         && isCodexUserAgent(c.req.header("user-agent")),
     },
   )
-  const recordUsage = createCopilotUsageRecorder({
-    endpoint: options.usageEndpoint ?? "chat_completions",
-    fallbackSessionId: sessionId,
-    model: openAIPayload.model,
-  })
   const sourceHeaders = getAttachedResponseHeaders(response)
 
   if (!isAsyncIterable(response)) {
@@ -653,6 +660,7 @@ export const handleWithChatCompletions = async (
     drainAbort,
     recordUsage,
     omitTrailingThinkingSignature,
+    renderStream: options.renderStream,
   })
 }
 
@@ -698,8 +706,14 @@ const updateResponsesStreamUsage = (
     total_nano_aiu: resolvedCopilotUsage.totalNanoAiu,
   })
   if (resolvedCopilotUsage.copilotUsage) {
+    const copilotUsage = mergeCopilotUsage(
+      responseEvent.response.copilot_usage ?? {},
+      "copilot_usage" in responseEvent ?
+        (responseEvent.copilot_usage ?? {})
+      : {},
+    )
     session.copilotUsage = mergeCopilotUsage(session.copilotUsage ?? {}, {
-      ...resolvedCopilotUsage.copilotUsage,
+      ...copilotUsage,
       total_nano_aiu: resolvedCopilotUsage.totalNanoAiu,
     })
   }
@@ -712,36 +726,46 @@ const processMessagesResponsesChunk = async (
   session.chunks += 1
   writeStreamLog({ model: session.model, chunks: session.chunks, done: false })
   if (chunk.event === "ping") {
-    await writeSSEIfConnected(session.stream, {
-      event: "ping",
-      data: '{"type":"ping"}',
-    })
+    if (!session.failureEvents) {
+      await writeSSEIfConnected(session.stream, {
+        event: "ping",
+        data: '{"type":"ping"}',
+      })
+    }
     return false
   }
-
   const data = chunk.data
-  if (!data || data === "[DONE]") {
-    return false
-  }
-
+  if (!data || data === "[DONE]") return false
   debugLazy(session.logger, () => ["Responses raw stream event:", data])
   const responseEvent = parseResponsesStreamEvent(data, session.logger)
-  if (!responseEvent) {
-    return true
-  }
+  if (!responseEvent) return true
   recordResponsesFirstToken(responseEvent)
   updateResponsesStreamUsage(session, responseEvent)
+  if (session.failureEvents) return false
   if (TERMINAL_RESPONSES_EVENT_TYPES.has(responseEvent.type)) {
     session.terminalEventType = responseEvent.type
   }
-
-  for (const event of translateResponsesStreamEvent(
+  const events = translateResponsesStreamEvent(
     responseEvent,
     session.streamState,
-  )) {
+  )
+  if (
+    responseEvent.type === "response.failed"
+    || responseEvent.type === "error"
+  ) {
+    session.terminalEventType = responseEvent.type
+    session.failureEvents = events
+    session.logger.warn("Responses generation failed", {
+      type: responseEvent.type,
+    })
+    return false
+  }
+  for (const event of events) {
+    if (event.type === "message_delta") {
+      event.copilot_usage = session.copilotUsage ?? event.copilot_usage
+    }
     await writeAnthropicStreamEvent(session, event)
   }
-
   if (session.streamState.messageCompleted) {
     session.logger.debug("Message completed, ending stream")
     return true
@@ -761,6 +785,7 @@ const finalizeMessagesResponsesStream = async (
       completed:
         session.loopCompleted
         && session.terminalEventType === "response.completed"
+        && !session.failureEvents
         && !session.stream.aborted
         && !session.clientSignal?.aborted,
     })
@@ -798,20 +823,58 @@ const streamMessagesViaResponses = (
       chunks: 0,
       terminalEventType: undefined,
       loopCompleted: false,
+      failureEvents: undefined,
+      failureDrainTimedOut: false,
     }
-
+    let failureDrainTimer: NodeJS.Timeout | undefined
     try {
       try {
         for await (const chunk of options.stream) {
-          if (await processMessagesResponsesChunk(session, chunk)) {
-            break
+          if (session.failureDrainTimedOut) break
+          if (await processMessagesResponsesChunk(session, chunk)) break
+          if (session.failureEvents && failureDrainTimer === undefined) {
+            failureDrainTimer = setTimeout(() => {
+              session.failureDrainTimedOut = true
+              session.logger.warn(
+                "Responses failed-stream usage drain deadline exceeded",
+              )
+              options.drainAbort.abort(
+                new Error(
+                  "Failed Responses stream usage drain deadline exceeded",
+                ),
+              )
+            }, 2000)
           }
         }
-        session.loopCompleted = true
+        session.loopCompleted = !session.failureDrainTimedOut
       } catch (error) {
         session.logger.warn("Responses stream interrupted:", error)
       }
-
+      if (session.failureEvents) {
+        for (const event of session.failureEvents) {
+          if (event.type === "error" && session.streamState.messageStartSent) {
+            await writeAnthropicStreamEvent(session, {
+              type: "message_delta",
+              delta: { stop_reason: null, stop_sequence: null },
+              copilot_usage: session.copilotUsage,
+              usage: {
+                input_tokens: normalizeOptionalToken(
+                  session.usage.input_tokens,
+                ),
+                output_tokens:
+                  normalizeOptionalToken(session.usage.output_tokens) ?? 0,
+                cache_creation_input_tokens: normalizeOptionalToken(
+                  session.usage.cache_creation_input_tokens,
+                ),
+                cache_read_input_tokens: normalizeOptionalToken(
+                  session.usage.cache_read_input_tokens,
+                ),
+              },
+            })
+          }
+          await writeAnthropicStreamEvent(session, event)
+        }
+      }
       if (!session.streamState.messageCompleted) {
         session.logger.warn(
           "Responses stream ended without completion; sending error event",
@@ -825,6 +888,7 @@ const streamMessagesViaResponses = (
         })
       }
     } finally {
+      if (failureDrainTimer !== undefined) clearTimeout(failureDrainTimer)
       await finalizeMessagesResponsesStream(session)
     }
   })
@@ -844,12 +908,15 @@ const handleNonStreamingResponsesResult = (
       }),
     },
   )
-  context.recordUsage({
-    ...normalizeResponsesUsage(responsesResult.usage),
-    total_nano_aiu: normalizeOptionalToken(
-      responsesResult.copilot_usage?.total_nano_aiu,
-    ),
-  })
+  context.recordUsage(
+    {
+      ...normalizeResponsesUsage(responsesResult.usage),
+      total_nano_aiu: normalizeOptionalToken(
+        responsesResult.copilot_usage?.total_nano_aiu,
+      ),
+    },
+    responsesResult.copilot_usage,
+  )
   debugJson(context.logger, "Translated Anthropic response:", anthropicResponse)
   return jsonWithForwardedHeaders(anthropicResponse, context.sourceHeaders)
 }
@@ -859,8 +926,13 @@ export const handleWithResponsesApi = async (
   anthropicPayload: AnthropicMessagesPayload,
   options: ResponsesFlowOptions,
 ) => {
-  const { logger, selectedModel, forwardStructuredOutput, ...requestOptions } =
-    options
+  const {
+    logger,
+    selectedModel,
+    forwardStructuredOutput,
+    transport: plannedTransport,
+    ...requestOptions
+  } = options
   assertStructuredOutputSupport(
     anthropicPayload,
     selectedModel,
@@ -888,15 +960,28 @@ export const handleWithResponsesApi = async (
 
   const { vision, initiator } = getResponsesRequestOptions(responsesPayload)
   const transport =
-    getResponsesTransportForModel(selectedModel, {
+    plannedTransport
+    ?? getResponsesTransportForModel(selectedModel, {
       compactType: requestOptions.compactType,
-    }) ?? "http"
+    })
+    ?? "http"
+  const recordUsage = createCopilotUsageRecorder({
+    endpoint: options.usageEndpoint ?? "responses",
+    fallbackSessionId: requestOptions.sessionId,
+    model: responsesPayload.model,
+  })
+  const drainAbort = new AbortController()
+  const clientSignal = c.req?.raw?.signal
+  const upstreamSignal =
+    clientSignal ?
+      AbortSignal.any([clientSignal, drainAbort.signal])
+    : drainAbort.signal
   const response = await messagesApiFlowDependencies.createResponses(
     responsesPayload,
     {
       vision,
       initiator,
-      clientSignal: c.req?.raw?.signal,
+      clientSignal: upstreamSignal,
       transport,
       reasoningReplayIdentity: getReasoningReplayIdentity(
         c.req.raw.headers,
@@ -905,11 +990,6 @@ export const handleWithResponsesApi = async (
       ...requestOptions,
     },
   )
-  const recordUsage = createCopilotUsageRecorder({
-    endpoint: options.usageEndpoint ?? "responses",
-    fallbackSessionId: requestOptions.sessionId,
-    model: responsesPayload.model,
-  })
   const sourceHeaders = getAttachedResponseHeaders(response)
 
   if (responsesPayload.stream && isResponsesStream(response)) {
@@ -935,6 +1015,7 @@ export const handleWithResponsesApi = async (
       anthropicPayload,
       responsesModel: responsesPayload.model,
       recordUsage,
+      drainAbort,
     })
   }
 
@@ -953,11 +1034,23 @@ const mergeNativeMessagesUsage = (
       ...normalizeAnthropicUsage(parsedEvent.message.usage),
       ...normalizeCopilotUsage(parsedEvent.message.copilot_usage),
     })
+    if (parsedEvent.message.copilot_usage) {
+      session.copilotUsage = mergeCopilotUsage(
+        session.copilotUsage ?? {},
+        parsedEvent.message.copilot_usage,
+      )
+    }
   } else if (parsedEvent?.type === "message_delta") {
     session.usage = mergeAnthropicUsage(session.usage, {
       ...normalizeAnthropicUsage(parsedEvent.usage),
       ...normalizeCopilotUsage(parsedEvent.copilot_usage),
     })
+    if (parsedEvent.copilot_usage) {
+      session.copilotUsage = mergeCopilotUsage(
+        session.copilotUsage ?? {},
+        parsedEvent.copilot_usage,
+      )
+    }
   }
 }
 
@@ -990,7 +1083,7 @@ const finalizeNativeMessagesStream = async (
   session: NativeMessagesStreamSession,
 ): Promise<void> => {
   try {
-    session.recordUsage(session.usage)
+    session.recordUsage(session.usage, session.copilotUsage)
     finishMessagesStreamLog({
       response: session.response,
       model: session.model,
@@ -1025,6 +1118,7 @@ const streamNativeMessages = (
       clientSignal,
       recordUsage: options.recordUsage,
       usage: {},
+      copilotUsage: null,
       chunks: 0,
       messageStopSeen: false,
       errorSeen: false,
@@ -1084,7 +1178,16 @@ export const handleWithMessagesApi = async (
     selectedModel,
     forwardStructuredOutput,
   )
-  prepareMessagesApiPayload(anthropicPayload, selectedModel)
+  prepareMessagesApiPayload(
+    anthropicPayload,
+    selectedModel,
+    hasThinkingDisplayUpdatesBeta(anthropicBetaHeader),
+  )
+  const recordUsage = createCopilotUsageRecorder({
+    endpoint: options.usageEndpoint ?? "messages",
+    fallbackSessionId: sessionId,
+    model: anthropicPayload.model,
+  })
 
   debugJson(
     logger,
@@ -1104,11 +1207,6 @@ export const handleWithMessagesApi = async (
       compactType,
     },
   )
-  const recordUsage = createCopilotUsageRecorder({
-    endpoint: options.usageEndpoint ?? "messages",
-    fallbackSessionId: sessionId,
-    model: anthropicPayload.model,
-  })
   const sourceHeaders = getAttachedResponseHeaders(response)
 
   if (isAsyncIterable(response)) {
@@ -1122,10 +1220,13 @@ export const handleWithMessagesApi = async (
   }
 
   debugJson(logger, "Non-streaming Messages result:", response)
-  recordUsage({
-    ...normalizeAnthropicUsage(response.usage),
-    ...normalizeCopilotUsage(response.copilot_usage),
-  })
+  recordUsage(
+    {
+      ...normalizeAnthropicUsage(response.usage),
+      ...normalizeCopilotUsage(response.copilot_usage),
+    },
+    response.copilot_usage,
+  )
   return jsonWithForwardedHeaders(response, sourceHeaders)
 }
 
@@ -1133,7 +1234,7 @@ const createCopilotUsageRecorder = (options: {
   endpoint: TokenUsageEndpoint
   fallbackSessionId?: string
   model: string
-}): ((usage: UsageTokens, copilotUsage?: CopilotUsageTokens | null) => void) =>
+}): UsageRecorder =>
   createCopilotTokenUsageRecorder({
     endpoint: options.endpoint,
     fallbackSessionId: options.fallbackSessionId,

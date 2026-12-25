@@ -12,7 +12,8 @@ export class AdminAuthError extends Error {
   }
 }
 
-type UnauthorizedListener = () => void
+type SignInReason = 'expired' | 'adminKeyRotated'
+type UnauthorizedListener = (reason: SignInReason) => void
 const unauthorizedListeners = new Set<UnauthorizedListener>()
 let authGeneration = 0
 
@@ -20,10 +21,12 @@ export function getAuthGeneration(): number {
   return authGeneration
 }
 
-function notifyUnauthorized(): void {
+export function notifyWebSignInRequired(
+  reason: SignInReason = 'expired',
+): void {
   clearStoredAdminKey()
   for (const listener of unauthorizedListeners) {
-    listener()
+    listener(reason)
   }
 }
 
@@ -123,7 +126,7 @@ export async function adminFetch(
     && options.notifyOn401 !== false
     && generation === authGeneration
   ) {
-    notifyUnauthorized()
+    notifyWebSignInRequired()
   }
   return response
 }
@@ -152,9 +155,12 @@ export async function adminJson<T>(
   return (await response.json()) as T
 }
 
-export async function adminNullableJson(path: string): Promise<unknown> {
+export async function adminNullableJson(
+  path: string,
+  init?: RequestInit,
+): Promise<unknown> {
   try {
-    const response = await adminFetch(path)
+    const response = await adminFetch(path, init)
     if (!response.ok) return null
     return (await response.json()) as unknown
   } catch {

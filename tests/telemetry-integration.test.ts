@@ -747,9 +747,10 @@ describe("telemetry integration protocol and timing", () => {
         mockTelemetryEnabled = true
         let now = 1000
         const clock = spyOn(Date, "now").mockImplementation(() => now)
-        const responsePrototype = Response.prototype as Response
-        const parseJson: (this: Response) => Promise<unknown> =
-          responsePrototype.json
+        const responsePrototype = Response.prototype as {
+          json: (this: Response) => Promise<unknown>
+        }
+        const parseJson = responsePrototype.json
         const jsonTiming = spyOn(responsePrototype, "json").mockImplementation(
           function (this: Response) {
             return parseJson.call(this).then((result) => {

@@ -3,6 +3,10 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "scripts": {
+    "test": "bun run --cwd ../.. test packages/core/tests",
+    "typecheck": "bun check --noEmit -p tsconfig.json && bun check --noEmit -p tsconfig.test.json"
+  },
   "exports": {
     "./client-presets": "./src/client-presets.ts",
     "./config-editor": "./src/config-editor.ts",
@@ -25,6 +29,6 @@
     "./xai-images": "./src/xai-images.ts"
   },
   "dependencies": {
-    "zod": "^4.6.6"
+    "zod": "^4.6.7"
   }
 }

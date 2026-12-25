@@ -16,7 +16,7 @@ import {
   getUpstreamTransportConfig,
 } from "@copilot-api/runtime/config"
 import { HTTPError } from "~/lib/http/error"
-import { requestContext } from "~/lib/http/request-context"
+import { requestContext } from "@copilot-api/runtime/http/request-context-store"
 import { state, type State } from "@copilot-api/runtime/state"
 import { attachAutoSessionToken } from "~/services/copilot/auto-session-retry"
 import {
@@ -143,6 +143,7 @@ export const getAnthropicEffortForModel = (
 
 const INTERLEAVED_THINKING_BETA = "interleaved-thinking-2025-05-14"
 const ADVANCED_TOOL_USE_BETA = "advanced-tool-use-2025-11-20"
+const THINKING_DISPLAY_UPDATES_BETA = "thinking-display-updates-2026-08-18"
 const allowedAnthropicBetas: Record<string, true> = {
   [INTERLEAVED_THINKING_BETA]: true,
   "context-management-2025-06-27": true,
@@ -151,7 +152,21 @@ const allowedAnthropicBetas: Record<string, true> = {
   "mid-conversation-output-config-2026-07-01": true,
   "mid-conversation-tool-changes-2026-07-01": true,
   "per-turn-control-2026-07-01": true,
+  [THINKING_DISPLAY_UPDATES_BETA]: true,
+  "inline-tools-2026-09-15": true,
 }
+
+const parseAnthropicBetas = (header: string) =>
+  header
+    .split(",")
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0)
+
+export const hasThinkingDisplayUpdatesBeta = (header?: string): boolean =>
+  Boolean(
+    header
+    && parseAnthropicBetas(header).includes(THINKING_DISPLAY_UPDATES_BETA),
+  )
 
 /**
  * Resolve the anthropic-beta header value based on options and model capabilities.
@@ -163,35 +178,32 @@ export interface BuildAnthropicBetaHeaderOptions {
   thinking: AnthropicMessagesPayload["thinking"]
 }
 
-export const buildAnthropicBetaHeader = ({
-  anthropicBetaHeader,
-  adaptiveThinkingEnabled,
-  thinking,
-}: BuildAnthropicBetaHeaderOptions): string | undefined => {
+export const buildAnthropicBetaHeader = (
+  options: BuildAnthropicBetaHeaderOptions | string | undefined,
+  thinkingConfig?: AnthropicMessagesPayload["thinking"],
+  _model?: string,
+): string | undefined => {
+  const { anthropicBetaHeader, adaptiveThinkingEnabled, thinking } =
+    typeof options === "object" ? options : (
+      {
+        anthropicBetaHeader: options,
+        adaptiveThinkingEnabled: thinkingConfig?.type === "adaptive",
+        thinking: thinkingConfig,
+      }
+    )
+  const adaptiveThinking =
+    adaptiveThinkingEnabled || thinking?.type === "adaptive"
+
   if (anthropicBetaHeader) {
-    const filteredBeta = anthropicBetaHeader
-      .split(",")
-      .map((item) => item.trim())
-      .filter((item) => item.length > 0)
-      .filter((item) => allowedAnthropicBetas[item] === true)
-    const dedupedBetas = [...new Set(filteredBeta)]
-    // Adaptive thinking conflicts with interleaved-thinking beta
-    const finalFilteredBetas =
-      adaptiveThinkingEnabled ?
-        dedupedBetas.filter((item) => item !== INTERLEAVED_THINKING_BETA)
-      : dedupedBetas
-
-    // in vscode copilot extension, advanced-tool-use is enabled by default
-    // align header with vscode copilot extension
-    const uniqueFilteredBetas = [...new Set(finalFilteredBetas)]
-    if (uniqueFilteredBetas.length > 0) {
-      return uniqueFilteredBetas.join(",")
-    }
-
-    return undefined
+    const filteredBetas = parseAnthropicBetas(anthropicBetaHeader).filter(
+      (item) =>
+        allowedAnthropicBetas[item] === true
+        && (!adaptiveThinking || item !== INTERLEAVED_THINKING_BETA),
+    )
+    return [...new Set(filteredBetas)].join(",") || undefined
   }
 
-  if (!adaptiveThinkingEnabled && thinking?.budget_tokens) {
+  if (!adaptiveThinking && thinking?.budget_tokens) {
     return INTERLEAVED_THINKING_BETA
   }
 
@@ -256,7 +268,12 @@ export const buildEnhancedPayload = (
     ...restPayload,
     temperature: 1,
     ...(supportsAdaptive && {
-      thinking: { type: "adaptive" as const },
+      thinking: {
+        type: "adaptive" as const,
+        ...(payload.thinking?.display !== undefined && {
+          display: payload.thinking.display,
+        }),
+      },
       output_config: {
         effort:
           payload.output_config?.effort
@@ -282,15 +299,16 @@ export const buildMessagesHeaders = async (
   payload: AnthropicMessagesPayload,
   options: CreateMessagesOptions,
   runtime: State = state,
+  betaHeader?: string,
 ): Promise<Record<string, string>> => {
   const enableVision = hasImageContent(payload)
   const initiator = resolveMessagesInitiator(payload, options.initiator)
   const headers = copilotHeaders(runtime, options.requestId, enableVision)
-  // Claude proxy identity comes from the native Claude request context only;
-  // metadata or a legacy subagent marker never trigger it.
-  const useMessageProxy =
-    requestContext.getStore()?.isClaudeCode && !isOpencodeOauthApp()
-  if (useMessageProxy) {
+  if (betaHeader) headers["anthropic-beta"] = betaHeader
+  const request = requestContext.getStore()
+  if (isOpencodeOauthApp()) {
+    headers["anthropic-version"] = "2023-06-01"
+  } else if (request?.isClaudeCode) {
     headers["anthropic-version"] =
       options.anthropicVersionHeader ?? "2023-06-01"
     prepareMessageProxyHeaders(headers, runtime)
@@ -300,7 +318,7 @@ export const buildMessagesHeaders = async (
 
   prepareInteractionHeaders(
     options.sessionId,
-    Boolean(options.subagentMarker),
+    Boolean(options.subagentMarker ?? request?.subagent),
     headers,
   )
   prepareForCompact(headers, options.compactType)

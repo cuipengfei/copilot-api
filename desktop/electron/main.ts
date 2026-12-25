@@ -12,12 +12,13 @@ import {
 import path from 'node:path'
 import electronUpdater from 'electron-updater'
 
+import { assertFileConfigMode } from '@copilot-api/runtime/config/shared-config-context'
 import { bindElectronFetch } from '@copilot-api/runtime/http/electron-fetch'
 import type {
   DesktopProxySettings,
   DesktopSettings,
   ThemePreference,
-} from '../src/types/ipc'
+} from '../shared/types/ipc'
 import { createBeforeQuitController, resolveLiveWindow } from './app-lifecycle'
 import {
   applyElectronProxy,
@@ -43,6 +44,10 @@ import { applySettingsEnvOverrides } from './settings-env'
 import { createUpdateManager } from './update-manager'
 import { checkReleaseUpdate } from './release-update'
 import { MacDmgUpdater } from './mac-dmg-updater'
+import {
+  attachWindowNavigationGuards,
+  resolveRendererTarget,
+} from './window-security'
 import {
   beginMacUpdateStartup,
   canInstallMacUpdate,
@@ -98,6 +103,8 @@ applyCliEnvOverrides(process.argv)
 const noProxyServerOverride = hasNoProxyServerSwitch(process.argv)
 const initialSettings = readSettingsSync()
 applySettingsEnvOverrides(initialSettings)
+// Desktop manages local credentials and config; use the Web Console for clusters.
+assertFileConfigMode()
 applyElectronProxyCommandLine(getEffectiveProxySettings(initialSettings))
 // QUIC runs over UDP, which proxies and some networks cannot carry. Keep the
 // Chromium network stack (used through bindElectronFetch) on TCP.
@@ -315,6 +322,7 @@ function createWindow(startHidden = false): BrowserWindow {
       preload: path.join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
     },
     ...resolveTitleBarOptions(),
     icon: process.platform === 'darwin' ? undefined : getWindowIconPath(),
@@ -384,10 +392,17 @@ function createWindow(startHidden = false): BrowserWindow {
     }
   })
 
-  if (process.env.ELECTRON_RENDERER_URL) {
-    void win.loadURL(process.env.ELECTRON_RENDERER_URL)
+  const rendererTarget = resolveRendererTarget({
+    isPackaged: app.isPackaged,
+    rendererUrl: process.env.ELECTRON_RENDERER_URL,
+    rendererFilePath: path.join(__dirname, '../renderer/index.html'),
+  })
+  attachWindowNavigationGuards(win.webContents, rendererTarget)
+
+  if (rendererTarget.type === 'url') {
+    void win.loadURL(rendererTarget.url)
   } else {
-    void win.loadFile(path.join(__dirname, '../renderer/index.html'))
+    void win.loadFile(rendererTarget.filePath)
   }
 
   return win

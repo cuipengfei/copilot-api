@@ -12,6 +12,8 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 
+import { DEFAULT_CLIENT_VERSIONS } from "@copilot-api/runtime/config/client-versions"
+import * as sharedConfig from "@copilot-api/runtime/config/shared-config-context"
 import {
   getClientVersions,
   invalidateConfigCache,
@@ -26,9 +28,10 @@ interface ConfigFileShape {
   clientVersions?: Record<string, unknown>
 }
 
-const DEFAULT_VSCODE_VERSION = "1.150.0"
-const DEFAULT_COPILOT_CHAT_VERSION = "0.78.0"
+const DEFAULT_VSCODE_VERSION = DEFAULT_CLIENT_VERSIONS.vsCode
+const DEFAULT_COPILOT_CHAT_VERSION = DEFAULT_CLIENT_VERSIONS.copilotChat
 
+const originalPostgresUrl = process.env.COPILOT_API_POSTGRES_URL
 const originalPaths = { ...PATHS }
 const originalVsCodeVersion = state.vsCodeVersion
 const tempDirs: Array<string> = []
@@ -52,6 +55,7 @@ function writeConfigFile(tempDir: string, config: ConfigFileShape): string {
 }
 
 beforeEach(() => {
+  delete process.env.COPILOT_API_POSTGRES_URL
   warnMessages = []
   spyOn(consola, "warn").mockImplementation(
     Object.assign(
@@ -65,6 +69,11 @@ beforeEach(() => {
 
 afterEach(() => {
   mock.restore()
+  if (originalPostgresUrl === undefined) {
+    delete process.env.COPILOT_API_POSTGRES_URL
+  } else {
+    process.env.COPILOT_API_POSTGRES_URL = originalPostgresUrl
+  }
   state.vsCodeVersion = originalVsCodeVersion
   Object.assign(PATHS, originalPaths)
   invalidateConfigCache()
@@ -214,6 +223,70 @@ describe("getClientVersions", () => {
       vsCode: "2.2.2",
       copilotChat: "0.9.9",
     })
+  })
+
+  test("reads normalized versions from the current immutable shared snapshot without local disk I/O", () => {
+    const tempDir = createTempConfigDir()
+    writeConfigFile(tempDir, {
+      clientVersions: { vsCode: "9.8.7", copilotChat: "8.7.6" },
+    })
+    expect(getClientVersions()).toEqual({
+      vsCode: "9.8.7",
+      copilotChat: "8.7.6",
+    })
+
+    const firstSnapshot = Object.freeze({
+      revision: 1,
+      config: Object.freeze({
+        clientVersions: Object.freeze({
+          vsCode: "",
+          copilotChat: "0.100.0",
+        }),
+      }),
+    })
+    const nextSnapshot = Object.freeze({
+      revision: 2,
+      config: Object.freeze({
+        clientVersions: Object.freeze({
+          vsCode: "1.200.0",
+          copilotChat: "invalid",
+        }),
+      }),
+    })
+
+    process.env.COPILOT_API_POSTGRES_URL =
+      "postgres://test/shared-client-versions"
+    const snapshotSpy = spyOn(
+      sharedConfig,
+      "currentSharedSnapshot",
+    ).mockReturnValue(firstSnapshot)
+    const accessSpy = spyOn(fs, "accessSync")
+    const readSpy = spyOn(fs, "readFileSync")
+    const writeSpy = spyOn(fs, "writeFileSync")
+    const renameSpy = spyOn(fs, "renameSync")
+
+    const firstExpected = {
+      vsCode: DEFAULT_VSCODE_VERSION,
+      copilotChat: "0.100.0",
+    }
+    expect(getClientVersions()).toEqual(firstExpected)
+    expect(getClientVersions()).toEqual(firstExpected)
+
+    snapshotSpy.mockReturnValue(nextSnapshot)
+    const nextExpected = {
+      vsCode: "1.200.0",
+      copilotChat: DEFAULT_COPILOT_CHAT_VERSION,
+    }
+    expect(getClientVersions()).toEqual(nextExpected)
+    expect(getClientVersions()).toEqual(nextExpected)
+
+    snapshotSpy.mockReturnValue(firstSnapshot)
+    expect(getClientVersions()).toEqual(firstExpected)
+    expect(warnMessages).toHaveLength(2)
+    expect(accessSpy).not.toHaveBeenCalled()
+    expect(readSpy).not.toHaveBeenCalled()
+    expect(writeSpy).not.toHaveBeenCalled()
+    expect(renameSpy).not.toHaveBeenCalled()
   })
 })
 

@@ -531,4 +531,23 @@ describe("upstream error forwarding", () => {
     expect(onRead).not.toHaveBeenCalled()
     expect(upstreamResponse.bodyUsed).toBe(false)
   })
+
+  test.each([
+    ["string error", "string error"],
+    [42, "42"],
+    [null, "null"],
+    [{ message: "failed" }, "failed"],
+    [{ message: "failed", toString: null }, "failed"],
+    [Object.create(null) as unknown, "Unknown error"],
+  ])(
+    "formats non-Error throws (%p) with a string message",
+    async (thrown, expected) => {
+      const response = await forward(thrown)
+
+      expect(response.status).toBe(500)
+      expect(await response.json()).toEqual({
+        error: { message: expected, type: "error" },
+      })
+    },
+  )
 })

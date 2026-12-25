@@ -6,7 +6,29 @@
 
 The supplied Compose file uses the current published `ghcr.io/caozhiyuan/copilot-api:latest` image. No local image build is required. It stores gateway state in `/data` and runs the server as the non-root `bun` user.
 
-### Quick start with Docker Compose
+For a release that publishes a native image, set `COPILOT_API_IMAGE=ghcr.io/caozhiyuan/copilot-api:latest-native` in your `.env`. To pin a release, use its published `v<version>-native` tag.
+
+## Cluster edition
+
+For multiple replicas with shared PostgreSQL and Redis, follow the [cluster deployment guide](cluster.md). Use the `-native-cluster` image (`latest-native-cluster` or a pinned `v<version>-native-cluster`, Linux amd64/arm64). To build it yourself, use `docker build --target native-cluster -t copilot-api:native-cluster .` and set `COPILOT_API_IMAGE=copilot-api:native-cluster`. A matching source checkout can also build a host binary with `bun run build:native:cluster` at `dist-native/copilot-api-native-cluster` (`.exe` on Windows).
+
+npm, Desktop and ordinary Docker/native builds omit the cluster adapters and reject shared-backend settings. When upgrading from an experimental cluster, preserve the data and encryption key and switch artifacts before restarting.
+
+## Use a locally built native image
+
+In your `.env`, set `COPILOT_API_IMAGE=copilot-api:native`. From the repository root, run the commands below instead of the published-image quick start. Replace `YOUR_GATEWAY_API_KEY` with a strong key. Skip the login command if you already supply a GitHub token.
+
+```sh
+docker build --target native -t copilot-api:native .
+mkdir -p copilot-data
+docker compose run --pull never --rm copilot-api --auth keys --add YOUR_GATEWAY_API_KEY
+docker compose run --pull never --rm copilot-api --auth login
+docker compose up -d --pull never
+```
+
+Do not run `docker compose pull` for a local image.
+
+## Quick start with Docker Compose
 
 Run these commands from the repository root. Replace `YOUR_GATEWAY_API_KEY` with a strong key for clients connecting to this gateway:
 

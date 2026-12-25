@@ -16,7 +16,7 @@ import {
   handleWithResponsesApi,
   messagesApiFlowDependencies,
 } from "~/routes/messages/api-flows"
-import { responsesUtilsDependencies } from "~/routes/responses/utils"
+import { responsesUtilsDependencies } from "~/services/execution/responses/utils"
 
 const DB_PATH_ENV = "COPILOT_API_SQLITE_DB_PATH"
 

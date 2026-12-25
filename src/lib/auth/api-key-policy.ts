@@ -2,15 +2,31 @@ import type { Context, MiddlewareHandler } from "hono"
 
 import { forwardError } from "../http/error"
 import { requestContext } from "../http/request-context"
+import { isLedgerAvailable } from "~/lib/token-usage/runtime"
 import { getIsolatedApiKeyId } from "./request-auth"
 import { getApiKeyQuotaAdmission } from "./api-key-quota-runtime"
 import {
   acquireApiKeyRateLimit,
   isRateLimitedRequest,
+  type ApiKeyRateLimitDecision,
   type ApiKeyRateLimitHeaders,
   type ApiKeyRateLimitLease,
 } from "./api-key-rate-limit"
 import type { GatewayApiKeyConfig } from "@copilot-api/core/types/api-key"
+
+// Hono replaces Response objects while preserving their body.
+const deferredRateLimitStreamBodies = new WeakSet<ReadableStream<Uint8Array>>()
+
+export function markDeferredRateLimitStreamResponse(
+  response: Response,
+): Response {
+  if (response.body) {
+    deferredRateLimitStreamBodies.add(
+      response.body as ReadableStream<Uint8Array>,
+    )
+  }
+  return response
+}
 
 function rateLimitHeaderEntries(
   values: ApiKeyRateLimitHeaders,
@@ -58,38 +74,55 @@ function attachStreamRelease(
   cleanup: () => void,
 ): boolean {
   const response = c.res
-  const contentType = response.headers.get("content-type")?.toLowerCase() ?? ""
-  if (!contentType.includes("text/event-stream") || !response.body) {
+  if (
+    !response.body
+    || c.error
+    || (!response.headers.get("content-type")?.includes("text/event-stream")
+      && !deferredRateLimitStreamBodies.has(
+        response.body as ReadableStream<Uint8Array>,
+      ))
+  ) {
     return false
   }
-  const finish = () => {
-    cleanup()
-    lease.release()
-  }
   const reader = (response.body as ReadableStream<Uint8Array>).getReader()
+  const onLost = () => {
+    // Let upstream abort listeners close the body first, then cancel even an
+    // upstream implementation that ignored the signal.
+    queueMicrotask(() => {
+      void reader.cancel(lease.lost?.reason).catch(() => {})
+    })
+  }
+  lease.lost?.addEventListener("abort", onLost, { once: true })
+  if (lease.lost?.aborted) onLost()
+  const finish = () => {
+    lease.lost?.removeEventListener("abort", onLost)
+    cleanup()
+    return lease.release()
+  }
   const body = new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
         const result = await reader.read()
         if (result.done) {
-          finish()
+          await finish()
           controller.close()
           reader.releaseLock()
           return
         }
         controller.enqueue(result.value)
       } catch (error) {
-        finish()
+        await finish()
         controller.error(error)
         reader.releaseLock()
       }
     },
     async cancel(reason) {
-      finish()
+      const released = finish()
       try {
         await reader.cancel(reason)
       } finally {
         reader.releaseLock()
+        await released
       }
     },
   })
@@ -139,6 +172,37 @@ async function checkApiKeyQuota(
   }
 }
 
+function unavailableRateLimitResponse(c: Context): Response {
+  return c.json(
+    {
+      error: {
+        type: "service_unavailable",
+        code: "api_key_rate_limit_unavailable",
+        message: "API key rate limit store is unavailable",
+      },
+    },
+    503,
+  )
+}
+
+// All metered requests need a writable ledger. Spending limits additionally
+// require an authoritative balance read in the quota middleware.
+export const postgresUsageAdmission: MiddlewareHandler = async (c, next) => {
+  if (isRateLimitedRequest(c.req.method, c.req.path) && !isLedgerAvailable()) {
+    c.header("Retry-After", "1")
+    return c.json(
+      {
+        error: {
+          type: "service_unavailable",
+          message: "PostgreSQL usage accounting unavailable",
+        },
+      },
+      503,
+    )
+  }
+  await next()
+}
+
 export const apiKeyPolicyMiddleware: MiddlewareHandler = async (c, next) => {
   const store = requestContext.getStore()
   const key = store?.apiKey
@@ -160,7 +224,12 @@ export const apiKeyPolicyMiddleware: MiddlewareHandler = async (c, next) => {
   let lease: ApiKeyRateLimitLease | undefined
   let rateLimitHeaders: ApiKeyRateLimitHeaders | undefined
   if (key?.rateLimit && isRateLimitedRequest(c.req.method, c.req.path)) {
-    const decision = acquireApiKeyRateLimit(key)
+    let decision: ApiKeyRateLimitDecision | null
+    try {
+      decision = await acquireApiKeyRateLimit(key)
+    } catch {
+      return unavailableRateLimitResponse(c)
+    }
     if (decision) {
       if (!decision.allowed) {
         applyRateLimitHeaders(c, decision.headers)
@@ -186,7 +255,7 @@ export const apiKeyPolicyMiddleware: MiddlewareHandler = async (c, next) => {
   if (key?.quota && c.req.method === "POST") {
     const rejection = await checkApiKeyQuota(c, key)
     if (rejection) {
-      lease?.release({ refundRequest: true })
+      await lease?.release({ refundRequest: true })
       if (store) store.rateLimitLease = undefined
       return rejection
     }
@@ -203,13 +272,29 @@ export const apiKeyPolicyMiddleware: MiddlewareHandler = async (c, next) => {
 
   const activeLease = lease
   let deferredToStream = false
+  if (activeLease.lost?.aborted) {
+    await activeLease.release()
+    return unavailableRateLimitResponse(c)
+  }
+  if (activeLease.lost) {
+    // Provider HTTP fetches and upstream WebSocket streams both use this signal.
+    c.req.raw = new Request(c.req.raw, {
+      signal: AbortSignal.any([c.req.raw.signal, activeLease.lost]),
+    })
+  }
   const signal = c.req.raw.signal
+  // AbortSignal.any keeps the first reason, even if both sources later abort.
+  const isLeaseAbort = (status: number) =>
+    status === 499
+    && activeLease.lost?.aborted
+    && signal.reason === activeLease.lost.reason
   const onAbort = () => activeLease.release()
   signal.addEventListener("abort", onAbort, { once: true })
-  if (signal.aborted) activeLease.release()
+  if (signal.aborted) void activeLease.release()
 
   try {
     await next()
+    if (isLeaseAbort(c.res.status)) c.res = unavailableRateLimitResponse(c)
     if (rateLimitHeaders && c.res.status !== 429) {
       applyRateLimitHeaders(c, rateLimitHeaders)
     }
@@ -218,6 +303,7 @@ export const apiKeyPolicyMiddleware: MiddlewareHandler = async (c, next) => {
     })
   } catch (error) {
     const response = await forwardError(c, error)
+    if (isLeaseAbort(response.status)) return unavailableRateLimitResponse(c)
     if (rateLimitHeaders && response.status !== 429) {
       for (const [name, value] of rateLimitHeaderEntries(rateLimitHeaders)) {
         response.headers.set(name, value)
@@ -227,7 +313,7 @@ export const apiKeyPolicyMiddleware: MiddlewareHandler = async (c, next) => {
   } finally {
     if (!deferredToStream) {
       signal.removeEventListener("abort", onAbort)
-      activeLease.release()
+      await activeLease.release()
     }
   }
   return undefined

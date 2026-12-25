@@ -11,7 +11,7 @@ import type {
   AppConfigUpdate,
   ProviderManagementConfig,
   ProviderModelOptions,
-} from '../src/types/ipc'
+} from '../shared/types/ipc'
 import {
   defaultConfig,
   type AppConfig,
@@ -57,6 +57,7 @@ beforeEach(async () => {
     defaultContent: JSON.stringify({
       ...defaultConfig,
       claudeTokenMultiplier: 1.15,
+      exchangeRates: { CNY: 6.7, EUR: 0.92, JPY: 150 },
     }),
   }
   read = mock(() => Promise.resolve(structuredClone(documentFixture)))
@@ -159,6 +160,26 @@ async function reveal() {
 }
 
 describe('Desktop config editor', () => {
+  test('shared form hides raw JSON and secrets but can save request settings', async () => {
+    documentFixture = {
+      ...documentFixture,
+      formOnly: true,
+      content: '{}',
+      defaultContent: '{}',
+    }
+    await render(true)
+    expect(button('JSON').disabled).toBe(true)
+    expect(container.textContent).toContain('Shared PostgreSQL configuration')
+    await click('Request settings')
+    expect(field('anthropicApiKey')).toBeNull()
+    await change(field('responsesImageSoftLimit'), '60')
+    await click('Save and apply')
+    expect(save).toHaveBeenCalledTimes(1)
+    const [input] = save.mock.calls[0]
+    expect(JSON.parse(input.content)).toEqual({ responsesImageSoftLimit: 60 })
+    expect(input.revision).toBe('initial-revision')
+  })
+
   for (const { language, section, label, saveLabel } of [
     {
       language: 'en',
@@ -201,41 +222,65 @@ describe('Desktop config editor', () => {
     })
   }
 
-  for (const { language, section, label, saveLabel } of [
+  for (const { language, section, label, responsesUploadLabel, saveLabel } of [
     {
       language: 'en',
       section: 'Request settings',
       label: 'Upload Copilot chat images',
+      responsesUploadLabel: 'Upload Copilot Responses images',
       saveLabel: 'Save configuration',
     },
     {
       language: 'zh',
       section: '请求设置',
       label: 'Copilot 图片附件上传',
+      responsesUploadLabel: 'Copilot Responses 图片附件上传',
       saveLabel: '保存配置',
     },
   ]) {
+    test(`validates and saves the Responses image threshold in ${language}`, async () => {
+      win.localStorage.setItem('copilot-api-lang-pref', language)
+      await render()
+      await click(section)
+      const input = field('responsesImageSoftLimit')
+      expect(input.value).toBe('45')
+      await change(input, '0')
+      expect(button(saveLabel).disabled).toBe(true)
+      await change(input, '1.5')
+      expect(button(saveLabel).disabled).toBe(true)
+      await change(input, '52')
+      await click(saveLabel)
+      expect(JSON.parse(save.mock.calls[0][0].content)).toHaveProperty(
+        'responsesImageSoftLimit',
+        52,
+      )
+    })
+
     test(`persists the opt-in Copilot image switch in ${language}`, async () => {
       win.localStorage.setItem('copilot-api-lang-pref', language)
       win.document.documentElement.classList.toggle('dark', language === 'zh')
       await render()
       await click(section)
       expect(container.textContent).toContain(label)
+      expect(container.textContent).toContain(responsesUploadLabel)
       expect(field('useCopilotChatImageUploads').checked).toBe(false)
+      expect(field('useCopilotResponsesImageUploads').checked).toBe(false)
 
       await act(async () => field('useCopilotChatImageUploads').click())
+      await act(async () => field('useCopilotResponsesImageUploads').click())
       await click(saveLabel)
-      expect(JSON.parse(save.mock.calls[0][0].content)).toHaveProperty(
-        'useCopilotChatImageUploads',
-        true,
-      )
+      expect(JSON.parse(save.mock.calls[0][0].content)).toMatchObject({
+        useCopilotChatImageUploads: true,
+        useCopilotResponsesImageUploads: true,
+      })
 
       await act(async () => field('useCopilotChatImageUploads').click())
+      await act(async () => field('useCopilotResponsesImageUploads').click())
       await click(saveLabel)
-      expect(JSON.parse(save.mock.calls[1][0].content)).toHaveProperty(
-        'useCopilotChatImageUploads',
-        false,
-      )
+      expect(JSON.parse(save.mock.calls[1][0].content)).toMatchObject({
+        useCopilotChatImageUploads: false,
+        useCopilotResponsesImageUploads: false,
+      })
     })
   }
 
@@ -330,7 +375,7 @@ describe('Desktop config editor', () => {
     await click('Save configuration')
     expect(field('useMessagesApi').checked).toBe(false)
     expect(container.querySelector('[role="alert"]')?.textContent).toContain(
-      'changed on disk',
+      'The saved configuration changed',
     )
     documentFixture = {
       ...documentFixture,
@@ -393,7 +438,7 @@ describe('Desktop config editor', () => {
     await click('Save and apply')
     apply.mockResolvedValueOnce({ error: { code: 'conflict' } })
     await click('Retry apply')
-    expect(container.textContent).toContain('Configuration changed on disk')
+    expect(container.textContent).toContain('The saved configuration changed')
     expect(field('useMessagesApi').checked).toBe(false)
   })
 
@@ -849,9 +894,15 @@ describe('Desktop config editor', () => {
     expect(container.querySelector('#config-imageEditModel')).toBeNull()
     expect(button('Save configuration').disabled).toBe(false)
     await click('Upstream transport')
+    expect(field('codexCatalogTimeoutMs').value).toBe('4000')
+    await change(field('codexCatalogTimeoutMs'), '0')
+    expect(button('Save configuration').disabled).toBe(true)
+    await change(field('codexCatalogTimeoutMs'), '4500')
+    expect(button('Save configuration').disabled).toBe(false)
     await change(field('headersTimeoutMs'), '0')
     expect(button('Save configuration').disabled).toBe(true)
     await click('Reset group to defaults')
+    expect(field('codexCatalogTimeoutMs').value).toBe('4000')
     expect(field('headersTimeoutMs').value).toBe('300000')
   })
 
@@ -1212,7 +1263,9 @@ describe('Desktop config editor', () => {
       }),
     }
     await click('Reload and keep changes')
-    expect(container.textContent).toContain('Merged with the latest file')
+    expect(container.textContent).toContain(
+      'Merged with the latest configuration',
+    )
     expect(field('useMessagesApi').checked).toBe(false)
     await click('Save configuration')
     expect(save.mock.calls[1][0].revision).toBe('external-revision')
@@ -1228,7 +1281,7 @@ describe('Desktop config editor', () => {
 
   test.each([
     ['Use my values for conflicts', 'mine'],
-    ['Use file values for conflicts', 'disk'],
+    ['Use saved values for conflicts', 'disk'],
   ])(
     'resolves overlapping changes explicitly with %s',
     async (choice, expected) => {
@@ -1381,7 +1434,7 @@ describe('Desktop config editor', () => {
     )
     await click('Save configuration')
     expect(container.querySelector('[role="alert"]')?.textContent).toContain(
-      'Could not save the configuration',
+      'Could not confirm the save',
     )
     expect(container.textContent).not.toContain('test-internal-detail')
   })
@@ -1502,5 +1555,25 @@ describe('Desktop config editor', () => {
     await click('Request settings')
     expect(field('useMessagesApi').disabled).toBe(false)
     expect(field('useMessagesApi').checked).toBe(false)
+  })
+
+  test('edits and validates exchangeRates in Request settings with built-in defaults', async () => {
+    await render()
+    await click('Request settings')
+    expect(field('exchangeRates').value).toContain('"CNY": 6.7')
+    expect(field('exchangeRates').value).toContain('"EUR": 0.92')
+    expect(field('exchangeRates').value).toContain('"JPY": 150')
+
+    await change(field('exchangeRates'), '{"CNY": 0.001}')
+    expect(button('Save configuration').disabled).toBe(true)
+
+    await change(field('exchangeRates'), '{"CNY": 7.2, "GBP": 0.79}')
+    expect(button('Save configuration').disabled).toBe(false)
+    await click('Save configuration')
+    expect(save).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(save.mock.calls[0][0].content)).toHaveProperty(
+      'exchangeRates',
+      { CNY: 7.2, GBP: 0.79 },
+    )
   })
 })

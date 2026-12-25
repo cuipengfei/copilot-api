@@ -16,6 +16,7 @@ import { HTTPError } from "~/lib/http/error"
 import { state } from "@copilot-api/runtime/state"
 import { requestContext } from "~/lib/http/request-context"
 import {
+  getClientVersions,
   invalidateConfigCache,
   reloadConfig,
 } from "@copilot-api/runtime/config/config-store"
@@ -35,6 +36,7 @@ const originalState = {
   vsCodeVersion: state.vsCodeVersion,
   vsCodeDeviceId: state.vsCodeDeviceId,
   vsCodeSessionId: state.vsCodeSessionId,
+  agentHostSessionId: state.agentHostSessionId,
   macMachineId: state.macMachineId,
   models: state.models,
   tokenBasedBilling: state.tokenBasedBilling,
@@ -136,7 +138,8 @@ beforeEach(async () => {
     copilotToken: "test-copilot-token",
     vsCodeVersion: await getVSCodeVersion(),
     vsCodeDeviceId: "device-1",
-    vsCodeSessionId: "vscode-session-1",
+    vsCodeSessionId: "7337445d-876e-4f80-9ca6-3bc3e130f7451797120280165",
+    agentHostSessionId: "b1785e78-bdf5-48bc-99c9-e775aa63386a",
     macMachineId: "machine-1",
     models: undefined,
     tokenBasedBilling: false,
@@ -249,6 +252,9 @@ describe("Messages proxy request headers", () => {
       expect(rawHeaders[rawHeaders.indexOf("Authorization") + 1]).toBe(
         "Bearer test-github-token",
       )
+      expect(rawHeaders[rawHeaders.indexOf("VScode-SessionId") + 1]).toBe(
+        "b1785e78-bdf5-48bc-99c9-e775aa63386a",
+      )
     } finally {
       server.closeAllConnections()
       await new Promise<void>((resolve) => server.close(() => resolve()))
@@ -264,6 +270,7 @@ describe("Messages proxy request headers", () => {
   ])(
     "uses anthropic-version %j with the captured header casing",
     async ({ version, expectedVersion }) => {
+      const { vsCode, copilotChat } = getClientVersions()
       const payload = createPayload()
       const result = await createClaudeMessages(
         payload,
@@ -283,6 +290,49 @@ describe("Messages proxy request headers", () => {
       expect(headers.get("anthropic-beta")).toBe(
         "interleaved-thinking-2025-05-14,context-management-2025-06-27,per-turn-control-2026-07-01,advanced-tool-use-2025-11-20",
       )
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      const [url, init] = fetchMock.mock.calls[0]
+      expect(url).toBe("https://api.individual.githubcopilot.com/v1/messages")
+      expect(init?.method).toBe("POST")
+      expect(init?.body).toBe(JSON.stringify({ ...payload, temperature: 1 }))
+      expect(getRequestHeaders()).toEqual({
+        "anthropic-version": expectedVersion,
+        "anthropic-beta":
+          "interleaved-thinking-2025-05-14,context-management-2025-06-27,per-turn-control-2026-07-01,advanced-tool-use-2025-11-20",
+        "User-Agent":
+          "vscode_claude_code/2.1.304 (external, sdk-ts, agent-sdk/0.3.304)",
+        "Content-Type": "application/json",
+        Authorization: "Bearer test-github-token",
+        "X-Request-Id": getRequestHeaders()["X-Request-Id"],
+        "X-GitHub-Api-Version": "2026-08-01",
+        "OpenAI-Intent": "conversation-agent",
+        "X-Interaction-Type": "conversation-compaction",
+        "VScode-SessionId": "b1785e78-bdf5-48bc-99c9-e775aa63386a",
+        "VScode-MachineId": "machine-1",
+        "Editor-Device-Id": "device-1",
+        "Editor-Plugin-Version": `copilot-chat/${copilotChat}`,
+        "Editor-Version": `vscode/${vsCode}`,
+        "x-initiator": "agent",
+        "x-interaction-id": "interaction-1",
+      })
+      expect(Object.keys(getRequestHeaders())).toEqual([
+        "anthropic-version",
+        "anthropic-beta",
+        "User-Agent",
+        "Content-Type",
+        "Authorization",
+        "X-Request-Id",
+        "X-GitHub-Api-Version",
+        "OpenAI-Intent",
+        "X-Interaction-Type",
+        "VScode-SessionId",
+        "VScode-MachineId",
+        "Editor-Device-Id",
+        "Editor-Plugin-Version",
+        "Editor-Version",
+        "x-initiator",
+        "x-interaction-id",
+      ])
       expect(headers.get("x-request-id")).not.toBe("original-request-id")
       expect(headers.get("x-interaction-id")).toBe("interaction-1")
       expect(headers.get("x-initiator")).toBe("agent")
@@ -290,6 +340,8 @@ describe("Messages proxy request headers", () => {
       expect(headers.get("openai-intent")).toBe("conversation-agent")
       expect(getRequestHeaders()["x-interaction-type"]).toBeUndefined()
       expect(getRequestHeaders()["openai-intent"]).toBeUndefined()
+      expect(headers.has("copilot-integration-id")).toBe(false)
+      expect(headers.has("x-agent-task-id")).toBe(false)
     },
   )
 
@@ -380,6 +432,7 @@ describe("Messages proxy request headers", () => {
     process.env.COPILOT_API_ENTERPRISE_URL = "https://example.test/"
     state.copilotApiUrl = undefined
     state.vsCodeSessionId = undefined
+    state.agentHostSessionId = undefined
     state.macMachineId = undefined
     await createClaudeMessages(createPayload(), undefined, {
       requestId: "request-1",
@@ -435,13 +488,19 @@ describe("Standard Copilot Messages request compatibility", () => {
     })
 
     expect(getRequestHeaders().Authorization).toBe("Bearer test-copilot-token")
-
+    expect(getRequestHeaders()["user-agent"]).toBe(
+      `GitHubCopilotChat/${getClientVersions().copilotChat}`,
+    )
     expect(new Headers(getRequestHeaders()).has("anthropic-version")).toBe(
       false,
     )
     expect(getRequestHeaders()["x-initiator"]).toBe("user")
     expect(getRequestHeaders()["x-request-id"]).toBe("request-1")
-    expect(getRequestHeaders()["copilot-integration-id"]).toBeUndefined()
+    expect(new Headers(getRequestHeaders()).has("copilot-integration-id")).toBe(
+      false,
+    )
+    expect(getRequestHeaders()["x-interaction-id"]).toBe(state.interactionId)
+    expect(getRequestHeaders()["x-agent-task-id"]).toBe("request-1")
   })
 
   test("keeps OpenCode OAuth identity and Copilot authentication for native Claude requests", async () => {
@@ -450,14 +509,26 @@ describe("Standard Copilot Messages request compatibility", () => {
     await createClaudeMessages(createPayload(), undefined, {
       anthropicVersionHeader: "client-selected-version",
       requestId: "request-1",
+      sessionId: "session-1",
     })
 
-    expect(getRequestHeaders().Authorization).toBe("Bearer test-copilot-token")
-    expect(getRequestHeaders()["User-Agent"]).toStartWith("opencode/")
-    expect(getRequestHeaders()["Openai-Intent"]).toBe("conversation-edits")
-    expect(new Headers(getRequestHeaders()).has("anthropic-version")).toBe(
-      false,
-    )
+    expect(getRequestHeaders()).toEqual({
+      Authorization: "Bearer test-copilot-token",
+      "Content-Type": "application/json",
+      "User-Agent": "opencode/latest/2.5.1/cli",
+      "Openai-Intent": "conversation-edits",
+      "X-GitHub-Api-Version": "2026-08-01",
+      "X-Interaction-Type": "conversation-agent",
+      "X-Interaction-Id": "native-root",
+      "x-opencode-session-id": "native-root",
+      "x-session-affinity": "native-root",
+      "X-Session-Id": "native-root",
+      "x-opencode-session": "native-root",
+      "x-opencode-project": "global",
+      "x-opencode-client": "cli",
+      "x-initiator": "user",
+      "anthropic-version": "2023-06-01",
+    })
     expect(getRequestHeaders()["X-Request-Id"]).toBeUndefined()
   })
 

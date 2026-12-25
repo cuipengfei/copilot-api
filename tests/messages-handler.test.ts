@@ -25,7 +25,8 @@ const actualStateModule = await import("@copilot-api/runtime/state")
 const actualConfigModule = await import("@copilot-api/runtime/config")
 const actualModelsModule = await import("~/lib/catalog/models")
 const actualUtilsModule = await import("~/lib/utils")
-const { responsesUtilsDependencies } = await import("~/routes/responses/utils")
+const { responsesUtilsDependencies } =
+  await import("~/services/execution/responses/utils")
 const actualProviderMessagesModule =
   await import("~/routes/provider/messages/handler")
 
@@ -100,8 +101,10 @@ await mock.module("@copilot-api/runtime/config", () => ({
 await mock.module("~/lib/utils", () => ({
   ...actualUtilsModule,
 }))
-const { handleCompletion, handleCompletionPayload, messagesFlowHandlers } =
+const { handleCompletion, handleCompletionPayload } =
   await import("~/routes/messages/handler")
+const { executeMessagesTarget, messagesFlowHandlers } =
+  await import("~/routes/messages/http-execution")
 
 const defaultMessagesFlowHandlers = { ...messagesFlowHandlers }
 const defaultResponsesUtilsDependencies = { ...responsesUtilsDependencies }
@@ -216,9 +219,7 @@ describe("messages handler orchestration", () => {
       app.onError(() => new Response(null, { status: 400 }))
       app.post("/", (c) => {
         requestContext.getStore()!.safeguardsReview = true
-        return handleCompletionPayload(c, createPayload({ model }), {
-          skipModelMapping: true,
-        })
+        return executeMessagesTarget(c, createPayload({ model }))
       })
       const response = await app.request("/", { method: "POST" })
       expect(response.status).toBe(status)
@@ -959,13 +960,15 @@ describe("messages handler orchestration", () => {
         "shouldCompactUseSmallModel",
       ).mockReturnValue(true)
       let target: string | undefined
-      const app = new Hono()
-      app.use(traceIdMiddleware)
-      app.post("/", async (c) => {
-        const response = await handleCompletion(c)
+      const flow =
+        body === "messages" ? handleWithMessagesApi
+        : body === "responses" ? handleWithResponsesApi
+        : handleWithChatCompletions
+      flow.mockImplementationOnce(() => {
         target = requestContext.getStore()?.upstreamQuotaTarget?.model
-        return response
+        return Promise.resolve(new Response(body))
       })
+      const app = createApp()
       try {
         const response = await app.request("/", {
           method: "POST",
@@ -985,10 +988,6 @@ describe("messages handler orchestration", () => {
         })
         expect(response.status).toBe(200)
         expect(await response.text()).toBe(body)
-        const flow =
-          body === "messages" ? handleWithMessagesApi
-          : body === "responses" ? handleWithResponsesApi
-          : handleWithChatCompletions
         expect(flow).toHaveBeenCalledTimes(1)
         const [, payload, options] = flow.mock.calls[0]
         expect(payload.model).toBe(smallModel)
@@ -1295,13 +1294,13 @@ describe("messages handler orchestration", () => {
   })
 
   test.each([
-    { skipModelMapping: false, expected: "gpt-6-luna" },
-    { skipModelMapping: true, expected: "codex-auto-review" },
+    { unmapped: false, expected: "gpt-6-luna" },
+    { unmapped: true, expected: "codex-auto-review" },
   ])(
-    "resolves the Claude auto model with skipModelMapping=$skipModelMapping",
-    async ({ skipModelMapping, expected }) => {
+    "resolves the Claude auto model with unmapped=$unmapped",
+    async ({ unmapped, expected }) => {
       claudeAutoModel = "codex-auto-review"
-      modelMappings = { "codex-auto-review": "gpt-6-luna" }
+      modelMappings = unmapped ? {} : { "codex-auto-review": "gpt-6-luna" }
       selectedModel = { id: expected, supported_endpoints: ["/v1/messages"] }
 
       const app = new Hono()
@@ -1313,7 +1312,6 @@ describe("messages handler orchestration", () => {
             system:
               "You are a security monitor for autonomous AI coding agents. Check the changes.",
           }),
-          { skipModelMapping },
         ),
       )
       const response = await app.request("/", { method: "POST" })
@@ -1586,11 +1584,6 @@ describe("messages handler orchestration", () => {
 describe("subagent identity resolution", () => {
   const validMarkerText =
     '<system-reminder>__SUBAGENT_MARKER__{"session_id":"marker-session","agent_id":"marker-agent","agent_type":"Explore"}</system-reminder>'
-  const expectedMarker = {
-    session_id: "marker-session",
-    agent_id: "marker-agent",
-    agent_type: "Explore",
-  }
   const markerPayload = (text: string): AnthropicMessagesPayload =>
     createPayload({
       messages: [
@@ -1609,7 +1602,7 @@ describe("subagent identity resolution", () => {
     { endpoint: "/responses", responseBody: "responses" },
     { endpoint: "/chat/completions", responseBody: "chat" },
   ])(
-    "falls back to a legacy marker on the $endpoint flow without native headers",
+    "ignores a legacy body marker on the $endpoint flow without native headers",
     async ({ endpoint, responseBody }) => {
       selectedModel = { id: "messages-model", supported_endpoints: [endpoint] }
       const response = await createApp().request("/", {
@@ -1624,7 +1617,7 @@ describe("subagent identity resolution", () => {
         responseBody === "messages" ? handleWithMessagesApi
         : responseBody === "responses" ? handleWithResponsesApi
         : handleWithChatCompletions
-      expect(flow.mock.calls[0][2].subagentMarker).toEqual(expectedMarker)
+      expect(flow.mock.calls[0][2].subagentMarker).toBeNull()
     },
   )
 
@@ -1710,7 +1703,7 @@ describe("subagent identity resolution", () => {
         "x-opencode-session-id": " ",
       },
     },
-  ])("still falls back to a legacy marker with $name", async ({ headers }) => {
+  ])("ignores a legacy body marker with $name", async ({ headers }) => {
     selectedModel = {
       id: "messages-model",
       supported_endpoints: ["/v1/messages"],
@@ -1722,9 +1715,7 @@ describe("subagent identity resolution", () => {
     })
 
     expect(response.status).toBe(200)
-    expect(handleWithMessagesApi.mock.calls[0][2].subagentMarker).toEqual(
-      expectedMarker,
-    )
+    expect(handleWithMessagesApi.mock.calls[0][2].subagentMarker).toBeNull()
   })
 
   test.each<{
@@ -1802,7 +1793,7 @@ describe("subagent identity resolution", () => {
     expect(handleWithMessagesApi.mock.calls[0][2].subagentMarker).toBeNull()
   })
 
-  test("still falls back to a marker when dispatch passes a null subagent", async () => {
+  test("ignores a legacy body marker when dispatch passes a null subagent", async () => {
     selectedModel = {
       id: "messages-model",
       supported_endpoints: ["/v1/messages"],
@@ -1822,8 +1813,6 @@ describe("subagent identity resolution", () => {
 
     expect(response.status).toBe(200)
     expect(await response.text()).toBe("messages")
-    expect(handleWithMessagesApi.mock.calls[0][2].subagentMarker).toEqual(
-      expectedMarker,
-    )
+    expect(handleWithMessagesApi.mock.calls[0][2].subagentMarker).toBeNull()
   })
 })

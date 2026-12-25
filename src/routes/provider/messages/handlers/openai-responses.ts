@@ -44,12 +44,10 @@ import {
   buildErrorEvent,
   createResponsesStreamState,
   translateResponsesStreamEvent,
-} from "~/routes/messages/responses-stream-translation"
+} from "~/protocols/messages-responses/responses-stream-to-messages"
 import { collectResponsesStreamResult } from "~/routes/messages/responses-stream-collection"
-import {
-  translateAnthropicMessagesToResponsesPayload,
-  translateResponsesResultToAnthropic,
-} from "~/routes/messages/responses-translation"
+import { translateAnthropicMessagesToResponsesPayload } from "~/services/routing/translate-request"
+import { translateResponsesResultToAnthropic } from "~/protocols/messages-responses/responses-adapter"
 import {
   buildSyntheticStreamEvents,
   prepareWebSearchResponsesPayload,
@@ -59,7 +57,7 @@ import {
 import {
   applyResponsesApiContextManagement,
   compactInputByLatestCompaction,
-} from "~/routes/responses/utils"
+} from "~/services/execution/responses/utils"
 import { getModels as getCodexModels } from "~/services/codex/get-models"
 import {
   forwardCodexResponses,
@@ -69,10 +67,8 @@ import { forwardProviderResponses } from "~/services/providers/provider-proxy"
 import { createResponsesHttpEventStream } from "~/services/responses-http"
 import { createResponsesSafeStream } from "~/services/responses-websocket-helpers"
 import { peekResponsesStreamForFailover } from "~/services/upstream-failover"
-import {
-  buildForwardedProviderResponseHeaders,
-  normalizeProviderResponsesReasoningEffort,
-} from "~/routes/provider/utils"
+import { buildForwardedProviderResponseHeaders } from "~/lib/http/proxy-response"
+import { normalizeProviderResponsesReasoningEffort } from "~/services/execution/responses/utils"
 
 import { logger } from "./log"
 import { createProviderMessagesUsageRecorder } from "./usage"

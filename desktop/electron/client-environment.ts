@@ -91,7 +91,7 @@ export async function readClientEnvironment(
     const code = (error as { code?: number | string }).code
     if ((platform === 'darwin' || platform === 'win32') && code === 1)
       return null
-    throw new Error('environmentFailed')
+    throw new Error('environmentFailed', { cause: error })
   }
 }
 

@@ -8,6 +8,56 @@ import {
   createMessages,
 } from "~/services/copilot/create-messages"
 
+test("only forwards the exact thinking updates beta when supplied", () => {
+  const beta = "thinking-display-updates-2026-08-18"
+  const thinking = { type: "adaptive", display: "updates" } as const
+  expect(
+    buildAnthropicBetaHeader({
+      anthropicBetaHeader: `unknown, ${beta} ,${beta}-other`,
+      adaptiveThinkingEnabled: true,
+      thinking,
+    }),
+  ).toBe(beta)
+  expect(
+    buildAnthropicBetaHeader({
+      anthropicBetaHeader: undefined,
+      adaptiveThinkingEnabled: true,
+      thinking,
+    }),
+  ).toBeUndefined()
+})
+
+test.each(["thinking-display-updates-2026-08-18", "inline-tools-2026-09-15"])(
+  "filters and deduplicates the exact %s beta",
+  (beta) => {
+    expect(
+      buildAnthropicBetaHeader({
+        anthropicBetaHeader: `unknown, ${beta},${beta},${beta}-other,interleaved-thinking-2025-05-14`,
+        adaptiveThinkingEnabled: true,
+        thinking: { type: "adaptive", display: "updates" },
+      }),
+    ).toBe(beta)
+    expect(
+      buildAnthropicBetaHeader({
+        anthropicBetaHeader: `${beta}-other`,
+        adaptiveThinkingEnabled: false,
+        thinking: undefined,
+      }),
+    ).toBeUndefined()
+  },
+)
+
+test("filters conflicting betas for adaptive thinking even without the capability flag", () => {
+  expect(
+    buildAnthropicBetaHeader({
+      anthropicBetaHeader:
+        "inline-tools-2026-09-15,interleaved-thinking-2025-05-14,thinking-display-updates-2026-08-18,inline-tools-2026-09-15",
+      adaptiveThinkingEnabled: false,
+      thinking: { type: "adaptive", display: "updates" },
+    }),
+  ).toBe("inline-tools-2026-09-15,thinking-display-updates-2026-08-18")
+})
+
 test("forwards the extended-cache-ttl beta requested by the client", () => {
   const header = buildAnthropicBetaHeader({
     anthropicBetaHeader: "extended-cache-ttl-2025-04-11",
@@ -207,7 +257,7 @@ describe("Copilot Messages prompt cache forwarding", () => {
     expect(init?.body).toBe(JSON.stringify({ ...payload, temperature: 1 }))
   })
 
-  test("forwards the mid-conversation tool changes beta upstream", async () => {
+  test("forwards only the requested allowlisted tool betas upstream", async () => {
     const payload: AnthropicMessagesPayload = {
       model: "claude-sonnet-5",
       max_tokens: 16,
@@ -216,15 +266,40 @@ describe("Copilot Messages prompt cache forwarding", () => {
 
     await createMessages(
       payload,
-      "mid-conversation-tool-changes-2026-07-01,unknown-beta",
+      "mid-conversation-tool-changes-2026-07-01,inline-tools-2026-09-15,inline-tools-2026-09-15,inline-tools-2026-09-16,unknown-beta",
       { requestId: "request-tool-changes-test" },
     )
 
     expect(fetchMock).toHaveBeenCalledTimes(1)
     const [, init] = fetchMock.mock.calls[0]
     expect(new Headers(init?.headers).get("anthropic-beta")).toBe(
-      "mid-conversation-tool-changes-2026-07-01",
+      "mid-conversation-tool-changes-2026-07-01,inline-tools-2026-09-15",
     )
+  })
+
+  test("forwards deduplicated adaptive thinking and inline tools betas upstream", async () => {
+    const payload: AnthropicMessagesPayload = {
+      model: "claude-sonnet-5",
+      max_tokens: 16,
+      messages: [{ role: "user", content: "hello" }],
+      thinking: { type: "adaptive", display: "updates" },
+    }
+
+    await createMessages(
+      payload,
+      "thinking-display-updates-2026-08-18,inline-tools-2026-09-15,thinking-display-updates-2026-08-18,inline-tools-2026-09-15,interleaved-thinking-2025-05-14,unknown-beta",
+      { requestId: "request-adaptive-betas-test" },
+    )
+
+    const messageCalls = fetchMock.mock.calls.filter(([url]) =>
+      url.endsWith("/v1/messages"),
+    )
+    expect(messageCalls).toHaveLength(1)
+    const [, init] = messageCalls[0]
+    expect(new Headers(init?.headers).get("anthropic-beta")).toBe(
+      "thinking-display-updates-2026-08-18,inline-tools-2026-09-15",
+    )
+    expect(init?.body).toBe(JSON.stringify({ ...payload, temperature: 1 }))
   })
 
   test("does not add a cache beta or TTL when the client has not opted in", async () => {

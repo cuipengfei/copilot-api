@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react'
+import { lazy, Suspense, useState, useEffect, useRef } from 'react'
 import WebConsoleLogin from './components/WebConsoleLogin'
 import AuthPage from './pages/AuthPage'
 import DashboardPage from './pages/DashboardPage'
@@ -13,7 +13,11 @@ import {
   verifyAdminKey,
   type AdminStatusResponse,
 } from './lib/web-api'
-import type { AuthResult, DesktopAuthMode, ServerStatus } from './types/ipc'
+import type {
+  AuthResult,
+  DesktopAuthMode,
+  ServerStatus,
+} from '../shared/types/ipc'
 
 export type Page = 'auth' | 'dashboard' | 'webLogin'
 
@@ -38,7 +42,24 @@ function BootScreen({ loadingText }: { loadingText: string }) {
   )
 }
 
+const UsageConsole = lazy(() => import('./pages/UsageConsole'))
+
 export default function App() {
+  const { t } = useLanguage()
+  if (
+    isWebConsoleMode()
+    && /^\/console\/usage\/?$/u.test(window.location.pathname)
+  ) {
+    return (
+      <Suspense fallback={<BootScreen loadingText={t('dashboard.loading')} />}>
+        <UsageConsole />
+      </Suspense>
+    )
+  }
+  return <ManagementApp />
+}
+
+function ManagementApp() {
   const [page, setPage] = useState<Page | null>(null)
   const [authMode, setAuthMode] = useState<DesktopAuthMode>('none')
   const [canReturnFromAuth, setCanReturnFromAuth] = useState(false)
@@ -49,6 +70,7 @@ export default function App() {
   const [host, setHost] = useState<string>('')
   const [initialServerStatus, setInitialServerStatus] = useState<ServerStatus>()
   const [webAuthError, setWebAuthError] = useState('')
+  const [adminKeyRotated, setAdminKeyRotated] = useState(false)
   const [languageReady, setLanguageReady] = useState(hasCachedLangPref)
   const mountedRef = useRef(true)
   const { setLangPref, t } = useLanguage()
@@ -62,8 +84,11 @@ export default function App() {
 
   useEffect(() => {
     if (!isWebConsoleMode()) return
-    return onWebUnauthorized(() => {
-      setWebAuthError(t('webConsole.sessionExpired'))
+    return onWebUnauthorized((reason) => {
+      const rotated = reason === 'adminKeyRotated'
+      if (rotated) void window.electronAPI.logout()
+      setAdminKeyRotated(rotated)
+      setWebAuthError(rotated ? '' : t('webConsole.sessionExpired'))
       setPage('webLogin')
     })
   }, [t])
@@ -200,7 +225,7 @@ export default function App() {
   const handleWebAuthenticated = async (status: AdminStatusResponse) => {
     let authStatus: Awaited<
       ReturnType<typeof window.electronAPI.getAuthStatus>
-    > | null = null
+    > | null
     try {
       authStatus = await window.electronAPI.getAuthStatus()
     } catch (cause) {
@@ -228,6 +253,7 @@ export default function App() {
 
   const handleWebSignOut = () => {
     void window.electronAPI.logout()
+    setAdminKeyRotated(false)
     setWebAuthError('')
     setPage('webLogin')
   }
@@ -240,6 +266,7 @@ export default function App() {
     return (
       <WebConsoleLogin
         initialError={webAuthError}
+        adminKeyRotated={adminKeyRotated}
         onAuthenticated={(status) => void handleWebAuthenticated(status)}
       />
     )

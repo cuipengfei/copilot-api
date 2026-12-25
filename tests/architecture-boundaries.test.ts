@@ -13,8 +13,12 @@ import bumpConfig, {
 const REPO_ROOT = resolve(import.meta.dir, "..")
 const SRC_ROOT = join(REPO_ROOT, "src")
 const TESTS_ROOT = join(REPO_ROOT, "tests")
+const CLUSTER_ROOT = join(REPO_ROOT, "packages/cluster/src")
+const CLUSTER_TESTS_ROOT = join(REPO_ROOT, "packages/cluster/tests")
 const CORE_ROOT = join(REPO_ROOT, "packages/core/src")
+const CORE_TESTS_ROOT = join(REPO_ROOT, "packages/core/tests")
 const RUNTIME_ROOT = join(REPO_ROOT, "packages/runtime/src")
+const RUNTIME_TESTS_ROOT = join(REPO_ROOT, "packages/runtime/tests")
 const DESKTOP_SRC_ROOT = join(REPO_ROOT, "desktop/src")
 const DESKTOP_SHARED_ROOT = join(REPO_ROOT, "desktop/shared")
 const DESKTOP_ELECTRON_ROOT = join(REPO_ROOT, "desktop/electron")
@@ -178,6 +182,8 @@ function findCoreImportViolations(
       isBuiltin(specifier)
       || specifier.startsWith("node:")
       || specifier.startsWith("~/")
+      || specifier === "@copilot-api/cluster"
+      || specifier.startsWith("@copilot-api/cluster/")
       || specifier === "@copilot-api/runtime"
       || specifier.startsWith("@copilot-api/runtime/")
     ) {
@@ -201,6 +207,76 @@ describe("architecture boundaries", () => {
 
   test("src has no circular dependencies", () => {
     expect(findStronglyConnectedComponents(srcGraph)).toEqual([])
+  })
+
+  test("services never import HTTP routes", () => {
+    const violations: Array<string> = []
+    for (const [from, deps] of srcGraph) {
+      if (!from.startsWith("src/services/")) continue
+      for (const to of deps) {
+        if (to.startsWith("src/routes/")) violations.push(`${from} -> ${to}`)
+      }
+    }
+    expect(violations).toEqual([])
+  })
+
+  test("execution stays independent of Hono and other routes cannot call the Messages handler", () => {
+    const violations: Array<string> = []
+    for (const [from, deps] of srcGraph) {
+      if (from.startsWith("src/services/execution/")) {
+        const content = readFileSync(join(REPO_ROOT, from), "utf8")
+        for (const specifier of extractImportSpecifiers(content)) {
+          if (specifier === "hono" || specifier.startsWith("hono/")) {
+            violations.push(`${from} -> ${specifier}`)
+          }
+        }
+      }
+      if (
+        !from.startsWith("src/routes/messages/")
+        && deps.has("src/routes/messages/handler.ts")
+      ) {
+        violations.push(`${from} -> src/routes/messages/handler.ts`)
+      }
+    }
+    expect(violations).toEqual([])
+  })
+
+  test("protocols only import conversion helpers, contracts and constants", () => {
+    const helpers = new Set([
+      "src/lib/catalog/provider-model.ts",
+      "src/lib/cli/tool-search.ts",
+      "src/lib/http/protocol-errors.ts",
+    ])
+    const violations: Array<string> = []
+    for (const [from, deps] of srcGraph) {
+      if (!from.startsWith("src/protocols/")) continue
+      for (const to of deps) {
+        if (
+          !to.startsWith("src/protocols/")
+          && !to.startsWith("src/lib/types/")
+          && !helpers.has(to)
+        ) {
+          violations.push(`${from} -> ${to}`)
+        }
+      }
+      for (const specifier of extractImportSpecifiers(
+        readFileSync(join(REPO_ROOT, from), "utf8"),
+      )) {
+        if (
+          specifier.startsWith(".")
+          || specifier.startsWith("~/")
+          || specifier.startsWith("@copilot-api/core/types/")
+          || [
+            "@copilot-api/runtime/http/compact",
+            "node:crypto",
+            "consola",
+          ].includes(specifier)
+        )
+          continue
+        violations.push(`${from} -> ${specifier}`)
+      }
+    }
+    expect(violations).toEqual([])
   })
 
   test("src/lib/types only imports internal modules from src/lib/types", () => {
@@ -289,6 +365,30 @@ describe("architecture boundaries", () => {
     ])
   })
 
+  test("cluster adapters depend on shared contracts, not on their hosts", () => {
+    expect(
+      findStronglyConnectedComponents(buildImportGraph(CLUSTER_ROOT)),
+    ).toEqual([])
+    const violations: Array<string> = []
+    for (const path of collectTsFiles(CLUSTER_ROOT)) {
+      for (const specifier of extractImportSpecifiers(
+        readFileSync(path, "utf8"),
+      )) {
+        if (
+          specifier.startsWith("~/")
+          || specifier === "@copilot-api/runtime"
+          || specifier.startsWith("@copilot-api/runtime/")
+          || (specifier.startsWith(".")
+            && !toRepoRelative(resolve(dirname(path), specifier)).startsWith(
+              "packages/cluster/src/",
+            ))
+        )
+          violations.push(`${toRepoRelative(path)} -> ${specifier}`)
+      }
+    }
+    expect(violations).toEqual([])
+  })
+
   test("packages/runtime has no circular dependencies", () => {
     expect(findStronglyConnectedComponents(runtimeGraph)).toEqual([])
   })
@@ -342,7 +442,35 @@ describe("architecture boundaries", () => {
     expect(violations).toEqual([])
   })
 
-  test("desktop renderer and desktop/shared never import @copilot-api/runtime", () => {
+  test("desktop electron and desktop/shared never import from desktop/src, and desktop/shared never imports desktop/electron", () => {
+    const violations: Array<string> = []
+    for (const rootDir of [DESKTOP_ELECTRON_ROOT, DESKTOP_SHARED_ROOT]) {
+      for (const filePath of collectTsFiles(rootDir)) {
+        const from = toRepoRelative(filePath)
+        const content = readFileSync(filePath, "utf8")
+        for (const specifier of extractImportSpecifiers(content)) {
+          if (specifier.startsWith(".")) {
+            const target = toRepoRelative(resolve(dirname(filePath), specifier))
+            if (
+              target.startsWith("desktop/src/")
+              || (rootDir === DESKTOP_SHARED_ROOT
+                && target.startsWith("desktop/electron/"))
+            ) {
+              violations.push(`${from} -> ${specifier}`)
+            }
+          }
+        }
+      }
+    }
+    expect(violations).toEqual([])
+
+    const desktopNodeTsconfig = JSON.parse(
+      readFileSync(join(REPO_ROOT, "desktop/tsconfig.node.json"), "utf8"),
+    ) as { include?: Array<string> }
+    expect(desktopNodeTsconfig.include ?? []).not.toContain("src/**/*")
+  })
+
+  test("desktop renderer and desktop/shared never import runtime or cluster adapters", () => {
     const violations: Array<string> = []
     for (const rootDir of [DESKTOP_SRC_ROOT, DESKTOP_SHARED_ROOT]) {
       for (const filePath of collectTsFiles(rootDir)) {
@@ -350,7 +478,9 @@ describe("architecture boundaries", () => {
         const content = readFileSync(filePath, "utf8")
         for (const specifier of extractImportSpecifiers(content)) {
           if (
-            specifier === "@copilot-api/runtime"
+            specifier === "@copilot-api/cluster"
+            || specifier.startsWith("@copilot-api/cluster/")
+            || specifier === "@copilot-api/runtime"
             || specifier.startsWith("@copilot-api/runtime/")
           ) {
             violations.push(`${from} -> ${specifier}`)
@@ -389,29 +519,106 @@ describe("architecture boundaries", () => {
     expect(violations).toEqual([])
   })
 
-  test("root and desktop packages stay version-aligned and share unified tooling pins", () => {
+  test("workspace package exports are all consumed inside the monorepo", () => {
+    const importedSpecifiers = new Set<string>()
+    for (const rootDir of [
+      SRC_ROOT,
+      TESTS_ROOT,
+      CLUSTER_ROOT,
+      CLUSTER_TESTS_ROOT,
+      CORE_ROOT,
+      CORE_TESTS_ROOT,
+      RUNTIME_ROOT,
+      RUNTIME_TESTS_ROOT,
+      DESKTOP_SRC_ROOT,
+      DESKTOP_SHARED_ROOT,
+      DESKTOP_ELECTRON_ROOT,
+      DESKTOP_TESTS_ROOT,
+    ]) {
+      for (const filePath of collectTsFiles(rootDir)) {
+        for (const specifier of extractImportSpecifiers(
+          readFileSync(filePath, "utf8"),
+        )) {
+          importedSpecifiers.add(specifier)
+        }
+      }
+    }
+
+    const unusedExports: Array<string> = []
+    const packages = [
+      ["packages/cluster/package.json", "@copilot-api/cluster"],
+      ["packages/core/package.json", "@copilot-api/core"],
+      ["packages/runtime/package.json", "@copilot-api/runtime"],
+    ] as const
+    for (const [packagePath, packageName] of packages) {
+      const packageJson = JSON.parse(
+        readFileSync(join(REPO_ROOT, packagePath), "utf8"),
+      ) as { exports?: Record<string, string> }
+      for (const subpath of Object.keys(packageJson.exports ?? {})) {
+        const specifier = `${packageName}/${subpath.replace(/^\.\//, "")}`
+        if (!importedSpecifiers.has(specifier)) {
+          unusedExports.push(`${packageName}: ${subpath}`)
+        }
+      }
+    }
+    expect(unusedExports).toEqual([])
+  })
+
+  test("root and desktop packages stay version-aligned and share unified dependency pins", () => {
     const readPackageJson = (relPath: string) =>
       JSON.parse(readFileSync(join(REPO_ROOT, relPath), "utf8")) as {
         version?: string
         private?: boolean
+        dependencies?: Record<string, string>
         devDependencies?: Record<string, string>
       }
 
     const rootPkg = readPackageJson("package.json")
     const desktopPkg = readPackageJson("desktop/package.json")
+    const clusterPkg = readPackageJson("packages/cluster/package.json")
     const corePkg = readPackageJson("packages/core/package.json")
     const runtimePkg = readPackageJson("packages/runtime/package.json")
 
     expect(rootPkg.version).toBeTruthy()
     expect(desktopPkg.version).toBe(rootPkg.version)
+    expect(clusterPkg.private).toBe(true)
     expect(corePkg.private).toBe(true)
     expect(runtimePkg.private).toBe(true)
-    expect(rootPkg.devDependencies?.prettier).toBe(
-      desktopPkg.devDependencies?.prettier,
-    )
-    expect(rootPkg.devDependencies?.["@types/bun"]).toBe(
-      desktopPkg.devDependencies?.["@types/bun"],
-    )
+
+    const packages = [
+      ["package.json", rootPkg],
+      ["packages/cluster/package.json", clusterPkg],
+      ["packages/core/package.json", corePkg],
+      ["packages/runtime/package.json", runtimePkg],
+      ["desktop/package.json", desktopPkg],
+    ] as const
+    const seenVersions = new Map<string, Map<string, Array<string>>>()
+
+    for (const [pkgPath, pkg] of packages) {
+      for (const field of ["dependencies", "devDependencies"] as const) {
+        for (const [dep, version] of Object.entries(pkg[field] ?? {})) {
+          let versions = seenVersions.get(dep)
+          if (!versions) {
+            versions = new Map()
+            seenVersions.set(dep, versions)
+          }
+          const holders = versions.get(version) ?? []
+          holders.push(`${pkgPath}:${field}`)
+          versions.set(version, holders)
+        }
+      }
+    }
+
+    const mismatches: Array<string> = []
+    for (const [dep, versions] of seenVersions) {
+      if (versions.size > 1) {
+        const detail = [...versions.entries()]
+          .map(([ver, holders]) => `${ver} (${holders.join(", ")})`)
+          .join(" vs ")
+        mismatches.push(`${dep}: ${detail}`)
+      }
+    }
+    expect(mismatches).toEqual([])
   })
 
   test("bump.config targets root and desktop package.json and adds bun.lock to updatedFiles", () => {

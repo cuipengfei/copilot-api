@@ -1,7 +1,7 @@
-import { Hono } from "hono"
+import { Hono, type Context } from "hono"
 
 import { resolveMappedModel } from "@copilot-api/runtime/config"
-import { forwardError } from "~/lib/http/error"
+import { forwardError, HTTPError } from "~/lib/http/error"
 import { setPluginRequestModel } from "~/lib/http/request-events"
 import {
   getAttachedResponseHeaders,
@@ -11,24 +11,47 @@ import {
   createCopilotTokenUsageRecorder,
   normalizeResponsesUsage,
 } from "~/lib/token-usage"
+import { validateDecisionsRequest } from "~/protocols/decisions/systemone"
 import {
   createDecisions,
-  type DecisionsRequest,
+  normalizeCopilotDecisionModelId,
 } from "~/services/copilot/create-decisions"
 
 export const decisionRoutes = new Hono()
 
+async function readDecisionBody(c: Context): Promise<unknown> {
+  try {
+    return await c.req.json<unknown>()
+  } catch {
+    const message = "Request body must be valid JSON."
+    throw new HTTPError(
+      message,
+      Response.json(
+        {
+          error: {
+            message,
+            type: "invalid_request_error",
+            code: "invalid_json",
+          },
+        },
+        { status: 400 },
+      ),
+      { local: true },
+    )
+  }
+}
+
 decisionRoutes.post("/", async (c) => {
   try {
-    const payload = await c.req.json<DecisionsRequest>()
+    const payload = validateDecisionsRequest(await readDecisionBody(c))
     setPluginRequestModel(payload.model)
     payload.model = resolveMappedModel(payload.model)
+    const response = await createDecisions(payload, c.req.raw.signal)
 
-    const response = await createDecisions(payload)
     if (response.usage) {
       const recordUsage = createCopilotTokenUsageRecorder({
         endpoint: "decisions",
-        model: payload.model,
+        model: normalizeCopilotDecisionModelId(payload.model),
       })
       recordUsage(normalizeResponsesUsage(response.usage))
     }
@@ -38,6 +61,13 @@ decisionRoutes.post("/", async (c) => {
       getAttachedResponseHeaders(response),
     )
   } catch (error) {
+    if (
+      error instanceof HTTPError
+      && error.isLocalGatewayError
+      && error.response.status < 500
+    ) {
+      return error.response
+    }
     return await forwardError(c, error)
   }
 })

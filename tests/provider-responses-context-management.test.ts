@@ -5,9 +5,10 @@ import type { ReadableStreamDefaultReader as WebStreamReader } from "node:stream
 import type { ResolvedProviderConfig } from "@copilot-api/runtime/config"
 import { installModelsDevCatalog } from "@copilot-api/runtime/catalog/models-dev-cache"
 import { state } from "@copilot-api/runtime/state"
+import { traceIdMiddleware } from "~/lib/http/trace"
 import type { ResponsesPayload, ResponsesResult } from "~/lib/types/responses"
-import { encodeMessagesCompaction } from "~/routes/responses/messages-translation"
-import { COMPACTION_REPLAY_PROMPT } from "~/routes/responses/messages-translation/constants"
+import { encodeMessagesCompaction } from "~/protocols/messages-responses/messages-adapter"
+import { COMPACTION_REPLAY_PROMPT } from "~/protocols/messages-responses/messages-adapter/constants"
 import { codexResponsesDependencies } from "~/services/codex/create-responses"
 
 import { modelsDevCatalogFixture } from "@copilot-api/runtime/testing/models-dev-catalog"
@@ -29,8 +30,10 @@ const { responsesHandlerDependencies } =
   await import("~/routes/responses/handler")
 const { responsesMessagesDependencies } =
   await import("~/routes/responses/messages-handler")
-const { responsesUtilsDependencies } = await import("~/routes/responses/utils")
-const { taskTitleDependencies } = await import("~/routes/responses/task-title")
+const { responsesUtilsDependencies } =
+  await import("~/services/execution/responses/utils")
+const { taskTitleDependencies } =
+  await import("~/services/execution/responses/task-title")
 
 const defaultProviderMessagesHandlerDependencies = {
   ...providerMessagesHandlerDependencies,
@@ -74,6 +77,7 @@ const fetchMock = mock(defaultFetchImplementation)
 
 const createApp = () => {
   const app = new Hono()
+  app.use(traceIdMiddleware)
   app.route("/v1/responses", responsesRoutes)
   app.route("/:provider/v1/responses", providerResponsesRoutes)
   return app
@@ -597,7 +601,7 @@ describe("Codex task title model routing on provider Responses", () => {
 
   test("uses the configured small model as the public model for Messages fallback", async () => {
     providerConfig = { ...providerConfig!, type: "anthropic" }
-    responsesMessagesDependencies.handleCompletionPayload = mock(() =>
+    responsesMessagesDependencies.executeMessagesTarget = mock(() =>
       Promise.resolve(
         Response.json({
           content: [{ type: "text", text: "Title" }],
@@ -844,6 +848,20 @@ describe("provider Responses context management", () => {
     expect((init as RequestInit).signal).toBeInstanceOf(AbortSignal)
   })
 
+  test("preserves the trace on provider configuration errors", async () => {
+    providerConfig = null
+    const response = await createApp().request("/missing/v1/responses", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-trace-id": "missing-trace",
+      },
+      body: JSON.stringify({ input: "hello", model: "gpt-test" }),
+    })
+    expect(response.status).toBe(400)
+    expect(response.headers.get("x-trace-id")).toBe("missing-trace")
+  })
+
   test("forwards safe Codex HTTP response headers", async () => {
     const originalCodexAccessToken = state.codexAccessToken
     const originalCodexAccountId = state.codexAccountId
@@ -867,6 +885,7 @@ describe("provider Responses context management", () => {
         "transfer-encoding": "chunked",
         "x-codex-turn-state": "turn-state-http-123",
         "x-request-id": "request-http-123",
+        "x-trace-id": "upstream-trace",
       })
       headers.append("set-cookie", "session=a; Path=/")
       headers.append("set-cookie", "affinity=b; Path=/")
@@ -880,11 +899,15 @@ describe("provider Responses context management", () => {
     try {
       const response = await createApp().request("/codex/v1/responses", {
         body: JSON.stringify({ input: "hello", model: "gpt-test" }),
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          "x-trace-id": "gateway-trace",
+        },
         method: "POST",
       })
 
       expect(response.status).toBe(200)
+      expect(response.headers.get("x-trace-id")).toBe("gateway-trace")
       expect(response.headers.get("x-codex-turn-state")).toBe(
         "turn-state-http-123",
       )

@@ -31,7 +31,7 @@ import {
   setStoredAdminKey,
   verifyAdminKey,
 } from '../src/lib/web-api'
-import type { ServerLogRecord } from '../src/types/ipc'
+import type { ServerLogRecord } from '../shared/types/ipc'
 
 let cleanupDom: () => Promise<void>
 const originalFetch = globalThis.fetch
@@ -305,6 +305,15 @@ describe('runtime-mode and web-api bridge', () => {
         ) {
           return jsonResponse({ configPath: 'config.json', providers: [] })
         }
+        if (
+          url
+          === '/admin/api-keys/options?limit=20&name=QA+%26+release&activeOnly=true&after=k1'
+        )
+          return jsonResponse({ items: [{ id: 'k2' }], hasMore: false })
+        if (url.startsWith('/admin/api-keys/page?'))
+          return jsonResponse({ items: [], total: 0, usedCurrencies: [] })
+        if (url === '/admin/api-keys/item/k1')
+          return jsonResponse({ id: 'k1', key: 'sk-1' })
         if (url === '/admin/api-keys') return jsonResponse([])
         if (url === '/admin/api-keys/k1') return jsonResponse([])
         if (url === '/admin/api-keys/usage') return jsonResponse([])
@@ -314,7 +323,7 @@ describe('runtime-mode and web-api bridge', () => {
         if (url === '/admin/config/model-mappings') {
           return jsonResponse({ configPath: 'config.json', modelMappings: {} })
         }
-        if (url === '/admin/config/document') {
+        if (url === '/admin/config/editor') {
           return jsonResponse({
             configPath: 'config.json',
             content: '{}\n',
@@ -456,6 +465,10 @@ describe('runtime-mode and web-api bridge', () => {
     } as unknown as Awaited<ReturnType<typeof api.fetchSubscriptionUsage>>)
     expect(await api.fetchSubscriptionUsage('xai')).toBeNull()
 
+    await api.fetchRequestTraces({ traceId: 'example', apiKeyId: 'k1' })
+    expect(calls.at(-1)?.url).toBe(
+      '/admin/token-usage/traces?api_key_id=k1&period=today&page=1&trace_id=example',
+    )
     await api.fetchTokenUsage('today', 'k1')
     await api.fetchTokenUsageDaily('last_7_days', 'k1')
     await api.fetchTokenUsageEvents('this_month', 2, 10, 'k1')
@@ -515,7 +528,37 @@ describe('runtime-mode and web-api bridge', () => {
       providers: [],
     })
 
+    expect(
+      await api.getManagedApiKeyOptions({
+        limit: 20,
+        name: 'QA & release',
+        activeOnly: true,
+        after: 'k1',
+      }),
+    ).toEqual({ items: [{ id: 'k2' }], hasMore: false })
     await api.getManagedApiKeys()
+    expect(
+      await api.getManagedApiKeyPage({
+        page: 2,
+        pageSize: 20,
+        name: 'QA & release',
+      }),
+    ).toEqual({ items: [], total: 0, usedCurrencies: [] })
+    expect(await api.getManagedApiKey('k1')).toEqual({ id: 'k1', key: 'sk-1' })
+    expect(await api.getApiKeyQuotaUsage(['k1'])).toEqual([])
+    expect(
+      calls.some(
+        ({ url, method }) =>
+          url === '/admin/api-keys/page?page=2&pageSize=20&name=QA+%26+release'
+          && method === 'GET',
+      ),
+    ).toBe(true)
+    expect(
+      calls.some(
+        ({ url, method }) =>
+          url === '/admin/api-keys/usage' && method === 'POST',
+      ),
+    ).toBe(true)
     await api.saveManagedApiKey({ id: 'k1', key: 'sk-1' })
     await api.removeManagedApiKey('k1')
     expect(await api.getApiKeyQuotaUsage()).toEqual([])

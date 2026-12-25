@@ -681,8 +681,6 @@ describe("auxiliary pathname and hidden bindings", () => {
     ])
     const expectedNonAuxiliary = [
       "/",
-      "/usage-viewer",
-      "/usage-viewer/",
       "/:telemetry{v1beta:.+}",
       "/chat/completions",
       "/v1/chat/completions",

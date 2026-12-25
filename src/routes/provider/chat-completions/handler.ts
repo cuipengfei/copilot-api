@@ -1,3 +1,4 @@
+import { planProviderAttempt } from "~/services/routing/plan"
 import type { Context } from "hono"
 
 import { streamSSE, type SSEStreamingApi } from "hono/streaming"
@@ -76,20 +77,6 @@ interface ProviderChatStreamContext extends ProviderChatUsageState {
   failureDrainTimedOut: boolean
 }
 
-const resolveOpenAICompatibleChatProvider = async (
-  provider: string,
-  model: string,
-): Promise<ResolvedProviderConfig | null> => {
-  const configuredProvider = await resolveProviderConfig(provider)
-  if (!configuredProvider) return null
-
-  const providerConfig = resolveProviderConfigForModel(
-    configuredProvider,
-    model,
-  )
-  return providerConfig.type === "openai-compatible" ? providerConfig : null
-}
-
 const isProviderStreamingResponse = (
   streamRequested: boolean,
   response: Response,
@@ -152,11 +139,15 @@ export async function handleProviderChatCompletionsForProvider(
 ): Promise<Response> {
   const { payload, provider } = options
   setRequestUpstreamQuotaTarget(payload.model)
-  const providerConfig = await resolveOpenAICompatibleChatProvider(
-    provider,
-    payload.model,
-  )
-  if (!providerConfig) {
+  const configuredProvider = await resolveProviderConfig(provider)
+  const providerConfig =
+    configuredProvider
+    && resolveProviderConfigForModel(configuredProvider, payload.model)
+  if (
+    !providerConfig
+    || planProviderAttempt("chat", providerConfig.type, payload.model).kind
+      !== "native"
+  ) {
     return c.json(
       {
         error: {

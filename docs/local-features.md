@@ -47,7 +47,7 @@
 - [responses-local-http.test.ts](../tests/responses-local-http.test.ts)：默认 handler 与 service 使用本地真实 HTTP 验证 JSON/SSE、413、发送前取消，以及发送后取消的上游终止、失败终态与用量处理。
 - [upstream-http-lifecycle.test.ts](../tests/upstream-http-lifecycle.test.ts)：覆盖等待 headers 和读取响应体时的客户端与 init 取消、原取消原因传播、监听器与计时器清理、独立生命周期，以及既有超时和周期输出；通过真实本地 Bun.serve 上游观察取消。
 - Responses 本地 HTTP 验证通过 `traceIdMiddleware` 建立请求上下文，检查根 Session 在上游请求头、413 重试和用量记录中的一致性；会话优先级测试使用具备 Responses 能力的模型。
-- 用量页面的模型与 Session 明细同时保留 `Copilot AIU Cost` 和通用 `Total Cost`；只有 AIU 的历史记录继续显示 AIU 费用，名称与费用提示内容经过 HTML 转义。
+- 共享 Web Console 入口为 `/console/usage`，复用桌面端的用量与 Copilot AIU 面板；模型与 Session 明细以及历史记录的 AIU 费用继续与通用费用一起显示，名称与费用提示以文本渲染，不作为 HTML 解析。
 - [auto-session-chains.test.ts](../tests/auto-session-chains.test.ts)：三个公开 service 的折扣会话注入链路。
 - [auto-session-retry.test.ts](../tests/auto-session-retry.test.ts)：Fusion→Auto→原价每链最多三次业务发送、刷新失败不阻断原价、`belong` 交回兼容路径，以及 413 重新进入的独立计数。
 - [auto-session-discovery.test.ts](../tests/auto-session-discovery.test.ts)、[auto-session.test.ts](../tests/auto-session.test.ts)：双来源启动探测、升级、退避分类、逐候选到期刷新、凭据轮换、预算与冷却。
@@ -144,7 +144,7 @@
 
 **本地实现**：[chat-handler.ts](../src/routes/responses/chat-handler.ts)、[responses-from-chat.ts](../src/routes/responses/responses-from-chat.ts)。
 
-**必要的上游接入**：[Responses handler](../src/routes/responses/handler.ts) 调用 [local-behavior.ts](../src/routes/responses/local-behavior.ts) 判定 Chat fallback。原有 Messages fallback、参数预处理、stream ID、终态处理和取消清理继续保留在入口。
+**必要的上游接入**：[Responses execute](../src/services/execution/responses/execute.ts) 与 [HTTP binding](../src/routes/responses/http-execution.ts) 调用 [local-behavior.ts](../src/services/execution/responses/local-behavior.ts) 判定 Chat fallback。原有 Messages fallback、参数预处理、stream ID、终态处理和取消清理继续保留在执行链路中。
 
 **验证入口**：
 
@@ -312,9 +312,9 @@ Messages 的 Chat fallback 在第一次添加标记前使用相同的 metadata �
 
 流式错误先结束已经打开的内容块，再返回错误事件；正常终态继续传递 `copilot_usage` 与配额快照。换取 Copilot token 支持调用方取消，默认超时为 15 秒，完整保留 token 响应中的账号、组织及 endpoint 元数据。
 
-用量数据库读写由后台 Worker 执行，保留 Copilot AIU 的输入、输出、缓存读取、缓存写入四项成本及按上游请求 ID 去重。摘要、每日、模型与会话分组、事件列表均保留这些成本。创建用量记录器时捕获 API Key、trace 与 session，流式延迟回调继续归属原请求的密钥和会话。网关关停先等待请求收尾，再清理用量数据库。
+用量数据库读写由后台 Worker 执行，保留 Copilot AIU 的输入、输出、缓存读取、缓存写入四项成本及按上游请求 ID 去重。摘要、每日、模型与会话分组、事件列表均保留这些成本。创建用量记录器时捕获 API Key、trace 与 session，流式延迟回调继续归属原请求的密钥和会话。网关关停先等待请求收尾，再清理用量数据库。`/console/usage` 和桌面应用复用共享用量与 AIU 面板，展示已记录的用量和费用数据。
 
-**源码与接入**：[Copilot Responses](../src/services/copilot/create-responses.ts)、[请求翻译](../src/routes/messages/responses-translation/request.ts)、[流式终态](../src/routes/messages/responses-stream-translation/terminal.ts)、[token exchange](../src/services/github/get-copilot-token.ts)、[用量记录](../src/lib/token-usage/index.ts)、[Worker 存储](../src/lib/token-usage/store.ts)、[数据库升级](../src/lib/token-usage/db.ts) 与 [用量查询](../src/lib/token-usage/queries.ts)。
+**源码与接入**：[Copilot Responses](../src/services/copilot/create-responses.ts)、[请求翻译](../src/routes/messages/responses-translation/request.ts)、[流式终态](../src/routes/messages/responses-stream-translation/terminal.ts)、[token exchange](../src/services/github/get-copilot-token.ts)、[用量记录](../src/lib/token-usage/index.ts)、[Worker 存储](../src/lib/token-usage/store.ts)、[数据库升级](../src/lib/token-usage/db.ts)、[用量查询](../src/lib/token-usage/queries.ts) 与 [共享只读用量页](../desktop/src/pages/UsageConsole.tsx)。
 
-**验证入口**：[create-responses.test.ts](../tests/create-responses.test.ts)、[responses-messages-compaction-replay.test.ts](../tests/responses-messages-compaction-replay.test.ts)、[messages-api-flows.test.ts](../tests/messages-api-flows.test.ts)、[token-usage.test.ts](../tests/token-usage.test.ts)、[token-usage-modules.test.ts](../tests/token-usage-modules.test.ts)、[start-shutdown.test.ts](../tests/start-shutdown.test.ts) 与 [usage-viewer.test.ts](../tests/usage-viewer.test.ts)。
+**验证入口**：[create-responses.test.ts](../tests/create-responses.test.ts)、[responses-messages-compaction-replay.test.ts](../tests/responses-messages-compaction-replay.test.ts)、[messages-api-flows.test.ts](../tests/messages-api-flows.test.ts)、[token-usage.test.ts](../tests/token-usage.test.ts)、[token-usage-modules.test.ts](../tests/token-usage-modules.test.ts)、[start-shutdown.test.ts](../tests/start-shutdown.test.ts) 与 [web-console-ui.test.ts](../desktop/tests/web-console-ui.test.ts)（覆盖共享 `/console/usage` UI）。
 

@@ -20,7 +20,7 @@ import type {
   AnthropicInputMessage,
   AnthropicMessagesPayload,
 } from "~/lib/types/anthropic"
-import type { CompletionPayloadOptions } from "~/routes/messages/handler"
+import type { CompletionPayloadOptions } from "~/services/execution/messages"
 import {
   captureSafeguardsContext,
   evaluateSafeguards,
@@ -680,9 +680,8 @@ test.each([
   })
   expect(reviewRequest.mock.calls[0]?.[2]).toMatchObject({
     forwardStructuredOutput: true,
-    skipClaudeAutoModel: true,
   })
-  expect(reviewRequest.mock.calls[0]?.[2]?.skipModelMapping).toBeFalsy()
+  expect(reviewRequest.mock.calls[0]?.[2]?.requestId).toBeString()
 })
 
 function expectedReviewHistory(review: AnthropicMessagesPayload) {

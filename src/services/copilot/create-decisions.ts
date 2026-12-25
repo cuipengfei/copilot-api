@@ -1,51 +1,115 @@
+import { getUpstreamTransportConfig } from "@copilot-api/runtime/config"
+import { logCopilotRateLimits } from "@copilot-api/runtime/providers/copilot-rate-limit"
 import {
-  copilotBaseUrl,
-  copilotHeaders,
-} from "@copilot-api/runtime/providers/api-config"
+  assertGitHubCopilotEnabled,
+  GITHUB_COPILOT_PROVIDER,
+} from "@copilot-api/runtime/providers/github-copilot-provider"
+import { resolveCopilotDecisionRoute } from "~/lib/catalog/decision-models"
+import { parseProviderModelAlias } from "~/lib/catalog/provider-model"
 import { HTTPError } from "~/lib/http/error"
+import { prepareUpstreamAttempt } from "~/lib/http/request-context"
+import { setRequestUpstreamQuotaTarget } from "~/lib/providers/upstream-quota-cooldown"
 import { attachResponseHeaders } from "~/lib/response-headers"
-import { state } from "@copilot-api/runtime/state"
+import type { DecisionsRequest, DecisionsResponse } from "~/lib/types/decisions"
+import { createUpstreamProtocolError } from "~/lib/http/protocol-errors"
+import {
+  hasDecisionInputImages,
+  translateDecisionsToSystemOneRequest,
+  translateSystemOneToDecisionsResponse,
+} from "~/protocols/decisions/systemone"
+import {
+  createCopilotAgentHostHeaders,
+  resolveCopilotAgentHostUrl,
+} from "~/services/copilot/agent-host"
+import {
+  observeCopilotHttpQuota,
+  resolveCopilotRequestRuntime,
+} from "~/services/copilot/runtime"
+import { fetchUpstreamWithLifecycle } from "~/services/upstream-http"
 
-export interface DecisionsRequest {
-  model: string
-  input: unknown
-  questions: Array<unknown>
-  [key: string]: unknown
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
-export interface DecisionsUsage {
-  input_tokens?: number
-  input_tokens_details?: {
-    cached_tokens?: number
-    cache_write_tokens?: number
+export function normalizeCopilotDecisionModelId(model: string): string {
+  const trimmed = model.trim()
+  const alias = parseProviderModelAlias(trimmed)
+  if (alias?.provider === GITHUB_COPILOT_PROVIDER) {
+    return alias.model
   }
-  output_tokens?: number
-  output_tokens_details?: {
-    reasoning_tokens?: number
-  }
-  total_tokens?: number
+  return trimmed
 }
 
-export interface DecisionsResponse {
-  answers: Array<unknown>
-  model: string
-  usage?: DecisionsUsage
-  [key: string]: unknown
-}
-
-export const createDecisions = async (
+export async function createDecisions(
   payload: DecisionsRequest,
-): Promise<DecisionsResponse> => {
-  if (!state.copilotToken) throw new Error("Copilot token not found")
+  signal?: AbortSignal,
+): Promise<DecisionsResponse> {
+  assertGitHubCopilotEnabled()
 
-  const response = await fetch(`${copilotBaseUrl(state)}/v1/decisions`, {
-    method: "POST",
-    headers: copilotHeaders(state),
-    body: JSON.stringify(payload),
-  })
+  const modelId = normalizeCopilotDecisionModelId(payload.model)
+  setRequestUpstreamQuotaTarget(modelId)
 
-  if (!response.ok) throw new HTTPError("Failed to create decisions", response)
+  const runtime = await resolveCopilotRequestRuntime(signal)
+  const target = resolveCopilotDecisionRoute(modelId, runtime.models?.data)
+  prepareUpstreamAttempt(target.modelId, undefined, "decisions")
 
-  const result = (await response.json()) as DecisionsResponse
+  const isSystemOne = target.protocol === "systemone"
+  const upstreamBody =
+    isSystemOne ?
+      translateDecisionsToSystemOneRequest(payload, target.modelId)
+    : { ...payload, model: target.modelId }
+  const vision = !isSystemOne && hasDecisionInputImages(payload.input)
+
+  const headers = await createCopilotAgentHostHeaders(runtime, { vision })
+  const upstreamUrl = resolveCopilotAgentHostUrl(target.upstreamPath, runtime)
+
+  const transportConfig = getUpstreamTransportConfig()
+  const response = await fetchUpstreamWithLifecycle(
+    upstreamUrl,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify(upstreamBody),
+      signal,
+    },
+    {
+      clientSignal: signal,
+      headersTimeoutMs: transportConfig.headersTimeoutMs,
+      streamInactivityTimeoutMs: transportConfig.streamInactivityTimeoutMs,
+    },
+  )
+
+  logCopilotRateLimits(response.headers)
+
+  if (!response.ok) {
+    await observeCopilotHttpQuota(response, target.modelId)
+    throw new HTTPError("Failed to create decisions", response)
+  }
+
+  let upstreamJson: unknown
+  try {
+    upstreamJson = await response.json()
+  } catch {
+    throw createUpstreamProtocolError(
+      "Invalid upstream response: expected JSON body.",
+    )
+  }
+
+  if (isSystemOne) {
+    const result = translateSystemOneToDecisionsResponse(
+      upstreamJson,
+      payload,
+      target.modelId,
+    )
+    return attachResponseHeaders(result, response.headers)
+  }
+
+  if (!isRecord(upstreamJson) || !Array.isArray(upstreamJson.answers)) {
+    throw createUpstreamProtocolError(
+      "Invalid Decisions response: expected a JSON object with an 'answers' array.",
+    )
+  }
+
+  const result = upstreamJson as unknown as DecisionsResponse
   return attachResponseHeaders(result, response.headers)
 }

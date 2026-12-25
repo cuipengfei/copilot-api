@@ -18,20 +18,24 @@ GitHub Copilot API 反向代理，基于 **Hono**，对外暴露 OpenAI / Anthro
 
 ```bash
 bun run dev            # 开发服务器（watch，启用 system CA）
+bun run start          # 生产 API 入口（启用 system CA）
 bun run build          # 构建（tsdown + web 控制台）
 bun run build:desktop  # 构建 desktop server bundle
 bun run build:web      # 构建 web 控制台静态产物
+bun run build:website  # 构建网站
 bun run start:web      # 构建 web 控制台并启动生产服务
 bun run test           # 隔离环境测试（临时应用目录、内存 SQLite、--isolate）
 bun run test tests/foo.test.ts  # 隔离环境中的单文件测试
-bun run test:changed   # 隔离环境中运行受未提交改动影响的测试；packages/ 有改动时运行全量
-bun run test:full      # 隔离环境中运行全量测试（tests、desktop/tests、plugin）
+bun run test:packages  # 三个共享 workspace 包的隔离测试
+bun run --cwd packages/cluster test  # 单个共享包的隔离测试
+bun run test:changed   # 隔离环境中运行受未提交改动影响的测试；workspace 导入和 website 跨目录输入触发全量测试
+bun run test:full      # 隔离环境中运行全量测试（tests、packages/*/tests、desktop/tests、plugin、website/tests）
 bun run test:isolated-env <script.ts>  # 隔离环境运行验证脚本（内存 SQLite + 临时 HOME/缓存/应用目录/日志）
 bun run test:isolated-env test --isolate --coverage <test-files>  # 隔离环境中测量变更代码覆盖率
 bun run check:all      # 一键跑完下方全部必检项（含 desktop build、test:full 与 typecheck:all）
 bun run lint:all --fix # Lint 并修复
 bun run typecheck      # 类型检查
-bun run typecheck:all  # 网关与桌面端类型检查
+bun run typecheck:all  # 网关、workspace 包、桌面端与网站类型检查
 bun run --cwd desktop test  # 桌面端隔离测试
 bun run --cwd desktop build # 桌面端 Electron 构建
 ```
@@ -53,7 +57,7 @@ pre-commit hook 只跑 `lint-staged`（仅暂存文件的 lint）。安装项目
 
 1. `bun run lint:all --fix` — 先修复格式或 lint；若改动文件，继续后续所有检查
 2. `bun run build`（涉及桌面端或共享代码时一并运行 `bun run build:desktop`）
-3. `bun run test:full`（全量隔离测试，覆盖 `tests`、`desktop/tests`、`plugin`；不要只跑目标文件）
+3. `bun run test:full`（全量隔离测试，覆盖 `tests`、`packages/core/tests`、`packages/cluster/tests`、`packages/runtime/tests`、`desktop/tests`、`plugin`、`website/tests`；不要只跑目标文件）
 4. `bun run typecheck:all`
 5. `bun run lint:all` — 确认修复后零 lint 错误
 
@@ -61,8 +65,9 @@ pre-commit hook 只跑 `lint-staged`（仅暂存文件的 lint）。安装项目
 
 补充要求：
 
-- 测试文件以 `*.test.ts` 命名，放在 `tests/` 或 `desktop/tests/`，与受影响的包对应。
+- 测试文件以 `*.test.ts` 命名，放在 `tests/`、`packages/*/tests/`、`desktop/tests/` 或 `website/tests/`，与受影响的包对应。
 - 所有测试入口均须通过 `bun run test:isolated-env`（`bun run test` / `bun run test:changed` / `bun run test:full`）；`tests/setup.ts` 会拒绝缺少隔离环境的裸测试调用。
+- `test:isolated-env` 在启动测试前清除外部继承的生产 PostgreSQL、Redis、配置加密密钥和共享 OAuth 环境变量；`COPILOT_API_TEST_*` 服务设置仍可用，集成测试可在测试内显式设置对应的 `process.env.COPILOT_API_*` 值。
 - 运行测试时可将 stdout/stderr 重定向到临时日志文件；汇报测试时只给结果摘要、相关失败与变更代码覆盖率，不要把完整测试输出整段贴进对话。
 - 纯文档改动：核对引用的路径/命令并检查 diff 即可，无需运行应用测试。
 
@@ -106,13 +111,15 @@ pre-commit hook 只跑 `lint-staged`（仅暂存文件的 lint）。安装项目
 | `src/services/` | provider 集成（copilot、providers、telemetry） |
 | `src/routes/` | HTTP 路由（messages、chat-completions、responses、models、provider 等） |
 | `packages/core/` | 私有 `@copilot-api/core` workspace：浏览器安全的协议类型、配置验证与客户端预设 |
+| `packages/cluster/` | 私有 Node/Bun PostgreSQL 与 Redis 适配器，导入 core 契约 |
 | `packages/runtime/` | 私有 `@copilot-api/runtime` workspace：网关与 Electron main 共享的 config、auth/OAuth、catalog、storage、HTTP 与状态 |
 | `tests/` | 测试，文件名与对应源模块同名 |
 | `router/` | 多实例 sticky-router（调度、dashboard） |
-| `pages/` | 静态 web 资源（如 usage-viewer 页面） |
+| `desktop/src/` | Electron 与 Web Console 共享 UI，含只读 `/console/usage` 用量与 AIU 面板 |
 | `desktop/` | Electron 桌面 workspace，自带 ESLint/TypeScript 配置；由根 bun.lock 管理并使用 isolated linking |
 | `plugin/` | 插件脚本，**被根 ESLint 配置排除**（lint 不覆盖） |
 | `docs/` | 文档与截图 |
+| `website/` | Astro 网站与测试 |
 | `openspec/` | proposal / delta spec 工作流 |
 | `.vendor/` | 第三方 vendor（非主运行时逻辑） |
 
@@ -121,7 +128,9 @@ pre-commit hook 只跑 `lint-staged`（仅暂存文件的 lint）。安装项目
 - 所有流式翻译都必须保证 `stream.close()` 能在清理路径中执行，通常通过 `try/finally` 保证。
 - `finish_reason: "tool_calls"` 是中间态，不是终态；不要在这里清空工具调用累加器。
 - 使用 `~` 别名导入 `src/` 下模块。
-- 跨 workspace 通过 `@copilot-api/core/*` 或 `@copilot-api/runtime/*` 导入；共享包内部使用相对路径，不依赖网关的 `~` 别名。
+- 跨 workspace 通过 `@copilot-api/core/*`、`@copilot-api/cluster/*` 或 `@copilot-api/runtime/*` 导入；共享包内部使用相对路径，不依赖网关的 `~` 别名。
+- core 须保持浏览器安全，不依赖仅限 Node 的 runtime 或 cluster；cluster 不得依赖 runtime 或网关，后端由宿主选择。
+- 发行版仅在 `-native-cluster` Docker 镜像和显式构建的 `bun run build:native:cluster` 二进制中启用 cluster 共享后端；源码检出仍保留 cluster 支持，供开发和迁移工具使用。
 - 默认使用 `consola` 或项目 logger helper；不要新增 `console.log` 风格日志。
 - 调试 Copilot 后端时，使用 `copilot-backend-tester` skill，并带 `X-Initiator: agent`。
 

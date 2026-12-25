@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, spyOn, test } from "bun:test"
 import { Hono } from "hono"
 
 import {
+  constantTimeEqual,
   createAuthMiddleware,
   getIsolatedApiKeyId,
 } from "~/lib/auth/request-auth"
@@ -196,5 +197,55 @@ describe("request auth middleware", () => {
 
     expect(response.status).toBe(200)
     expect(await response.json()).toEqual({ ok: true, scope: "admin" })
+  })
+
+  test("compares api keys in constant time across equal, different-length, and utf-8 inputs", () => {
+    expect(constantTimeEqual("secret-key", "secret-key")).toBe(true)
+    expect(constantTimeEqual("secret-key", "secret-kez")).toBe(false)
+    expect(constantTimeEqual("short", "much-longer-secret")).toBe(false)
+    expect(constantTimeEqual("密钥-α", "密钥-α")).toBe(true)
+    expect(constantTimeEqual("密钥-α", "密钥-β")).toBe(false)
+    expect(constantTimeEqual("", "")).toBe(true)
+    expect(constantTimeEqual("", "a")).toBe(false)
+  })
+
+  test("reads every configured api key even when the first key matches", async () => {
+    const reads: Array<number> = []
+    regularApiKeys = ["first-key", "second-key", "third-key"]
+    regularApiKeys.forEach((key, index) => {
+      Object.defineProperty(regularApiKeys, index, {
+        get() {
+          reads.push(index)
+          return key
+        },
+      })
+    })
+
+    const response = await createApp().request("/models", {
+      headers: { "x-api-key": "first-key" },
+    })
+
+    expect(response.status).toBe(200)
+    expect(reads).toEqual([0, 1, 2])
+  })
+
+  test("accepts a later configured api key and rejects an unknown key", async () => {
+    regularApiKeys = ["first-key", "second-key", "third-key"]
+    const app = createApp()
+
+    expect(
+      (
+        await app.request("/models", {
+          headers: { "x-api-key": "third-key" },
+        })
+      ).status,
+    ).toBe(200)
+    expect(
+      (
+        await app.request("/models", {
+          headers: { "x-api-key": "wrong-key" },
+        })
+      ).status,
+    ).toBe(401)
   })
 })

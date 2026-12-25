@@ -1,14 +1,11 @@
 import { useState, type ReactNode } from 'react'
 
 import type {
-  TokenUsageDailySummary,
-  TokenUsageEventsPage,
   TokenUsagePeriod,
-  TokenUsageSessionsPage,
-  TokenUsageSummary,
   TokenUsageUpstreamCredential,
-} from '../../types/ipc'
+} from '../../../shared/types/ipc'
 
+import type { useTokenUsage } from '../../hooks/useTokenUsage'
 import {
   ALL_MODELS_VALUE,
   EMPTY_TOKEN_USAGE_TOTALS,
@@ -21,8 +18,10 @@ import {
   TokenUsageModelRow,
   TokenUsageSessionRow,
 } from './TokenUsageRows'
+import { TraceDrawer, TraceList } from './RequestTraces'
 import { TokenUsageSummaryMetrics } from './TokenUsageSummaryMetrics'
 import { TokenUsageTrendChart } from './TokenUsageTrendChart'
+import { CompactSelect } from '../ui/FormControls'
 import { InlineLoading, TableSkeleton } from '../ui/LoadingState'
 
 function credentialOptionValue(option: TokenUsageUpstreamCredential): string {
@@ -56,69 +55,62 @@ function UpstreamCredentialFilter({
   }
 
   return (
-    <label className="flex min-w-0 items-center gap-2 text-[13px] text-ink-soft">
-      <span className="shrink-0">{t('dashboard.upstreamCredential')}</span>
-      <select
-        aria-label={t('dashboard.upstreamCredential')}
-        className="min-w-0 max-w-56 rounded-md border border-line bg-surface px-2 py-1 text-ink"
-        value={value}
-        onChange={(event) => onChange(available.get(event.target.value))}
-      >
-        <option value="">{t('dashboard.allUpstreamCredentials')}</option>
-        {[...groups].map(([provider, options]) => (
-          <optgroup key={provider} label={provider}>
-            {options.map((option) => (
-              <option
-                key={option.credential}
-                value={credentialOptionValue(option)}
-              >
-                {option.credential}
-              </option>
-            ))}
-          </optgroup>
-        ))}
-      </select>
-    </label>
+    <CompactSelect
+      aria-label={t('dashboard.upstreamCredential')}
+      value={value}
+      onChange={(event) => onChange(available.get(event.target.value))}
+    >
+      <option value="">{t('dashboard.allUpstreamCredentials')}</option>
+      {[...groups].map(([provider, options]) => (
+        <optgroup key={provider} label={provider}>
+          {options.map((option) => (
+            <option
+              key={option.credential}
+              value={credentialOptionValue(option)}
+            >
+              {option.credential}
+            </option>
+          ))}
+        </optgroup>
+      ))}
+    </CompactSelect>
   )
 }
 
 export function TokenUsagePanel({
+  usage,
   keyFilterControl,
-  dailyUsage,
-  eventsPage,
-  eventsLoading,
-  loading,
-  onEventsPageChange,
-  onSessionsPageChange,
-  onPeriodChange,
-  onUpstreamCredentialChange,
-  period,
-  sessionsError,
-  sessionsLoading,
-  sessionsPage,
+  readOnly = false,
+  readOnlyFetch,
   t,
-  tokenUsage,
-  upstreamCredential,
-  upstreamCredentials,
 }: {
+  usage: ReturnType<typeof useTokenUsage>
   keyFilterControl?: ReactNode
-  dailyUsage: TokenUsageDailySummary | null
-  eventsPage: TokenUsageEventsPage | null
-  eventsLoading: boolean
-  loading: boolean
-  onEventsPageChange: (page: number) => void
-  onSessionsPageChange: (page: number) => void
-  onPeriodChange: (period: TokenUsagePeriod) => void
-  onUpstreamCredentialChange: (value?: TokenUsageUpstreamCredential) => void
-  period: TokenUsagePeriod
-  sessionsError: boolean
-  sessionsLoading: boolean
-  sessionsPage: TokenUsageSessionsPage | null
+  readOnly?: boolean
+  readOnlyFetch?: Window['electronAPI']['fetchRequestTraces']
   t: DashboardTranslateFn
-  tokenUsage: TokenUsageSummary | null
-  upstreamCredential?: TokenUsageUpstreamCredential
-  upstreamCredentials: TokenUsageUpstreamCredential[]
 }) {
+  const {
+    apiKeyFilter: { id: apiKeyId },
+    tokenUsageDaily: dailyUsage,
+    tokenUsageEvents: eventsPage,
+    tokenUsageEventsLoading: eventsLoading,
+    tokenUsageLoading: loading,
+    handleTokenUsageEventsPageChange: onEventsPageChange,
+    handleTokenUsageSessionsPageChange: onSessionsPageChange,
+    handleTokenUsagePeriodChange: onPeriodChange,
+    handleUpstreamCredentialChange: onUpstreamCredentialChange,
+    tokenUsagePeriod: period,
+    tokenUsageSessionsError: sessionsError,
+    tokenUsageSessionsLoading: sessionsLoading,
+    tokenUsageSessions: sessionsPage,
+    tokenUsage,
+    upstreamCredential,
+    upstreamCredentials,
+  } = usage
+  const canViewTraces = !readOnly || !!readOnlyFetch
+  const [traceId, setTraceId] = useState<string>()
+  const [showTraces, setShowTraces] = useState(false)
   const [trendModel, setTrendModel] = useState(ALL_MODELS_VALUE)
   const [breakdownTab, setBreakdownTab] = useState<'models' | 'sessions'>(
     'models',
@@ -144,31 +136,33 @@ export function TokenUsagePanel({
           {t('dashboard.tokenUsage')}
         </h3>
         <div className="flex flex-wrap items-center gap-2">
-          <select
+          <CompactSelect
+            aria-label={t('dashboard.usagePeriod')}
             value={period}
             onChange={(event) =>
               onPeriodChange(event.target.value as TokenUsagePeriod)
             }
-            className="h-7 rounded-md border border-line bg-surface px-2 text-[13px] text-ink-soft focus:outline-none focus:ring-2 focus:ring-accent/30"
           >
             {periods.map((item) => (
               <option key={item.key} value={item.key}>
                 {item.label}
               </option>
             ))}
-          </select>
+          </CompactSelect>
           {keyFilterControl}
-          <UpstreamCredentialFilter
-            credentials={upstreamCredentials}
-            selected={upstreamCredential}
-            onChange={onUpstreamCredentialChange}
-            t={t}
-          />
+          {!readOnly && (
+            <UpstreamCredentialFilter
+              credentials={upstreamCredentials}
+              selected={upstreamCredential}
+              onChange={onUpstreamCredentialChange}
+              t={t}
+            />
+          )}
         </div>
       </div>
 
       <TokenUsageSummaryMetrics
-        className="grid grid-cols-6 gap-2"
+        className="grid grid-cols-2 gap-2 sm:grid-cols-4"
         loading={loading}
         t={t}
         totals={totals}
@@ -298,11 +292,14 @@ export function TokenUsagePanel({
               <div
                 className={`h-[194px] overflow-auto [scrollbar-gutter:stable] ${loading ? 'opacity-60' : ''}`}
               >
-                <table className="w-full min-w-[1120px] table-fixed text-left text-[13px]">
+                <table className="w-full min-w-[1240px] table-fixed text-left text-[13px]">
                   <thead className="sticky top-0 bg-surface text-ink-faint">
                     <tr className="border-b border-line-soft">
                       <th className="w-[220px] px-2.5 py-1.5 font-semibold">
                         {t('dashboard.tokenUsageModel')}
+                      </th>
+                      <th className="whitespace-nowrap px-2.5 py-1.5 text-right font-semibold">
+                        {t('dashboard.tokenUsageAiuCost')}
                       </th>
                       <th className="px-2.5 py-1.5 text-right font-semibold">
                         {t('dashboard.tokenUsageRequests')}
@@ -344,7 +341,11 @@ export function TokenUsagePanel({
                   </thead>
                   <tbody>
                     {tokenUsage.byModel.map((model) => (
-                      <TokenUsageModelRow key={model.model} model={model} />
+                      <TokenUsageModelRow
+                        key={model.model}
+                        model={model}
+                        t={t}
+                      />
                     ))}
                   </tbody>
                 </table>
@@ -370,11 +371,14 @@ export function TokenUsagePanel({
               <div
                 className={`h-[194px] overflow-auto [scrollbar-gutter:stable] ${sessionsLoading ? 'opacity-60' : ''}`}
               >
-                <table className="w-full min-w-[960px] table-fixed text-left text-[13px]">
+                <table className="w-full min-w-[1080px] table-fixed text-left text-[13px]">
                   <thead className="sticky top-0 bg-surface text-ink-faint">
                     <tr className="border-b border-line-soft">
                       <th className="w-[280px] px-2.5 py-1.5 font-semibold">
                         {t('dashboard.tokenUsageSession')}
+                      </th>
+                      <th className="whitespace-nowrap px-2.5 py-1.5 text-right font-semibold">
+                        {t('dashboard.tokenUsageAiuCost')}
                       </th>
                       <th className="px-2.5 py-1.5 text-right font-semibold">
                         {t('dashboard.tokenUsageRequests')}
@@ -407,6 +411,7 @@ export function TokenUsagePanel({
                       <TokenUsageSessionRow
                         key={session.session_id}
                         session={session}
+                        t={t}
                       />
                     ))}
                   </tbody>
@@ -419,10 +424,29 @@ export function TokenUsagePanel({
       </div>
       <div className="mt-3 overflow-hidden rounded-lg border border-line-soft">
         <div className="flex flex-col gap-1.5 bg-sunken px-2.5 py-1.5 sm:flex-row sm:items-center sm:justify-between">
-          <span className="text-[13px] font-semibold text-ink-soft">
-            {t('dashboard.tokenUsageEvents')}
-          </span>
-          {eventsPage && (
+          <div className="flex gap-1 text-[13px] text-ink-soft">
+            {!canViewTraces ?
+              <span className="px-2 py-1 font-semibold">
+                {t('dashboard.tokenUsageEvents')}
+              </span>
+            : [false, true].map((active) => (
+                <button
+                  type="button"
+                  key={String(active)}
+                  aria-pressed={active === showTraces}
+                  className={`rounded-md px-2 py-1 ${active === showTraces ? 'bg-surface font-semibold shadow-sm' : 'text-ink-faint'}`}
+                  onClick={() => setShowTraces(active)}
+                >
+                  {t(
+                    active ?
+                      'dashboard.traceList'
+                    : 'dashboard.tokenUsageEvents',
+                  )}
+                </button>
+              ))
+            }
+          </div>
+          {!showTraces && eventsPage && (
             <div className="flex items-center gap-2 text-[13px] text-ink-faint">
               <span>
                 {t('dashboard.tokenUsagePage', {
@@ -459,7 +483,16 @@ export function TokenUsagePanel({
           )}
         </div>
         <div className="min-h-64">
-          {eventsLoading && !eventsPage ?
+          {showTraces ?
+            <TraceList
+              key={JSON.stringify([period, apiKeyId])}
+              apiKeyId={apiKeyId}
+              period={period}
+              readOnlyFetch={readOnlyFetch}
+              onSelect={setTraceId}
+              t={t}
+            />
+          : eventsLoading && !eventsPage ?
             <TableSkeleton
               heightClass="h-64"
               rows={5}
@@ -469,7 +502,7 @@ export function TokenUsagePanel({
             <div
               className={`h-64 overflow-auto ${eventsLoading ? 'opacity-60' : ''}`}
             >
-              <table className="w-full min-w-[1140px] text-left text-[13px]">
+              <table className="w-full min-w-[1260px] text-left text-[13px]">
                 <thead className="sticky top-0 bg-surface text-ink-faint">
                   <tr className="border-b border-line-soft">
                     <th className="px-2.5 py-1.5 font-semibold">
@@ -487,22 +520,25 @@ export function TokenUsagePanel({
                     <th className="px-2.5 py-1.5 font-semibold">
                       {t('dashboard.tokenUsageTrace')}
                     </th>
+                    <th className="whitespace-nowrap px-2.5 py-1.5 text-right font-semibold">
+                      {t('dashboard.tokenUsageAiuCost')}
+                    </th>
                     <th className="px-2.5 py-1.5 text-right font-semibold">
                       {t('dashboard.tokenUsageInput')}
                     </th>
                     <th className="px-2.5 py-1.5 text-right font-semibold">
                       {t('dashboard.tokenUsageOutput')}
                     </th>
-                    <th className="px-2.5 py-1.5 text-right font-semibold">
+                    <th className="whitespace-nowrap px-2.5 py-1.5 text-right font-semibold">
                       {t('dashboard.tokenUsageCacheRead')}
                     </th>
-                    <th className="px-2.5 py-1.5 text-right font-semibold">
+                    <th className="whitespace-nowrap px-2.5 py-1.5 text-right font-semibold">
                       {t('dashboard.tokenUsageCacheWrite')}
                     </th>
                     <th className="px-2.5 py-1.5 text-right font-semibold">
                       {t('dashboard.tokenUsageDuration')}
                     </th>
-                    <th className="px-2.5 py-1.5 text-right font-semibold">
+                    <th className="whitespace-nowrap px-2.5 py-1.5 text-right font-semibold">
                       {t('dashboard.tokenUsageTotalTokens')}
                     </th>
                     <th className="px-2.5 py-1.5 text-right font-semibold">
@@ -512,7 +548,12 @@ export function TokenUsagePanel({
                 </thead>
                 <tbody>
                   {eventsPage.items.map((event) => (
-                    <TokenUsageEventRow key={event.id} event={event} t={t} />
+                    <TokenUsageEventRow
+                      key={event.id}
+                      event={event}
+                      t={t}
+                      onTrace={canViewTraces ? setTraceId : undefined}
+                    />
                   ))}
                 </tbody>
               </table>
@@ -523,6 +564,17 @@ export function TokenUsagePanel({
           }
         </div>
       </div>
+      {traceId && (
+        <TraceDrawer
+          key={traceId}
+          requestId={traceId}
+          apiKeyId={apiKeyId}
+          readOnlyFetch={readOnlyFetch}
+          onSelect={setTraceId}
+          onClose={() => setTraceId(undefined)}
+          t={t}
+        />
+      )}
     </div>
   )
 }

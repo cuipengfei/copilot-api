@@ -1,5 +1,8 @@
 // Anthropic API Types
 
+import type { CopilotUsage } from "@copilot-api/core/types/token-usage"
+export type { CopilotUsage } from "@copilot-api/core/types/token-usage"
+
 export interface AnthropicSafeguard {
   type: string
   classifier_context?: unknown
@@ -207,10 +210,6 @@ export interface AnthropicUsage {
   server_tool_use?: {
     web_search_requests?: number
   }
-}
-
-export interface CopilotUsage {
-  total_nano_aiu?: number | null
 }
 
 export type AnthropicResponseContentBlock =
