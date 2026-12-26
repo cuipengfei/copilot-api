@@ -26,7 +26,7 @@ npx @jeffreycao/copilot-api@latest start --proxy-env
 
 ### 客户端提示 401 或认证失败
 
-先检查客户端填写的密钥：如果网关配置了 `auth.apiKeys`，应填写其中一个网关 API Key，不能继续使用 `dummy`，也不能用模型服务的 API Key 替代。`/admin/*` 接口则需要单独的 `auth.adminApiKey`。
+先检查客户端填写的密钥：应使用 `auth.apiKeyConfigs[].key` 中的网关 API Key，而非 `dummy` 或模型服务的 API Key。旧 `auth.apiKeys` 字段仅用于历史迁移。`/admin/*` 接口则需要单独的 `auth.adminApiKey`。
 
 ### 已配置的模型没有出现在客户端列表中
 
@@ -34,7 +34,7 @@ npx @jeffreycao/copilot-api@latest start --proxy-env
 
 ### 使用代理后 WebSocket 请求仍失败
 
-如果目标模型支持 HTTP Responses 接口，可将 `config.json` 中的 `useResponsesApiWebSocket` 设为 `false`，应用配置后改走 HTTP。如果模型只支持 WebSocket，需要换用允许 WebSocket 的代理或网络；网关不会在 WebSocket 失败后自动改用 HTTP 重试。详见[连接设置](configuration.md#协议推理与连接)。
+如果目标模型支持 HTTP Responses 接口，可将 `config.json` 中的 `useResponsesApiWebSocket` 设为 `false`，应用配置后改走 HTTP。只支持 WebSocket 的模型需要允许 WebSocket 的代理或网络。一般 WebSocket 连接或网络故障不会触发自动 HTTP 重试；符合条件且超过 WebSocket 大小上限的 Copilot 压缩请求可以回退到 HTTP，但此特例不适用于只支持 WebSocket 的模型。详见[连接设置](configuration.md#协议推理与连接)。
 
 ### Chat Completions 返回 HTTP 200 后报错
 

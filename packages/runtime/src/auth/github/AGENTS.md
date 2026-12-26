@@ -1,34 +1,7 @@
-# GitHub Service Guide
+# GitHub 认证与用量边界
 
-## Overview
-
-这里是 GitHub / Copilot 认证边界层：只负责向 GitHub 端点发请求、返回原始业务数据或保留原响应的 `HTTPError`，不负责刷新循环与全局状态编排。
-
-## Where To Look
-
-| Task | Location | Notes |
-|------|----------|-------|
-| Device code start | `get-device-code.ts` | 申请 OAuth device code |
-| Device flow polling | `poll-access-token.ts` | 按服务端 interval 轮询 access token |
-| Copilot token fetch | `get-copilot-token.ts` | `/copilot_internal/v2/token` |
-| Usage lookup | `get-copilot-usage.ts` | 用量查询 |
-| Identity lookup | `get-user.ts` | 登录后打印 `login` |
-
-## Critical Invariants
-
-- 这里是原始 fetch 边界层；刷新循环、token 持久化与 token metadata 的编排在 `packages/runtime/src/auth/token.ts`，telemetry 与轮换钩子的网关补充编排位于 `src/services/copilot/token-rotation.ts`，不要回流到本目录
-- `get-copilot-token.ts` 失败时必须抛带原始 status / headers / body 的 `HTTPError`，不能退化成普通 `Error`
-- `pollAccessToken()` 从 device code 的 `interval + 1s` 开始轮询；`slow_down` 每次至少增加 5 秒并尊重服务端 interval；到期、拒绝授权或取消时停止，网络错误和非 2xx 响应等待后重试。
-
-## Project-Specific Rules
-
-- GitHub API 请求头优先走 `packages/runtime/src/providers/api-config.ts` 的 `githubHeaders(state)`；不要在每个 service 里复制 Authorization 与 editor headers。
-- `getDeviceCode()` / `pollAccessToken()` 使用 `getOauthAppConfig()` 与 `getOauthUrls()` 选择 OAuth client、headers 和端点，不硬编码单一 GitHub app 或域名。
-- 共享 runtime 的 `packages/runtime/src/auth/token.ts` 负责在 token exchange 后补充元数据，网关的 `src/services/copilot/token-rotation.ts` 注册轮换钩子以调用 `initTelemetry()` 与 `trackAuthNewToken()`；改返回 shape 时别漏 `endpoints.telemetry`，共享 runtime 不导入网关 telemetry。
-- `getCopilotUsage()` 的返回数据供 `/usage` 与 usage viewer 使用；改返回接口时须一同检查 `quota_snapshots.premium_interactions`
-
-## Anti-Patterns
-
-- 在本目录里维护 `state.githubToken` / `state.copilotToken` 的并行副本；共享状态唯一来源是 `packages/runtime/src/state.ts`
-- 为了省事，丢弃 GitHub 错误响应体，只保留字符串消息
-- 修改 OAuth 轮询节奏却不考虑 `deviceCode.interval`
+- 修改 GitHub 请求或鉴权时，读取 `../../providers/api-config.ts`；token exchange 与 usage 使用 `githubHeaders()`，`get-user.ts` 使用 `githubUserHeaders()`，device flow 使用 `getOauthAppConfig()` 的 OAuth app headers。OAuth 与 enterprise URL 从 `getOauthUrls()`、GitHub API 配置推导，不固定单一 app 或域名。
+- 修改失败处理时，读取 `get-copilot-token.ts` 与 `get-copilot-usage.ts`；默认保留携带原始 status/headers/body 的 `HTTPError`。`omitErrorBodyLog` 仅省略 token 错误正文日志，仍保留原响应；`getCopilotUsage(..., redactError=true)` 在非成功响应时抛脱敏普通 `Error`，不得恢复正文日志或将原响应带入对外错误。
+- 修改 usage 返回值时，检查 `/usage` 与 `/console/usage` 的消费者；无可用 GitHub token 时 `getCopilotUsage()` 返回 `null`。issued token 的 `endpoints.api` 是账户上游 host 的权威来源，保留 `endpoints.telemetry` 与 `token_based_billing` 计费标识。
+- 修改 `poll-access-token.ts` 时，保持首次立即请求，后续等待 `(interval + 1) * 1000`；遵守服务端 interval 与 `slow_down`，到期、授权拒绝或取消即停止。网络错误与非成功响应等待后重试，不使用 tight polling。
+- 修改 token 生命周期时，读取 `../token.ts`；本目录只负责外部请求，不另建 refresh/state 生命周期。网关的 `src/services/copilot/token-rotation.ts` 注册轮换 hooks，协调 telemetry 与会话失效。

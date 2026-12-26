@@ -113,7 +113,7 @@ Claude Code 集成现在拆分为两个插件：
 
 `agent-inject` 还会注册一个 `UserPromptSubmit` hook，并返回 `{"continue": true}`；同时它也可以通过环境变量注入 `SessionStart` reminder 规则：
 
-- `CLAUDE_PLUGIN_ENABLE_QUESTION_RULES=1` 会自动为 Claude Code 启用两条关于使用 `question` 工具的提醒。
+- `CLAUDE_PLUGIN_ENABLE_QUESTION_RULES=1` 会启用两条提醒，要求 Claude Code 使用 `AskUserQuestion` 工具提问和确认任务完成。
 - `CLAUDE_PLUGIN_ENABLE_NO_BACKGROUND_AGENTS_RULE=1` 会启用关于避免在 agent hooks 中使用 `run_in_background: true` 的提醒。
 
 `tool-search` 插件内置了 [GPT Tool Search](#gpt-tool-search) 一节描述的同一个 MCP bridge，因此安装该插件后，Claude Code 用户无需再手动配置 `tool_search` server。
@@ -148,4 +148,8 @@ v1 使用 `session.created`、`session.deleted`、`chat.message` 和 `chat.heade
 
 ### 会话识别细节
 
-Trace 依次读取 `x-claude-code-session-id`、`session-id`、`x-root-session-id`、`x-session-id`，并跳过空白值。OpenCode v1 保留 `x-opencode-session-id` affinity，v2 保留原生 session affinity；Messages 和 Responses 均使用 trace 子代理信息：仅当 root 和 affinity 均存在且不相等时判为子代理，不再判断客户端或子代理提示头；`session_id` 使用 root，`agent_id` 使用 affinity。现有 OpenCode 插件无需升级。`x-parent-session-id` 保留 OpenCode OAuth 转发用途，不参与归属和 affinity 判断。
+Trace 依次读取 `x-claude-code-session-id`、`session-id`、`x-root-session-id`、`x-session-id`，并跳过空白值。OpenCode v1 保留 `x-opencode-session-id` affinity，v2 保留原生 session affinity。Claude/OpenCode 原生会话请求头用于建立主会话或子代理上下文；root 和 affinity 均存在且不相等时，识别为通用 `subagent`，`session_id` 使用 root，`agent_id` 使用 affinity。
+
+Copilot Responses 优先使用明确的子代理上下文，包括明确判定为非子代理的结果。仅在没有明确上下文时，才回退到 Codex 的 `x-openai-subagent` 请求头，接受 `collab_spawn`、`compact`、`memory_consolidation` 或 `review`。此回退要求存在 affinity：`agent_id` 使用 affinity，`agent_type` 使用请求头中的值；`session_id` 有 root 时使用 root，缺少 root 时使用 affinity。
+
+现有 OpenCode 插件无需升级。`x-parent-session-id` 保留 OpenCode OAuth 转发用途，不参与归属和 affinity 判断。

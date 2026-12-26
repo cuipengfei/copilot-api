@@ -1,40 +1,17 @@
-# Provider Route Guide
+# Provider 适配指南
 
-## Overview
+Messages 按有效 model/provider type 选择 Anthropic、Chat、Responses 或 Gemini，修改分流查 `messages/handler.ts` 与 `resolveProviderConfigForModel()`；顶层 Chat 的 provider alias 复用 `chat-completions/handler.ts`。HTTP 挂载以 `src/server.ts` 为准，Messages 仅使用 `/:provider/v1/messages`。
 
-这里承载 provider-scoped Anthropic 兼容路由：把 `/:provider/v1/messages` 与 `/:provider/v1/models` 转发到配置里的上游 Anthropic 兼容服务，并保留本地的错误包装与日志。
+## 请求与响应护栏
 
-## Structure
+- 显式参数优先于 model defaults；先按模型解析有效 config，再交给协议 handler，不重复维护 defaults。
+- Auth 与 header allowlist 在 `src/services/providers/provider-proxy.ts` 统一组装；不能把客户端 gateway bearer 混入上游认证，也不能在 route 中另拼 x-api-key 或 beta headers。Body 改写后的 headers 处理查 `src/lib/http/proxy-response.ts`。
+- SSE 与非 SSE 的错误/usage 分别处理；只有请求需要 stream 且上游为 SSE 时读取事件，其他响应保留真实状态与内容。Anthropic native 非流式响应使用 `respondProviderMessagesJson()`，不能绕过用量与 headers 处理。
+- 修改 `messages/count-tokens-handler.ts` 时保留本地 tokenizer 计算与 `skipOAuthSession: true`；不访问推理上游或建立 OAuth 会话；错误正常传播，不伪造 token 数。
+- 修改 `models/route.ts` 时保留 Codex/local catalog 与 display name 增强；保留透传与 body 增强后的 headers 路径。
 
-- `messages/route.ts` - `POST /` 与 `POST /count_tokens`
-- `messages/handler.ts` - payload 注入 per-model temperature/topP/topK，stream / non-stream 分流
-- `models/route.ts` - `GET /` 上游 models 透传
+## 按任务读取
 
-## Where To Look
-
-| Task | Location | Notes |
-|------|----------|-------|
-| Provider messages proxy | `messages/handler.ts` | 读取 provider config、转发 `/v1/messages` |
-| Provider token counting | `messages/count-tokens-handler.ts` | Anthropic → OpenAI 转换后本地 tokenizer 计算 |
-| Provider models proxy | `models/route.ts` | 透传 `/v1/models`，保留上游 status/header |
-| Upstream fetch boundary | `~/services/providers/anthropic-proxy.ts` | header allowlist、auth 切换（x-api-key / Bearer）、response header strip |
-
-## Critical Invariants
-
-- 只有 `getProviderConfig(provider)` 返回非 null 时才允许进入上游；缺 provider 或 disabled provider 直接 404 `invalid_request_error`
-- `messages/handler.ts` 只为 payload 注入 provider config 里的 `temperature` / `top_p` / `top_k` 默认值；显式请求值优先，不要覆盖已给定参数
-- Provider streaming 只在 `payload.stream === true` 且上游 `content-type` 包含 `text/event-stream` 时走 `streamSSE()`；其它情况统一走 `createProviderProxyResponse()`
-- `messages/count_tokens` 不访问 provider 上游；它复用 `translateToOpenAI()` + 本地 tokenizer，找不到模型时允许用 provider fallback model
-- `messages/handler.ts` 在收到上游 usage 后会用 `adjustInputTokens(providerConfig, usage)` 按 provider 配置修正 input_tokens；stream / non-stream 两路均要走
-
-## Project-Specific Rules
-
-- provider-scoped 端点只注册 `/:provider/v1/messages` 和 `/:provider/v1/models`；不要再为 provider 分支额外挂 `/messages` 无前缀别名
-- `provider/messages/handler.ts` 会把请求头原样传给 service 层筛选；真正可转发 header allowlist 只在 `services/providers/anthropic-proxy.ts` 维护
-- provider token counting 的 fallback model 必须 `model_picker_enabled: false`、`vendor: "provider"`，避免把临时模型漏进 `/v1/models`
-
-## Anti-Patterns
-
-- 在 route 层拼 `x-api-key` / `anthropic-beta` / `user-agent`，绕开 provider service 的统一 header 处理
-- 把 provider 路由混入 Copilot native messages / Responses 之特例逻辑；此处纯为 provider proxy，不与暗渡之门 / telemetry 同谭
-- provider `count_tokens` 失败时抛 500；当前约定是保守返回 `{ input_tokens: 1 }`
+- Safeguards 查 `src/routes/messages/safeguards-route.ts` 与 `messages/handlers/anthropic.ts`，保留 native 能力判定与本地 review 分流。
+- Responses/Codex 查 `responses/handler.ts`、`src/services/execution/responses/provider.ts` 与 `src/services/codex/`，保留 provider 协议和账户边界。
+- 图片查 `images/route.ts` 与 `src/routes/images/`；search 查 `alpha-search/route.ts` 与 provider-proxy，保留认证、取消、错误与用量，不套用 Messages 流语义。

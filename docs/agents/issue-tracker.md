@@ -1,14 +1,14 @@
 # 本地任务跟踪
 
-本项目的规格与工单保存在 `.scratch/<feature-slug>/`。
+工作目录为 `.scratch/<feature-slug>/`；`spec.md`、`issues/<NN>-<slug>.md` 与 `map.md` 均相对此目录，`docs/agents/*` 相对仓库根目录。
 
-- 规格使用 `.scratch/<feature-slug>/spec.md`，发布时记录 `Status: ready-for-agent`。
-- 每张工单使用独立文件 `.scratch/<feature-slug>/issues/<NN>-<slug>.md`，从 `01` 开始依照依赖顺序编号。
-- 工单顶部记录 `Status: <状态>` 和 `Blocked by: <编号>`；无阻塞关系时填写 `Blocked by: None`。状态名称参见 `docs/agents/triage-labels.md`。
-- 评论与后续讨论记录在对应文件末尾的 `## Comments` 节。按用户提供的文件路径或编号查找工单。
+- 规格为 `spec.md`；需求明确后发布为 `Status: ready-for-agent`。
+- 工单为 `issues/<NN>-<slug>.md`；从 `01` 开始按依赖顺序编号。顶部记录 `Status: <状态>` 与 `Blocked by: <编号>`；无依赖写 `Blocked by: None`。
+- 普通工单状态使用 `docs/agents/triage-labels.md` 的普通工单分支。评论写在文件末尾的 `## Comments`；按用户提供的路径或编号查找。
 
 ## Wayfinder
 
-- 地图文件为 `.scratch/<effort>/map.md`，保存笔记、已有决定与待解决问题。
-- 子工单使用 `.scratch/<effort>/issues/<NN>-<slug>.md`；`Type:` 填写 `research`、`prototype`、`grilling` 或 `task`，`Status:` 填写 `claimed` 或 `resolved`。
-- 从编号最小的未认领、无阻塞的子工单开始；认领时记录 `claimed`，解决后记录 `resolved`，在 `## Answer` 节写明结果，并在地图中引用该工单。
+地图为 `map.md`，记录笔记、已有决定与待解决问题，并引用子工单；子工单复用上述工单路径。
+
+- `Type:` 为 `research`、`prototype`、`grilling` 或 `task`；`Status:` 使用状态词表的 Wayfinder 分支。
+- 选择编号最小、尚未认领且无阻塞的子工单，开始时认领；完成后标记解决，在 `## Answer` 写明结果，并更新地图引用。

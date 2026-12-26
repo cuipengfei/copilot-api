@@ -8,7 +8,7 @@
 
 Copilot API 把多个模型服务接到同一个本地地址。Claude Code、OpenCode、Codex 等客户端连接这个地址后，就能使用你已配置的模型。
 
-模型服务在配置中称为 provider。你可以登录 GitHub Copilot、Codex 或 xAI，也可以填写 DeepSeek、DashScope 等服务的 API Key。不使用 GitHub Copilot 也能运行，只需配置并启用至少一个模型服务。
+模型服务在配置中称为 provider。你可以登录 GitHub Copilot、Codex 或 xAI，也可以填写 DeepSeek、DashScope 等服务的 API Key。GitHub Copilot 是可选服务。调用模型需要至少一个可用 provider；控制台初始化模式可以在没有 provider 时启动，之后再完成配置。
 
 <a id="prerequisites"></a>
 
@@ -34,7 +34,7 @@ bunx --bun @jeffreycao/copilot-api auth login
 bunx --bun @jeffreycao/copilot-api auth login --provider dashscope
 ```
 
-配置完成后，按下面的 Bun 或 npx 方式启动。默认配置下，首次直接运行 `start`，如果还没有可用的账号或模型服务，也会进入配置流程。使用 GitHub Copilot 前，请阅读[安全提示](../../../NOTICE.md#github-copilot-security-notice)。
+配置完成后，按下面的 Bun 或 npx 方式启动。默认本地配置下，首次交互式运行 `start` 且没有可用的账号或模型服务时，会进入配置向导。如需在没有 provider 时启动并通过 Web 控制台配置，可运行 `bunx --bun @jeffreycao/copilot-api start --console-setup`，打开 `/console`，使用 `auth.adminApiKey` 登录。该模式要求已有非空 Admin Key，且运行的版本包含 Web 控制台。非交互式启动时，如果已有 Web 控制台和 Admin Key，也会自动选择此模式。使用 GitHub Copilot 前，请阅读[安全提示](../../../NOTICE.md#github-copilot-security-notice)。
 
 <a id="using-with-bun"></a>
 

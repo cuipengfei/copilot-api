@@ -1,55 +1,36 @@
-# Test Suite Guide
+# 测试指南
 
-## Overview
+本文件补充根 `AGENTS.md`；验证范围与覆盖率要求以根指南为准。
 
-测试统一使用 `bun:test`，覆盖路由翻译、native messages、telemetry、models、暗渡之门与 Responses 分支；主策略是 mock 上游服务，而不是打真实 Copilot API。
+## 运行与隔离
 
-> **环境隔离**：使用 `bun run test [files]`，由 `test:isolated-env` 在启动 Bun 前设置临时 `HOME`、`XDG_CACHE_HOME`、应用目录、日志目录和内存 SQLite。`bunfig.toml` 预加载的 `tests/setup.ts` 会检查启动隔离标记与 `homedir()`，未经隔离的直接 `bun test` 会在加载测试文件前终止。需要验证文件持久化的测试可在测试内显式指定自己的临时文件。自定义验证脚本使用 `bun run test:isolated-env <script>`；需要传递 Bun 测试参数时使用 `bun run test:isolated-env test <args>`。禁止读写实际用户目录。
-
-## Structure
-
-- `create-messages.test.ts`, `create-chat-completions.test.ts`, `create-responses.test.ts`, `cache-models.test.ts` - service / cache 边界测试
-- `native-messages-handler.test.ts`, `messages-*.test.ts`, `anthropic-*.test.ts`, `responses-*.test.ts` - Anthropic / Responses / messages 路径
-- `router/` - 多实例调遣之器单元测试（lib.test.ts, state.test.ts, proxy.test.ts, integration.test.ts）；注入 `fetchImpl`/`now` 参数 mock
-- `router/` 有独立测试约定；详见 `tests/router/AGENTS.md`
-- `telemetry*.test.ts` - telemetry、identity、GitHub 事件、后置调度与 integration
-- `chat-completions-handler.test.ts`, `messages-handler.test.ts` - route handler 行为
-- `responses-handler.test.ts`, `responses-translation.test.ts`, `responses-stream-translation.test.ts` - Responses handler / translation 行为（公开端点测试）
-- `tests/responses/` - Responses 子目录，含双向翻译、stream 翻译与 replay 专项测试：
-  - `responses-from-messages.test.ts`, `responses-from-chat.test.ts` - 双向翻译测试
-  - `anthropic-to-responses-stream.test.ts`, `chat-to-responses-stream.test.ts` - stream 翻译事件序列测试
-  - `chat-to-responses.test.ts` - chat → responses 格式转换测试
-- `responses-preflight.test.ts` - Responses payload preflight 预处理测试
-- `provider-auth.test.ts` - provider auth (x-api-key / Authorization Bearer) 切换
-- `token-refresh.test.ts` - wall-clock token 刷新调度
-- `models-route.test.ts`, `models-log.test.ts`, `reasoning-effort.test.ts` - models 与 reasoning 能力覆盖
-- `server.test.ts`, `main-cli-global-options.test.ts`, `logger.test.ts`, `trace.test.ts`, `deviceid.test.ts`, `utils.test.ts`, `resolve-initiator.test.ts`, `should-use-agent-mode.test.ts`, `token-metadata.test.ts`, `api-config.test.ts` - CLI / server / lib 辅助覆盖
-- `fixtures/` - 录制数据；优先复用，不要请求真实 API
-
-## Project-Specific Conventions
-
-- 统一用 `mock.module(...)` 替换 `~/services/...`、`~/lib/...` 依赖
-- service / route 行为变更时，测试应对齐真实契约；如果契约属于文档化能力，通常还要同步 OpenSpec
-- 不要硬编码 token 计数；用 `expect.any(Number)` 或对行为做区间/结构断言
-- `state` 是共享单例，测试要在 `beforeEach` 里重置相关字段与缓存（例如暗渡之门 cache）
-- telemetry 5% 采样相关断言必须 mock `Math.random()` 或改为结构断言；不要把随机门限当成稳定输出
-- 任何改动若改变了 upstream response 包装方式，测试应同时覆盖 body 与 headers；quota/rate-limit snapshot 这类元数据不能只靠 body 断言间接证明
-- parser/normalizer 遇非法 header 值时，应补回落为 `null` 的测试，而不是只测 happy path
-
-## Commands
+- 从仓库根目录使用 `bun run test <测试路径>`，不直接运行 `bun test`。隔离实现见 `tests/setup.ts` 与根 `package.json`；测试不读写真实用户目录或数据库。
+- 自定义验证脚本使用 `bun run test:isolated-env <script.ts>`；需要 Bun 测试参数时使用 `bun run test:isolated-env test <args>`。文件持久化测试自行创建并清理临时文件，不读写用户应用目录。
+- `test:changed` 不自动追踪动态 `Bun.file(...)` 读取的静态资源或子进程脚本。修改 dashboard HTML/JS 等输入时，显式传入读取这些文件的测试路径；影响选择逻辑见 `tests/run-changed-tests.ts`。
+- 线上上游 API（含 Copilot/GitHub）使用同边界已有 stub 或 mock，不消耗真实账户额度。
 
 ```bash
-bun run test  # 全量：临时应用目录、内存 SQLite、bun test --isolate
-bun run test tests/create-messages.test.ts  # 隔离环境中的单文件测试
-bun run test:isolated-env <script.ts>  # 在临时隔离目录与内存 SQLite 下运行自定义验证脚本
-bun run check:all  # 一键执行 lint:all --fix、build、build:desktop、test、typecheck:all、lint:all
+bun run test tests/messages-handler.test.ts
 ```
 
-## Anti-Patterns
+## 集成服务安全
 
-- 真实调用 Copilot / GitHub API
-- 为了让测试通过而删除已有失败断言
-- 复制大型 fixture 内容进测试文件；优先放 `tests/fixtures/`
-- 忘记恢复全局状态、fetch mock 或暗渡之门 cache
-- 在 router 测试里断言随机 tie-break 的具体端口号；对 least-loaded 平局必须用集合/相等性断言 sticky 语义
-- 只验证 JSON/SSE body，不验证上游 quota/rate-limit 头是否被继续带出
+- PG/Redis 集成分支通过 `COPILOT_API_TEST_*` 或 CI 服务容器运行，必须使用可销毁的专用服务与数据。这些测试变量会穿过隔离入口；部分 PG 用例需要 `CREATEDB` 权限。
+- reconnect 用例通过 `COPILOT_API_TEST_REDIS_SERVER` 启动独立 Redis，并会终止订阅连接。绝不可连接共享或生产 Redis。
+- 缺少测试服务时，相关 live 分支由用例 gate 跳过；纯验证、mock 和部分故障用例仍会执行，不能把跳过视为集成能力已验证。
+
+## 测试边界
+
+- 复用同边界已有的依赖替换方式；替换模块时保留未修改的真实 exports。结束后恢复可变 getter、flow dependencies、全局 fetch、`Math.random()`、共享 `state`、缓存和后台任务；一次 `mock.restore()` 不代表所有共享状态均已恢复。
+- 确定性的 token 计数与计费结果可精确断言；依赖真实 tokenizer 或随机采样的场景使用可控输入、stub 或结构断言。telemetry 采样用例控制 `Math.random()`，不依赖随机命中。
+- 改上游 response 包装时同时检查 body 与 headers，quota/rate-limit 元数据不能只由 body 间接证明。改 parser/normalizer 时覆盖非法或缺失 header 的处理。
+- 大型录制数据复用 `tests/fixtures/`；临时文件、SSE reader 与其他资源由创建它们的用例清理。
+
+## 按任务读取
+
+- 修改包结构、模块或进程边界：读取 `tests/architecture-boundaries.test.ts`，由已有检查维护导入边界，不另建规则清单。
+- 修改 router 选点、代理或 dashboard：读取 `tests/router/AGENTS.md`。
+- 修改 Desktop 或 Web Console 测试：读取 `desktop/AGENTS.md`，复用 `desktop/tests/helpers/dom.ts`。
+- 修改 Responses 翻译或 replay：先检查 `tests/responses/` 的对应协议用例，再检查公开端点用例；避免只验证内部转换函数。
+
+完成标准：受影响用例验证消费者可见行为，协议变更覆盖相关 body/header/SSE，执行后不遗留共享状态、后台任务或临时资源；集成分支明确区分通过与跳过。

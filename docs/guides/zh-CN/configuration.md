@@ -8,7 +8,7 @@
 
 多数配置保持默认即可。需要调整时，找到对应配置项，只修改需要的字段。provider 指模型服务，例如 Codex、DeepSeek 或 DashScope。
 
-- **位置：** Linux/macOS 为 `~/.local/share/copilot-api/config.json`，Windows 为 `%USERPROFILE%\.local\share\copilot-api\config.json`。
+- **单机文件模式的位置：** Linux/macOS 为 `~/.local/share/copilot-api/config.json`，Windows 为 `%USERPROFILE%\.local\share\copilot-api\config.json`。
 - **默认配置示例：**
   ```json
   {
@@ -57,12 +57,14 @@
   }
   ```
 
+示例中的客户端 Key 数组为空时，只有单机文件模式监听回环地址才允许匿名请求。向网络开放网关前，必须配置有效的客户端网关 Key；PostgreSQL 共享配置模式也必须配置有效的客户端 Key。
+
 ### 访问密钥
 
-- **auth.apiKeyConfigs：** 客户端网关 Key 的配置数组。每个对象包含固定的 `id` 和 `key`，可选 `name`、`enabled`、`expiresAt`、`allowedModels`、`quota`。默认启用、无过期时间、允许调用全部模型、无额度限制。`allowedModels: []` 禁止调用任何模型。模型请求转发前，网关用 `codex/*` 等规则检查映射后的实际 `provider/model`。模型目录可以包含该 Key 无权调用的模型。请求使用 `x-api-key` 或 `Authorization: Bearer`。
+- **auth.apiKeyConfigs：** 客户端网关 Key 的配置数组。默认为 `[]`；未配置客户端 Key 时，单机文件模式监听回环地址可允许匿名请求。向网络开放网关或使用 PostgreSQL 共享配置时，必须配置有效的客户端 Key。每个对象包含固定的 `id` 和 `key`，可选 `name`、`enabled`、`expiresAt`、`allowedModels`、`quota`。默认启用、无过期时间、允许调用全部模型、无额度限制。`allowedModels: []` 禁止调用任何模型。模型请求转发前，网关用 `codex/*` 等规则检查映射后的实际 `provider/model`。模型目录可以包含该 Key 无权调用的模型。请求使用 `x-api-key` 或 `Authorization: Bearer`。
 - **auth.isolateApiKeyUsage：** PostgreSQL 共享配置强制隔离；即使旧配置或导入的文档写了 `false`，也无法关闭。单机文件模式默认关闭，仍可在 API Keys 页面修改。开启后，每个普通 Key 只能查看自己的用量，网页端隐藏订阅额度页，订阅额度接口对普通 Key 返回 403。修改后刷新网页即可更新显示。Admin 用量查询和各 Key 的金额记账不受影响。
 
-- **auth.adminApiKey：** 管理接口专用的密钥，只能用于 `/admin/*`。若未配置，服务会在启动时自动生成一个随机 key，并回写到 `config.json`。它同样使用 `x-api-key` 或 `Authorization: Bearer` 这两种头，但普通 `auth.apiKeyConfigs` 不能访问 `/admin/*`。
+- **auth.adminApiKey：** 管理接口专用的密钥，只能用于 `/admin/*`。单机文件模式未配置时，服务会在启动时自动生成一个随机 Key，并回写到 `config.json`。PostgreSQL 共享配置模式必须在初始化时提供非空 Admin Key，网关不会在该模式下自动生成。它同样使用 `x-api-key` 或 `Authorization: Bearer` 这两种头，但普通 `auth.apiKeyConfigs` 不能访问 `/admin/*`。
 
 ### 模型服务配置
 
@@ -93,11 +95,11 @@
     - `topK`：可选，当请求未指定时使用的默认 `top_k`。
     - `extraBody`：给发往模型服务的请求补充参数；客户端已经传入的同名参数优先。OpenAI 兼容 provider 可用它配置 `enable_thinking`、`preserve_thinking`、`reasoning_effort` 等字段。`thinking_budget` 是 OpenAI 兼容 provider 的特殊覆盖项：配置在 `extraBody` 后，会在 Anthropic `thinking.budget_tokens` 翻译之后强制写入，并覆盖请求派生出的预算值。对于 provider name 为 `dashscope` 或 `baseUrl` 包含 `aliyuncs.com` 的 provider，请求派生的 `thinking_budget`（来自 Anthropic `thinking.budget_tokens`）会转发给上游；其他 OpenAI 兼容 provider 会移除请求派生的 `thinking_budget`，但 `extraBody` 中的 `thinking_budget` 仍然生效。对于 DashScope provider，当 `preserve_thinking` 未在 `extraBody` 或请求体中显式设置时，默认为 `true`。
     - `pricing`：模型的 Token 单价，用于估算费用。币种由 `pricingCurrency` 指定，单位为每 100 万 Token。支持 `input`、`output`、`cachedInput`（隐式缓存读）、`explicitCachedInput`（显式缓存读）和 `cacheCreationInput`。如需按输入 token 总量分档，可用带 `maxInputTokens` 的 `tiers`。分时计费可配置 `offPeak` 声明闲时单价，并用 `peakWindows` 声明忙时时段：每项包含 UTC 当日分钟数 `startMinuteUtc`（含）、`endMinuteUtc`（不含），可选 `weekdays` 为 ISO 星期号（1 表示周一，7 表示周日）。未配置 `peakWindows` 时不使用闲时价格。未配置单价时使用匹配目录的 models.dev 价格。
-    - `contextCache`：可选，provider name 为 `dashscope` 或 `baseUrl` 包含 `aliyuncs.com` 时默认 `true`，其他 OpenAI 兼容 provider 默认 `false`。用于启用阿里云百炼/DashScope 的显式缓存（explicit context cache），会按其 Context Cache 格式在最多 4 个 content block 上注入 `cache_control: { "type": "ephemeral" }`。缓存断点策略与 opencode 主链路保持一致：前 2 条 system 消息 + 最后 2 条非 system 消息。标记字符串 content 时会把 `system` / `user` / `assistant` / `tool` 消息转换为 text content part 数组；已有数组 content 则标记最后一个 part。如果模型本身已经支持隐式缓存，或上游不支持该显式缓存扩展字段，可在模型配置中设为 `false`。支持相同显式缓存扩展的非 DashScope provider 可设为 `true`。同时适用于 `/v1/messages` 和 `/v1/chat/completions` 路由。
+    - `contextCache`：可选，provider name 为 `dashscope` 或 `baseUrl` 包含 `aliyuncs.com` 时默认 `true`，其他 OpenAI 兼容 provider 默认 `false`。仅对名称包含 `qwen`（不区分大小写）且不含 `/` 的模型启用阿里云百炼/DashScope 显式缓存，注入 `cache_control: { "type": "ephemeral" }`。标记前两条可缓存的 system 消息和最后一条可缓存的非 system 消息；消息须使用支持的角色，且 content 为非空字符串或非空数组。标记字符串 content 时会把 `system` / `user` / `assistant` / `tool` 消息转换为 text content part 数组；已有数组 content 则标记最后一个 part。如果模型本身已经支持隐式缓存，或上游不支持该显式缓存扩展字段，可在模型配置中设为 `false`。支持相同显式缓存扩展的非 DashScope provider 可设为 `true`。同时适用于 `/v1/messages` 和 `/v1/chat/completions` 路由。
     - `supportPdf`：可选，覆盖 OpenCode 模型发现和 Messages 到 Chat Completions 转换时的 PDF/document 支持能力。未配置时，识别匹配的 models.dev 模型 `modalities.input` 中的 `pdf`（遵循 `modelsDevProviderId`）、Copilot 实时模型的 `application/pdf` 媒体类型，以及 `codex` provider 的默认支持；其余情况为 `false`。设为 `true` 时发送 file part，设为 `false` 时即使目录支持 PDF 也会转成提示文本。
     - `toolContentSupportType`：可选，配置该模型的 tool result content 支持能力，值为 `array`、`image`、`pdf` 的数组。provider 侧未配置时默认只发送 string tool content。PDF 支持已启用但这里不包含 `pdf` 时，tool result 里的 file part 会被转成 user role 消息。Copilot 主链路同样默认只发送 string tool content，因为部分 Copilot 模型也不支持数组或图片形式的 tool content。
-    - `type`：可选，按模型覆盖 provider 的协议类型。支持 `anthropic`、`openai-compatible`、`openai-responses` 和 `google`。设置后，provider 的 `/v1/messages` 路由会使用该模型的 type 替代 provider 级别的 type 进行请求路由、认证头解析和上游端点选择。适用于 OpenCode Go 等上游对不同模型同时支持 OpenAI 兼容和 Anthropic Messages API 的 provider。覆盖 type 时，认证头按覆盖后 type 的默认值解析（Anthropic 默认 `x-api-key`；OpenAI 兼容/Responses 默认 `authorization`）。配置了 `azure-entra` 的 provider 在覆盖 type 时会保留 Entra bearer 凭证，而不会回退到覆盖后 type 的默认值。
-    - `contextWindow`：可选，模型合并到 Codex UA 模型列表时声明的上下文窗口 金额上限；例如 `1000000` 表示 1M token 上下文。用户未配置时依次使用发现元数据、models.dev 目录和 `256000`。
+    - `type`：可选，按模型覆盖 provider 的协议类型。支持 `anthropic`、`openai-compatible`、`openai-responses` 和 `google`。设置后，provider 的 `/v1/messages` 路由会使用该模型的 type 替代 provider 级别的 type 进行请求路由、认证头解析和上游端点选择。适用于 OpenCode Go 等上游对不同模型同时支持 OpenAI 兼容和 Anthropic Messages API 的 provider。只有未显式配置 `authType`，且服务未使用 Azure Entra 或 OAuth 认证时，才采用覆盖后协议的默认认证头（Anthropic 为 `x-api-key`，Google 为 `x-goog-api-key`，OpenAI 兼容/Responses 为 `authorization`）。显式配置的 `authType`、Entra bearer 凭据和 OAuth 认证方式保持不变。
+    - `contextWindow`：可选，模型合并到 Codex UA 模型列表时声明的上下文窗口 Token 上限；例如 `1000000` 表示 1M token 上下文。用户未配置时依次使用发现元数据、models.dev 目录和 `256000`。
     - `maxOutputTokens`：可选，Codex UA 模型列表中声明的最大输出 token 数。用户未配置时依次使用发现元数据、models.dev 的 `limit.output` 和 `32000`。经 Messages 适配的 Responses 请求未传 `max_output_tokens` 或传 null 时，使用此配置、目录上限或 `32000`；Copilot 请求使用模型声明的输出上限。目录匹配优先使用 `modelsDevProviderId`，否则按 provider 名称和官方地址选择。客户端显式传入的值优先。
     - `inputModalities`：可选，Codex 支持的输入类型；模型同时支持文本和图片时配置为 `["text", "image"]`。用户未配置时使用发现元数据或 models.dev 目录。GPT 模型继续使用原生 Codex catalog 或发现元数据。
     - `reasoningEfforts`：可选，Codex 支持的推理档位。配置和发现元数据均未提供时，使用 models.dev 目录，再回退到 `["high", "xhigh", "max", "ultra"]`。已知模型能力时，Provider Responses 请求中的不支持档位会被归一化为支持的档位。
@@ -112,7 +114,7 @@
 
   当目标配置为数组时，顶层生成接口（`POST /v1/messages`、`POST /v1/responses`、`POST /v1/chat/completions` 以及 `POST /v1beta/models/{model}:generateContent` / `:streamGenerateContent`）会读取该别名可选的 `modelMappingStrategies` 配置。默认策略 `"failover"` 按数组顺序选择候选。`"session-balanced"` 按会话 ID 的哈希把不同会话分配给健康目标，优先使用根会话 ID。无会话 ID 时按数组顺序选择。
 
-  可在桌面端或 Web Console 的高级配置 JSON 中设置，也可直接编辑 `config.json`。两个字段使用同一个模型别名。
+  单机文件模式可在桌面端或 Web Console 的高级配置 JSON 中设置，也可直接编辑 `config.json`。PostgreSQL 共享配置模式请使用运行中网关的 Web Console 可视化设置、admin API 或离线共享配置工具。两个字段使用同一个模型别名。
 
   ```json
   {
@@ -143,7 +145,9 @@
 
 - **extraPrompts：** 为指定模型补充提示词，格式为 `model -> prompt`。网关把 Messages 请求转换为 Responses 请求时，会把这段内容加到第一条系统提示词后面。对于 GPT-5.3+ 模型（如 `gpt-5.3-codex`、`gpt-5.4`、`gpt-5.5`），未显式配置时会自动使用内置的 commentary prompt。这段内置提示词会让模型在调用工具或继续思考前，先给用户一条简短的进度说明（commentary）。
 
-- **smallModels：** 为各个模型服务指定一个处理 Codex 会话标题的模型。`codex`、`copilot` 默认使用 `gpt-6-luna`；其他 provider 仅在配置同名键时切换（如 `smallModels.dashscope`）。模型须受对应 provider 支持；设为空字符串可禁用切换。标题提示词须出现在最后两个 input 项之一的 user `input_text` 中。`copilot` 也用于非 token-based 计费账户的 Claude Code 无工具预热；旧 `smallModel` 不再生效。
+- **smallModels：** 为各个模型服务指定处理 Codex 会话标题 `/v1/responses` 请求的模型。`codex`、`copilot` 默认使用 `gpt-6-luna`；其他 provider 仅在配置同名键时切换（如 `smallModels.dashscope`）。模型须受对应 provider 支持；空字符串仅禁用 Codex 标题请求切换。标题提示词须出现在最后两个 input 项之一的 user `input_text` 中。`smallModels.copilot` 也用于非 token-based 计费账户的 Claude Code 无工具预热；此值为空时，预热仍回退到 `gpt-6-luna`。旧 `smallModel` 不再生效。
+
+- **compactUseSmallModel：** 默认 `true`。Copilot Messages 流程中识别到的压缩请求使用 `smallModels.copilot`，该值为空时回退到 `gpt-6-luna`。设为 `false` 可让压缩请求保留原模型；此开关不影响标题请求切换或预热处理。
 
 - **claudeAutoModel：** Claude Code 后台自动审核使用的模型，作用于 `/v1/messages` 和 provider 的 Messages 路由。
 
@@ -160,7 +164,7 @@
 
 ### 上下文与 Token 计数
 
-- **opencodeModelContextWindow：** OpenCode 模型目录（携带 OpenCode User-Agent 的 `GET /v1/models`）中 `limit.context` 和已有 `limit.input` 的 金额上限，默认 `400000`。两个字段分别在超过上限时截断，较小值保持不变，未提供的 input 上限不会补填。不修改 `limit.output`、上游实际限制或其他客户端的模型目录。正数会向下取整；缺失、无效、零或负数回退到默认值。归一化仅在读取时生效，不回写此配置值。
+- **opencodeModelContextWindow：** OpenCode 模型目录（携带 OpenCode User-Agent 的 `GET /v1/models`）中 `limit.context` 和已有 `limit.input` 的 Token 上限，默认 `400000`。两个字段分别在超过上限时截断，较小值保持不变，未提供的 input 上限不会补填。不修改 `limit.output`、上游实际限制或其他客户端的模型目录。正数会向下取整；缺失、无效、零或负数回退到默认值。归一化仅在读取时生效，不回写此配置值。
 
 - **contextManagement：** 控制网关是否主动要求上游压缩上下文，对应 Responses API 的 `context_management` 参数。`messages` 作用于被翻译成 Responses API 的 Anthropic 风格 `/v1/messages` 请求，包括 `openai-responses` provider 的 Messages 路由，默认值为 `true`。`responses` 作用于 native `/v1/responses` 流量，包括 `provider/model` 别名和内置 `codex` provider，默认值为 `false`。只有在确认客户端支持 context management compaction 后，才建议在 Responses API 下启用 `responses`。启用后，请求体会带上 `context_management`，并在后续轮次中仅保留最新的压缩承载内容。代理仅为 `gpt-*` 模型添加 context management 并压缩历史；这两个配置开关对 Grok 等非 GPT 模型不生效。
 
@@ -176,7 +180,7 @@
 
 - **modelReasoningEfforts：** `/v1/messages` 请求的模型级默认推理强度。仅当请求没有传入 `output_config.effort` 时，该配置才会生效。
   - **优先级：** 请求中的 `output_config.effort` > `modelReasoningEfforts[model]` > 内置默认值（GPT-5.3+ 模型为 `xhigh`，其他模型为 `high`）。
-  - **转发字段：** 走 Copilot 原生 Messages API 时，最终值写入 `output_config.effort`；转换为 Responses API 时，最终值写入 `reasoning.effort`。
+  - **协议转换：** Copilot 原生 Messages 使用 `output_config.effort`，Responses 使用 `reasoning.effort`。档位按目标协议转换，已知模型能力时还会归一化为该模型支持的档位。例如，原生 Anthropic Messages 将配置中的 `none`/`minimal` 转为 `low`、`xhigh` 转为 `max`；Anthropic 的 `max` 转为 Responses 的 `xhigh`。
   - **配置可选值：** `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。
 
 - **noEncryptedOutputModels：** 不支持 Responses 输出加密内容的 Copilot 模型 ID 名单。仅对名单内的模型移除请求 `include` 中的 `output.encrypted_content`；默认 `[]`，省略或留空时所有模型均原样透传该字段。按模型映射后的最终上游模型 ID 精确匹配，HTTP 和 WebSocket 请求均生效。其他 include 项（包括 `reasoning.encrypted_content`）保持不变。仅作用于 GitHub Copilot，不影响内置 `codex` 或第三方 provider。
@@ -208,6 +212,8 @@
 
   Responses WebSocket 服务端会在连接建立 60 分钟后将其关闭，因此网关在连接池中的连接满 55 分钟后不再复用，下一个请求会建立新连接。
 
+  单机文件模式下，启动时会将旧 `responsesTransport` 迁移为 `upstreamTransport`，将 `headersTimeoutMsV2` 改为 `headersTimeoutMs`，并从保存的 `config.json` 中移除旧键；PostgreSQL 共享配置模式仅在读取时归一化，不会自动回写数据库。两个配置块同时存在时，以 `upstreamTransport` 为准；在选中的配置块中，`headersTimeoutMs` 优先于 `headersTimeoutMsV2`。
+
   升级后，`config.json` 中已保存的 `websocketPoolIdleTimeoutMs` 优先生效。旧配置中的 `60000` 可改为 `270000` 毫秒，将空闲超时设为 4 分 30 秒。
 
 ### 联网搜索
@@ -227,6 +233,10 @@
   探测条件共用来源、tier 或 Fusion 版本、完整题面和 SHA-256 标识。每轮在历史命中条件与其他题面之间分配请求，并继续轮换条件；旧条件返回其他模型时继续寻找缺失目标。Auto 每档每轮最多发送 10 次，Fusion 每轮最多发送 10 次，续期首次尝试与失败尝试均计入预算，请求间隔至少 3 秒。轮次结束仍有缺失目标时，90 秒冷却结束自动开始下一轮，无需客户端发起请求。429 与 Fusion 5xx 的有效 `Retry-After` 优先于网络退避。401 暂停两个来源，403 暂停对应来源，等待凭据变化后恢复；Fusion 不可用不会暂停 Auto。上游决定实际模型，预算耗尽时报告缺失目标。每条有效配对按服务端 `expires_at` 提前 5 分钟刷新；历史观察不会恢复 token，也不会计入当前有效覆盖。凭据变化立即使旧配对失效，旧身份的迟到响应不会登记或记为当前成功。每次进入折扣重试流程最多发送 Fusion、Auto 和无 token 请求各一次。明确的会话 token 拒绝可触发降级；普通 HTTP 400 请求参数错误保持原响应和有效配对。`belong`、TLS 与协议兼容重试仍由各自处理流程负责。
   条件历史按监听实例与写入者分别保存到 `probe-history/<instanceId>/<writer>/conditions.json` 和 `runs/YYYY-MM-DD.jsonl`，目录位于当前 `COPILOT_API_HOME` 或默认应用目录的 OAuth 命名空间内。runtime 使用 `runtime` 写入者，tester 使用独立运行 ID，读取时合并条件及观察记录。完整题面只在通过凭据检查后保存到条件文件，标准输出不包含题面、源码、token 或认证头。历史条件可在重启后重新发送并获取当前 token，历史模型与费用只表示对应日期的观察。真实优惠依据上游 `copilot_usage` 及同模型无 token 对照核对，预期优惠不会再次乘入费用。
   启动输出一次 `wanted`；`obtained` 为当前身份下至少有一个有效候选的模型并集，`missing` 为 `wanted` 中没有有效候选的模型；另输出 `fusion_obtained`、`auto_obtained`、`fusion_missing`、`auto_missing` 显示来源覆盖。等待预算到期输出快照，最终列表未变化时不重复输出；启动结果与快照保留完整双来源列表。单来源轮次开始时只输出 source、reason 与该来源 missing，结束时只输出 source、该来源本轮新增的 added 与 missing，added 不包含另一来源。首次取得某模型与来源的有效候选、10% 升至 30%、过期或拒绝后的重新取得、定时器或显式刷新成功使用 info；后台补采重复覆盖尚有效的同来源候选只记 debug，仍更新 token、到期时间与刷新定时器，有效候选登记成功后才输出续期 INFO。取得、升级、失效、续期与逐请求选择字段限于模型 ID、source（`fusion`/`auto`/`none`）、expected_discount、升级时的 previous_discount、endpoint、transport 与固定 reason；逐请求日志由 HTTP 与 WebSocket 共用 auto-session 导出函数输出，常规模型 ID 去除外围双引号，异常模型 ID 保留 JSON 引号与安全转义，控制字符按 JSON 转义保持单行；仅在 TTY 且启用颜色时正常模型 ID 与 IN 同色、命中绿色、未命中黄色，`NO_COLOR` 或非 TTY 为纯文本；WebSocket 不传 selection，记录 `transport=websocket`。不输出 token、header、题面或 session 标识。预期折扣表示本次携带 token 的来源，真实费用沿用上游 `copilot_usage` 字段，不重复乘 30%/10%。同一探测点连续相同网络错误首次输出 warning，重复使用 debug，恢复时输出一次结果。过期与旧凭据配对不计入取得列表。
+
+### 遥测
+
+- **telemetry：** 默认关闭。仅布尔值 `true` 启用 Copilot 采样遥测；省略、设为 `false` 或使用无效值时均保持关闭。
 
 ### 客户端版本
 
@@ -256,7 +266,9 @@
 
 **Codex 目录响应** 对低于 `0.166.0` 或无法识别版本的客户端应用 1 MiB JSON 上限，此时优先保留显式选择的模型。候选超过 20 个时，未配置 `agentsModels` 的来源应用默认排除名单。使用 `x-full-model-catalog: true` 导出完整目录时，跳过大小和默认排除限制，并遵守启停状态、显式名单及仅输出图片模型的过滤规则。
 
-**Provider 管理：** 桌面端“高级配置”前的“Provider 管理”标签页可启停已配置的 provider、编辑“Coding Agent 展示模型”名单，服务停止时也可使用；授权页也保留管理入口。CLI 命令为 `copilot-api provider enable <name>` 和 `copilot-api provider disable <name>`，支持 `--api-home`。`enabled` 控制所有客户端的 Provider 路由，`agentsModels` 按上述图片模型规则筛选 Codex、Claude Code、DeepSeek 和 OpenCode 的发现列表。停用保留凭据和模型配置；Copilot 继续使用独立授权方式。
+**Provider 管理：** 单机文件模式下，桌面端“高级配置”前的“Provider 管理”标签页可启停已配置的 provider、编辑“Coding Agent 展示模型”名单，服务停止时也可使用；授权页也保留管理入口。该模式的本地 CLI 命令为 `copilot-api provider enable <name>` 和 `copilot-api provider disable <name>`，支持 `--api-home`。`enabled` 控制所有客户端的 Provider 路由，`agentsModels` 按上述图片模型规则筛选 Codex、Claude Code、DeepSeek 和 OpenCode 的发现列表。停用保留凭据和模型配置；Copilot 继续使用独立授权方式。
+
+PostgreSQL 共享配置模式通过运行中网关的 Web Console 可视化设置、admin API 或离线共享配置工具管理服务。该模式不支持本地 provider CLI，也不能在服务停止时通过桌面端编辑共享配置。
 
 **添加自定义模型：** 在桌面端或 Web 控制台的 Provider 管理页面，打开“模型与策略”并选择“添加自定义模型”。DashScope、DeepSeek、Kimi、OpenRouter、xAI 及绑定 models.dev 的自定义 Provider 可填写不带网关前缀的上游模型 ID，并至少设置一项模型参数。支持自定义定价时也可选填价格。点击“添加到草稿”，再点击顶部“保存”。无需等待 models.dev 收录，只有已填写的字段会覆盖现有设置。若使用指定模型模式，还需勾选新模型才能向编程助手展示。
 
@@ -264,9 +276,9 @@
 
 ![Provider 管理界面](../../screenshots/provider-management.png)
 
-手动修改文件后，请重启服务，或调用 `/admin/config/reload` 使配置生效。桌面端使用“保存并应用”时会自动刷新，服务停止时保存则在下次启动生效。
+单机文件模式下，手动修改文件后，请重启服务，或调用 `/admin/config/reload` 使配置生效。桌面端使用“保存并应用”时会自动刷新，服务停止时保存则在下次启动生效。
 
-内置 GitHub Copilot 也支持统一管理：`providers["github-copilot"]` 支持 `enabled`、`agentsModels` 和 `accountStrategy`，沿用内置的 URL 和认证方式。旧配置没有这一项时默认启用，继续使用已有 GitHub 登录凭据。使用 `copilot-api provider disable github-copilot` / `copilot-api provider enable github-copilot`，或在 Providers 页面切换后保存并重启网关。禁用会跳过 Copilot 初始化，从所有客户端的模型列表移除其模型并拒绝 Copilot 请求，其他启用的 provider 可继续使用。
+内置 GitHub Copilot 也支持统一管理：`providers["github-copilot"]` 支持 `enabled`、`agentsModels` 和 `accountStrategy`，沿用内置的 URL 和认证方式。旧配置没有这一项时默认启用，继续使用已有 GitHub 登录凭据。单机文件模式可使用 `copilot-api provider disable github-copilot` / `copilot-api provider enable github-copilot`，或在桌面端 Providers 页面切换后保存并重启网关；PostgreSQL 共享配置模式通过上述共享配置入口管理。禁用会跳过 Copilot 初始化，从所有客户端的模型列表移除其模型并拒绝 Copilot 请求，其他启用的 provider 可继续使用。
 
 
 ### Codex 多 Agent 兼容性
@@ -293,12 +305,12 @@ Codex CLI 显式 feature 配置可能优先于已记录的会话版本和模型�
 
 ### 桌面端配置编辑器
 
-打开**高级配置**，可以通过分组表单或完整 JSON 编辑 `config.json`。两种模式共用一份草稿，切换主标签页时保留未保存的修改。页面显示的实际文件路径遵循当前 `--api-home` / `COPILOT_API_HOME` 设置。
+单机文件模式下，打开**高级配置**，可以通过分组表单或完整 JSON 编辑 `config.json`。两种模式共用一份草稿，切换主标签页时保留未保存的修改。页面显示的实际文件路径遵循当前 `--api-home` / `COPILOT_API_HOME` 设置。以下文件编辑与停服保存行为仅适用于单机文件模式。PostgreSQL 共享配置模式不支持桌面端完整 JSON 编辑或停服本地保存，请使用运行中网关的 Web Console 可视化设置、admin API 或离线共享配置工具。
 
 - **恢复默认值**会删除与当前默认值不同的显式覆盖。已经等于默认值的显式配置显示为**默认值**，没有单独的重置入口，**本组恢复默认**也会保留该键。本组恢复默认会保留密钥，密钥需要单独明确移除。数字框清空表示继承默认值；若已保存的值本身就是该默认值，则继续保留显式键。空字符串仍遵循各字段已有的禁用或默认路由语义，自定义 Claude 自动模型清空表示禁用该替换。
 - JSON 默认脱敏且只读，开启**显示敏感值并编辑**后才能完整编辑；变更预览也会隐藏密钥。
 - 保存时校验已知字段、保留扩展字段，并检查文件是否被外部修改。没有未保存更改时，返回此页面会读取最新文件。发生冲突后可选择**加载最新并保留草稿**，独立修改会合并，同一字段被双方修改时需要明确选择草稿值或磁盘值后再保存；也可选择**重新加载并放弃更改**。
-- 服务本身能归一化处理、且本次未修改的旧值（如空 API Key 条目、无效上下文上限）只显示提示，不阻止修改其他字段；新输入的无效值仍会拦截。保存会将整个 JSON 文件统一为两个空格缩进，并在末尾补一个换行。
+- 服务本身能归一化处理、且本次未修改的旧值（如无效的 `upstreamTransport.headersTimeoutMs` 或 `opencodeModelContextWindow` 值）只显示提示，不阻止修改其他字段；新输入的无效值仍会拦截。保存会将整个 JSON 文件统一为两个空格缩进，并在末尾补一个换行。
 - 服务运行时，**保存并应用**会刷新配置；刷新失败与保存成功分别显示，可通过**重试应用**再次刷新。服务停止时仍可保存，下次启动生效。
 - 服务商在 Providers 页管理，客户端密钥在旁边独立的 API Keys 页管理。桌面端和 Web Console 支持每页 20、50 或 100 个 Key，以及不区分大小写的名称搜索；仅刷新当前页的用量，分页列表只返回掩码预览；编辑和复制操作按需读取单个完整密钥。运行环境、代理、外观等桌面设置继续保存在 `desktop-config.json`。
 
@@ -360,5 +372,5 @@ Anthropic 预算换算是网关策略：不超过 2,048 token 的预算映射到
 - 使用[原生集群版](docker.md#集群版本)时，各节点可设置相同的 `COPILOT_API_REDIS_URL`（`redis://` 或 `rediss://`），使用同一个私有 Redis 数据库，并保持各实例的 Client API Key ID 和限流规则一致。请使用本部署独享的数据库、`noeviction` 淘汰策略，并预留足够内存。不设置时继续使用进程内存，Node/Electron 默认方式不变。更换后端需要重启，已有计数不会迁移。
 - 就限流而言，仅共享 60 秒 RPM/TPM 窗口和并发租约，不共享消费预算、SQLite 历史、认证或 WebSocket 连接。Redis 不可用时，配置了限流的请求返回 503，不会降级放行；续约失败会取消进行中的请求，进程崩溃后的租约在 60 秒内过期。限流不是精确计费：Redis 中断期间上报的用量可能无法记入限流窗口。通过 Docker 部署 Redis 时，将宿主机数据目录挂载到 `/data`，使用 `redis-server --appendonly yes --appendfsync everysec --save ""` 启用 AOF 持久化，限制为私网连接并启用认证；未持久化的数据在 Redis 重启后会丢失。
 - 请求结束后按实际用量立即累计，后续请求读取最新额度；额度耗尽返回 `429`。已放行的并发或长请求仍会结算，因此属于软额度。
-- 用量明细沿用 SQLite，额度累计每 5 秒保存，正常退出时再保存一次。重启补算已落库但尚未汇总的明细；清理历史明细不恢复额度。
+- 默认 SQLite 后端将用量明细存入 SQLite，额度累计每 5 秒及正常退出时保存；启动时补算已保存但尚未汇总的明细。PostgreSQL 后端在同一事务内原子写入用量明细与额度账本。清理历史明细不恢复额度。
 - 未开启用量隔离时，普通 Key 的 `/token-usage` 返回全部用量，包含未归属历史。开启 `auth.isolateApiKeyUsage: true` 后仅返回自己的记录，且不能查询订阅额度。Admin Key 可通过 `/admin/token-usage` 查询全部，或用 `api_key_id` 筛选；`__unattributed__` 对应旧历史和未认证请求。旧历史不会被强行分摊给某个 Key。

@@ -1,63 +1,42 @@
-# Image API Reference (`copilot-api`)
+# 图片 API 与路由护栏
 
-## Endpoints
+顶层接口为 `POST /v1/images/generations` 与 `POST /v1/images/edits`，也提供省略 `/v1` 的别名。指定 provider 使用 `POST /:provider/v1/images/generations` 或 `POST /:provider/v1/images/edits`。
 
-- Top-level:
-  - `POST /v1/images/generations` (alias: `/images/generations`)
-  - `POST /v1/images/edits` (alias: `/images/edits`)
-- Provider-scoped:
-  - `POST /:provider/v1/images/generations`
-  - `POST /:provider/v1/images/edits`
+## 认证条件
 
-Authentication uses `Authorization: Bearer $GITHUB_COPILOT_API_KEY`. Loopback gateways without `auth.apiKeyConfigs` allow unauthenticated requests; protected and non-loopback gateways require a valid gateway key.
+请求使用 `Authorization: Bearer $GITHUB_COPILOT_API_KEY`。CLI 未配置 key 时会拦截非-loopback 网关请求；`--dry-run` 只预览。CLI 的 hostname 检查不代表服务端认证策略。
 
-## Gateway routing rules
+服务端仅在未配置 API keys 且 `allowWhenNoApiKeys: !networkExposed && !usesSharedConfig()` 成立时允许这些接口匿名访问。集群／共享配置模式即使使用 loopback 地址也需要 key。策略来源是 `src/server.ts`。
 
-1. **Model mappings first:** Top-level routes resolve `modelMappings` before provider selection.
-2. **Automatic default selection:** Only an omitted/blank `model` or bare `gpt-image-2` triggers automatic fallback across enabled providers in order:
-   1. `codex` -> `gpt-image-2`
-   2. `github-copilot` -> `gpt-image-2.5-flare`
-   3. `xai` -> `grok-imagine-image-2.0`
-   Returns `404` if no image provider is enabled/available.
-3. **Explicit `provider/model` aliases:** Pin the named provider and preserve the upstream model ID without falling back to another provider (e.g. `codex/gpt-image-1.5`, `github-copilot/gpt-image-2.5-flare`, `xai/grok-imagine-image-2.0`).
-4. **Other bare model names:** Forwarded directly to `codex` as-is.
-5. **Provider-scoped paths (`--provider <name>`):** Always target that provider; built-in providers fill their default model only when `model` is omitted/blank. Note: for xAI image **generation**, prefer top-level `--model xai/grok-imagine-image-2.0` so `copilot-api` translates OpenAI parameters (`size`, `quality`) and ensures `b64_json` output; provider-scoped `/xai/v1/images/generations` forwards native xAI JSON directly.
+## 模型选择与能力
 
-## Model & provider comparison
+顶层接口先应用 `modelMappings`，再选择 provider；选择规则见 `src/routes/images/default-model.ts`。
 
-| Target / Model | Quality | Sizes / Resolution | Special capabilities & limits |
-| --- | --- | --- | --- |
-| `gpt-image-2` (`codex`) | `low`, `medium`, `high`, `auto` | `auto` or flexible `WIDTHxHEIGHT` (see constraints below) | Always high input fidelity (do not pass `input_fidelity`). No native `background=transparent`. Supports animated GIF (`output_format=gif`, `frame_count` 2-64, `frame_duration_ms` 20-2000) on `generate`. |
-| `gpt-image-1.5` (`codex`) | `low`, `medium`, `high`, `auto` | `1024x1024`, `1536x1024`, `1024x1536`, `auto` | Supports `background=transparent` (`png`/`webp`) and `input_fidelity` (`low`/`high`, preserves first 5 inputs at high fidelity). |
-| `gpt-image-1` / `gpt-image-1-mini` (`codex`) | `low`, `medium`, `high`, `auto` | `1024x1024`, `1536x1024`, `1024x1536`, `auto` | Legacy GPT Image compatibility (`input_fidelity` supported). |
-| `github-copilot/gpt-image-2.5-flare` | `low`, `medium`, `high`, `auto` | OpenAI-compatible sizes (`auto`, `1024x1024`, `1536x1024`, `1024x1536`) | Uses GitHub Copilot OAuth token; JSON and multipart edits supported; no GIF output. |
-| `xai/grok-imagine-image-2.0` | `low`, `medium`, `auto` (`high`/`hd` map to `medium`) | `size` translated to `aspect_ratio` + `resolution` (`1k`/`2k`); or pass `--aspect-ratio` / `--resolution` directly | Max **5** edit images. No `mask`, no `file_id`, no streaming, no GIF. Gateway returns `b64_json` by default (downloading from `imgen.x.ai` if upstream returned a URL). |
+| 请求方式 | 行为 |
+| --- | --- |
+| 未提供模型、空模型或裸 `gpt-image-2` | 按 Codex → GitHub Copilot → xAI 顺序选择可用 provider，分别使用 `gpt-image-2`、`gpt-image-2.5-flare`、`grok-imagine-image-2.0` |
+| 显式 `provider/model` | 固定对应 provider 与上游模型，不自动更换 provider |
+| 其他裸模型名 | 直接交给 Codex |
+| provider-scoped 路径 | 固定对应 provider；内置 provider 在未提供模型时补充自身默认模型 |
 
-## `gpt-image-2` size constraints
+网关在发送请求前选定 provider；上游请求失败时不切换 provider 重试。严格要求 GIF、尺寸或其他模型能力时，显式指定 `provider/model`，并按该模型的参数规则执行。
 
-`gpt-image-2` accepts `auto` or any `WIDTHxHEIGHT` satisfying all four rules:
+- GIF 使用 Codex `gpt-image-2`；GitHub Copilot 与 xAI 不提供该输出能力。
+- 原生透明背景及 `input_fidelity` 使用支持它们的模型，例如 Codex `gpt-image-1.5`；`gpt-image-2` 不接受这两项能力请求。
+- xAI 不支持 mask、GIF、streaming 或 `file_id`；编辑最多使用 5 张图片。尺寸在顶层请求中转换为 `aspect_ratio` 与 `resolution`，不等同于 Codex 的自由尺寸能力。
 
-- Maximum edge length `<= 3840px`
-- Both width and height are multiples of `16px`
-- Long-edge to short-edge ratio `<= 3:1`
-- Total pixels between `655,360` and `8,294,400`
+设置尺寸等 CLI 参数前，查看脚本 `--help` 与对应模型的限制。
 
-Popular valid sizes:
-- `1024x1024` (fast square draft)
-- `1536x1024` (landscape)
-- `1024x1536` (portrait)
-- `2048x2048` (2K square)
-- `2048x1152` (2K widescreen)
-- `3840x2160` (4K landscape)
-- `2160x3840` (4K portrait)
-- `auto`
+## xAI transport
 
-## Edit transport & upload limits
+- 顶层请求兼容 OpenAI Images 格式；网关将 xAI 请求转换为 native 参数，并在需要时将响应转换为 `b64_json`。
+- provider-scoped 图片生成 JSON 直接发送 native xAI payload；需要 OpenAI 参数转换时使用顶层 `--model xai/grok-imagine-image-2.0`。
+- provider-scoped 图片编辑 JSON 也要求 native xAI 格式；multipart 编辑会进行 xAI 转换。CLI 的通用 JSON `images` 格式不能直接当作 native xAI JSON。
 
-- **Multipart (`multipart/form-data`, CLI default):** Supported across top-level `/v1/images/edits`, `/codex/v1/images/edits`, `/github-copilot/v1/images/edits`, `/xai/v1/images/edits`, and custom providers. Gateway limits: **128 MiB** total, **64 MiB** per file, up to **16** files (up to **5** for xAI).
-- **JSON (`--transport json`):** Sends `images: [{ image_url: "data:image/...;base64,..." | "https://..." }]` and optional `mask: { image_url }`. Note that provider-scoped `/xai/v1/images/edits` with JSON expects native xAI JSON format, whereas multipart on `/xai/v1/images/edits` automatically applies xAI translation — prefer default `multipart` transport unless targeting a JSON-only endpoint.
+## xAI URL 转 `b64_json`
 
-## Response decoding
+转换逻辑见 `src/services/xai/images.ts`。请求 `b64_json`、上游仅返回 URL 时，网关只接受 HTTPS `imgen.x.ai`，URL 不得包含凭据或非默认端口。下载禁用 redirect，不发送网关 key，并将响应限制为 32 MiB；声明长度与流式读取均受此限制。
 
-- Gateway responses contain OpenAI-compatible `data[]` items with `b64_json` and/or `url` (plus optional `revised_prompt`).
-- `scripts/image_gen.mjs` decodes `b64_json` directly and writes atomically; when a provider returns a `url`, it downloads the image without forwarding `GITHUB_COPILOT_API_KEY` to the external host.
+不受信 URL、redirect、下载失败、空响应、超限等无法取得图片的情况返回 HTTP `502`，错误为 `Failed to retrieve xAI image output as b64_json`。请求 `response_format: "url"` 时不进行此转换。该 CDN 限制属于网关转换逻辑，不应扩大为所有 provider 或 CLI 的统一下载规则。
+
+CLI 可直接解码 `b64_json`；从外部 URL 下载输出时也不向图片主机发送 `GITHUB_COPILOT_API_KEY`。

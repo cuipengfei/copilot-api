@@ -84,7 +84,7 @@ QUOTA gemini-weekly: 94%
 | 指标 | 含义 |
 | --- | --- |
 | `SUB N RUN` | 官方 Statusline JSON 中正在运行的子 Agent 数量 |
-| `N FOUND` | 从本地日志和元数据中发现的普通子 Agent 会话数，包含嵌套子 Agent |
+| `N FOUND` | CLI 当前子 Agent 列表长度与本地发现的普通子会话数量中的较大值（`Math.max`）；本地计数包含嵌套子 Agent，两组数据未合并去重 |
 | `WORKFLOW AGENTS N` | 从本地任务日志和报告中发现的 Workflow Agent 会话数，按 ID 去重 |
 | `CTX` | AGY 上报的主 Agent 上下文使用率（与 `/context` 一致），括号内为最近一次请求的实际输入 Token 数 |
 | `IN / OUT` | 主会话及已发现的普通子 Agent、Workflow Agent 的 Token 累计 |
@@ -98,7 +98,7 @@ AGY 写出子会话 ID 后，状态栏就能更新计数。Workflow Agent 的会
 
 - 状态来源：AGY 通过 stdin 传给状态栏的 JSON。
 - 累计统计读取本地 `transcript_full.jsonl` / `transcript.jsonl`、子 Agent 关系元数据和任务日志尾部。
-- 本地缓存：仅保存数字统计和子会话 ID，避免每次重复解析。
+- 本地缓存：保存数字统计、子会话 ID、日志文件路径和文件状态元数据，避免重复解析未变化的日志；不包含会话正文。
 - 不请求 Google 内部接口，不读取凭据，也不连接 copilot-api 网关。
 
 ## 管理、更新与卸载
@@ -118,7 +118,7 @@ agy plugin uninstall copilot-api-statusline
 
 - `GEMINI_HOME` 用来指定原 `~/.gemini` 目录。安装器在该目录下写入 `antigravity-cli/settings.json`。
 - `ANTIGRAVITY_CLI_HOME` 用来指定状态栏读取 `brain/` 日志和写入 `statusline-cache/` 缓存的上级目录。
-- `ANTIGRAVITY_BRAIN_DIR`：覆盖会话日志根目录。
+- `ANTIGRAVITY_BRAIN_DIR`：优先搜索的会话日志根目录；找不到日志时，仍会继续搜索其他已知位置。
 - `ANTIGRAVITY_STATUSLINE_CACHE`：覆盖本地数字统计缓存目录。
 
 ## 开发与排查

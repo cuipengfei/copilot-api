@@ -1,87 +1,21 @@
 ---
 name: copilot-api-web-search
-description: Run grounded web searches, open and inspect web pages, find patterns within pages, follow page links, and query structured data (finance, weather, sports, time) through a running copilot-api gateway (/v1/alpha/search and /:provider/v1/alpha/search) using GITHUB_COPILOT_API_KEY and COPILOT_API_BASE_URL. Use when the user wants live web search, page reading, multi-turn search/open/find sessions, or alpha search via copilot-api (also triggers on web search, alpha search). Do not use for reading local files, inspecting git history, or calling non-search model APIs.
+description: 仅当明确要求通过 copilot-api 网关执行搜索、读页、多轮 alpha-search 或 structured lookup 时使用。
 ---
 
-# Copilot API Web Search Skill
+# Copilot API 网关搜索
 
-Run structured, session-aware web search and page inspection through a running `copilot-api` gateway (`/v1/alpha/search`) via the bundled zero-dependency Node.js/Bun CLI (`scripts/web_search.mjs`).
+通过随 skill 提供的 `scripts/web_search.mjs` 执行网关 alpha-search，使用 Node.js 20+ 或 Bun。普通搜索、本地文件查询及已有 GitHub 专用工具的任务不由本 skill 接管。
 
-## When to use
+## 执行流程
 
-- Run one or more web searches and retrieve grounded snippets with `ref_id` citations
-- Open a URL or a previously returned `ref_id` to inspect page content
-- Find a specific text pattern inside an opened page or URL
-- Follow a numbered link (`click`) from an opened page snapshot
-- Query structured lookups: `finance`, `weather`, `sports`, or `time`
-- Run combined multi-command alpha-search requests in a single turn (`raw`)
+1. **选择操作。** 网页发现用 `search`；读 URL 或结果用 `open`；查页内文字用 `find`；跟随页面链接用 `click`；金融、天气、体育与时间查询用 `structured`；同次组合多类命令用 `raw`。命令入口见 [CLI 用例](references/cli.md)。用 `raw` 时，先按 [schema](references/api.md#请求与响应定义) 确认每类命令所需字段。
+2. **确定路由与访问。** 指定 provider、使用非默认模型、未配置 key 或使用共享配置网关时，先读 [API 护栏](references/api.md)。固定 DeepSeek 使用 provider-scoped `--provider deepseek`；顶层 `deepseek/<model>` 仍可能先由 Codex priority 处理。复杂组合请求可先用 `--dry-run` 查看 payload。
+3. **执行并保持 session。** 保存返回的 Session ID，后续 `open`、`find`、`click` 使用同一 `--session-id` 与响应中的实际 `ref_id`。Responses fallback 的引用仅在当前网关进程内有效；进程重启、切换节点或引用失效后，重新搜索或打开原 URL。完成标准：每个后续操作引用可用的页面或 URL。
+4. **按来源交付。** 需要机器读取时用 `--format json`；报告结论时引用实际来源 URL，区分结果、warning 与未确认信息。完成标准：每项事实有来源，不把不支持操作的 warning 当作成功结果。
 
-## When not to use
+## 凭据与保存
 
-- Searching local repository code or reading local files (use local file/search tools)
-- Inspecting GitHub PRs/issues when `gh` or a dedicated GitHub integration is better suited
-- Tasks that require authenticated private intranet sites the upstream search backend cannot reach
+`COPILOT_API_BASE_URL` 指定网关地址，`GITHUB_COPILOT_API_KEY` 提供 Bearer key。凭据在本地环境配置，不进入聊天、日志或 CLI flags。认证失败时按 [认证条件](references/api.md#认证条件) 处理；CLI 接受 loopback 不等于服务端允许匿名访问。
 
-## Quick start
-
-Resolve `<SKILL_DIR>` relative to this `SKILL.md` (in this repository: `.agents/skills/copilot-api-web-search`):
-
-```bash
-export WEB_SEARCH=".agents/skills/copilot-api-web-search/scripts/web_search.mjs"
-```
-
-Run with `node` (Node.js 20+) or `bun` — no `npm install` or Python packages required:
-
-```bash
-node "$WEB_SEARCH" search --query "copilot-api web search" --response-length medium
-```
-
-## Decision tree
-
-1. **Need web discovery?** Start with `search --query "<q>"` (repeatable for multiple queries).
-2. **Need to read a returned result?** Reuse the printed `Session ID` with `open --session-id <id> --ref turn0search0` (or open any direct `https://...` URL).
-3. **Need a specific passage on a page?** Reuse `--session-id` with `find --ref turn0view0 --pattern "<term>"`.
-4. **Need to follow a link from an opened snapshot?** Reuse `--session-id` with `click --ref turn0view0 --link-id <n>`.
-5. **Need finance / weather / sports / time?** Use `structured` with the matching flags.
-6. **Need multiple command types in one turn?** Use `raw --commands-json '...'` or `--commands-file <path>`.
-
-## Workflow
-
-1. Check whether `COPILOT_API_BASE_URL` (default `http://localhost:4141`) and `GITHUB_COPILOT_API_KEY` are configured when targeting a protected or non-loopback gateway.
-2. For complex or multi-command queries, optionally preview with `--dry-run` first.
-3. Run `search` (or `open` / `structured`) with crisp, focused queries. Prefer `--response-length short` for quick lookups and `medium`/`long` for research.
-4. Capture the returned `Session ID` whenever you plan follow-up `open`, `find`, or `click` calls — `ref_id` references (`turn0search0`, `turn0view0`) are scoped to the session `id`.
-5. Use `--format json` when you need machine-readable `results[]` (`ref_id`, `title`, `url`, `snippet`, `domain`) or want to inspect raw provider fields.
-6. Report grounded findings with the cited URLs and distinguish verified search results from any warnings returned by the gateway (for example, `image_query` or `screenshot` warnings on the GitHub Copilot Responses fallback).
-
-## Provider routing & defaults
-
-`copilot-api` routes `POST /v1/alpha/search` according to gateway configuration:
-
-- **Codex priority (default):** When `alphaSearchCodexPriority` is enabled and `codex` is configured, top-level requests prefer native Codex Alpha Search; non-`gpt*` model names default to `gpt-6-luna`.
-- **Explicit provider targeting:** Pass `--model codex/<model>`, `--model deepseek/<model>`, or `--provider <name>` (calls `/:provider/v1/alpha/search`). Official DeepSeek providers use native DeepSeek Alpha Search.
-- **Responses web-search fallback:** When Codex is unavailable and the target is not native DeepSeek, the gateway fulfills `search_query`, `open`, `click`, `find`, `finance`, `weather`, `sports`, and `time` via Responses `web_search` (redirecting Messages-backed models to `alphaSearchModel`, default `gpt-6-luna`).
-
-Default CLI model is `gpt-6-luna`. Override with `--model` or `--provider` when you need a specific backend.
-
-## Environment & security
-
-- `GITHUB_COPILOT_API_KEY`: gateway API key sent as `Authorization: Bearer <key>`. Matches `copilot-api`'s shared client key variable used across Codex, OpenCode, and DeepSeek Harness.
-  - Optional only when calling a local loopback gateway (`localhost`, `127.0.0.1`, `::1`) without `auth.apiKeyConfigs`.
-  - Required for non-loopback gateways and for any gateway with `auth.apiKeyConfigs` configured.
-- `COPILOT_API_BASE_URL`: optional gateway root URL (default `http://localhost:4141`).
-- Never ask the user to paste their full API key into chat, never echo `GITHUB_COPILOT_API_KEY`, and never pass keys via CLI flags.
-
-If authentication fails (HTTP 401/403) or the key is missing for a remote gateway, instruct the user to set `GITHUB_COPILOT_API_KEY` locally in their shell environment and confirm when ready.
-
-## Guardrails
-
-- Use `scripts/web_search.mjs` directly; do not write one-off curl/fetch wrapper scripts unless the user asks for one.
-- Keep session IDs consistent across multi-turn `search` -> `open` -> `find`/`click` workflows.
-- When saving output with `--out`, the script refuses to overwrite an existing file unless `--force` is passed.
-
-## Reference map
-
-- `references/cli.md`: subcommands, flags, and multi-turn CLI recipes.
-- `references/api.md`: `copilot-api` `/v1/alpha/search` routing, request schema, fallback limits, and billing notes.
-- `scripts/web_search.mjs`: standalone zero-dependency Node.js/Bun CLI.
+保存搜索输出时优先使用临时目录；只有用户要求工作区文件时才指定该位置，覆盖已有文件须有明确授权。

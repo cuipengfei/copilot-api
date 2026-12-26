@@ -1,76 +1,58 @@
 ---
 name: desktop-promo-media
-description: Generate or refresh Copilot API promotional media from a running local Desktop/gateway instance — including a 1280x640 GitHub Social Preview PNG (from docs/hero/copilot-api-hero.svg) and a ~30s sanitized 1280x720 H.264 Desktop demo MP4 (light or dark theme, English or Chinese). Use whenever preparing release showcases for GitHub README, X, Reddit, Linux.do, or V2EX.
+description: 生成或更新 Copilot API Social Preview PNG 与 Desktop 演示视频，用于发布展示；按素材类型选择导出流程并审核数据真实性和隐私。
 ---
 
-# Desktop Promo Media
+# Desktop 展示素材
 
-Generate release-ready promotional assets locally without committing large binaries or exposing credentials:
+两类素材分别执行：Social Preview 从 SVG 导出；演示视频使用构建后的 Desktop renderer 在隔离窗口录制，不能称为原 Desktop 窗口 capture。
 
-1. **GitHub Social Preview PNG (`1280x640`)** rendered cleanly from `docs/hero/copilot-api-hero.svg` via the workspace Electron runtime.
-2. **Desktop Demo Video (`1280x720`, 30fps, H.264 `yuv420p`, `+faststart`)** captured offscreen from the built Desktop renderer (`desktop/out/renderer`) using sanitized read-only data from the running local gateway.
+## Social Preview
 
-## Prerequisites
-
-- Build the Desktop renderer if `desktop/out/renderer/index.html` is missing or outdated:
-  ```sh
-  bun run --cwd desktop build
-  ```
-- Start the local gateway (or open Copilot API Desktop with the server running on its configured port, default `4141`).
-- Ensure `ffmpeg` is available on `PATH` (or pass `--ffmpeg <path-to-ffmpeg>`). If `ffmpeg` is not installed globally, install `ffmpeg-static` into a temporary directory outside the repository and pass its binary path via `--ffmpeg`.
-
-## Commands
-
-Run from the repository root:
-
-### 1. Export GitHub Social Preview PNG (`1280x640`)
+仅导出 PNG 时不需要运行网关或构建 renderer，使用 workspace 的 Electron runtime。从仓库根目录执行：
 
 ```sh
 bun run .agents/skills/desktop-promo-media/scripts/render-social-preview.mjs \
   --out /tmp/copilot-api-social-preview.png
 ```
 
-Options:
-- `--svg <path>`: Source SVG (default: `docs/hero/copilot-api-hero.svg`)
-- `--out <path>`: Output PNG path (default: `<os.tmpdir>/copilot-api-promo/copilot-api-social-preview.png`)
-- `--width <px>` / `--height <px>`: Output dimensions (default: `1280` x `640`)
+默认源为 `docs/hero/copilot-api-hero.svg`，图片为 1280×640。需要其他源或尺寸时先读取脚本的 `parseSocialPreviewArgs`。
 
-### 2. Record Sanitized Desktop Demo Video (`1280x720` MP4)
+完成标准：打开 PNG，确认尺寸、framing 与文字清晰；展示的协议子集不能表述为产品全部协议。
+
+## Desktop 演示视频
+
+默认视频为约 30 秒、1280×720 的 MP4；实际时长以 recorder 输出的 durationSec 为准。
+
+1. 确认网关 listener 与目标实例一致，renderer/preload 与目标版本一致。缺少构建产物时使用 `bun run --cwd desktop build`；录制需要可用的 `ffmpeg`，可通过 `--ffmpeg` 指定已有 binary。
+2. **执行前读取下面的脚本边界。** 确认可接受配置读取的副作用、凭据请求与输出覆盖风险，再从仓库根目录执行：
 
 ```sh
 bun run .agents/skills/desktop-promo-media/scripts/record-desktop-demo.mjs \
   --theme light \
   --lang en \
+  --port 4141 \
   --out /tmp/copilot-api-demo.mp4
 ```
 
-Options:
-- `--theme light|dark`: Desktop UI theme (default: `light`)
-- `--lang en|zh`: UI language and overlay captions (default: `en`)
-- `--port <number>`: Override local gateway port (defaults to `lastPort` in `~/.local/share/copilot-api/desktop-config.json` or `4141`)
-- `--ffmpeg <path>`: Explicit path to `ffmpeg` executable (defaults to `ffmpeg` on `PATH`)
-- `--out <path>`: Output MP4 path (default: `<os.tmpdir>/copilot-api-promo/copilot-api-demo.mp4`)
+3. 录制后逐场景审核真实页面，包括 Dashboard、Client integrations、Token usage、Subscriptions、API Keys、Create 与结束画面。对照相同 period 的网关数据；caption 不作为 tab 切换或数据加载成功的证据。
 
-## Security & Masking Rules
+完成标准：目标场景、统计周期和实际页面一致；读取失败或替代数据已说明，不能把脚本构造的成功标记当作实例健康证据。
 
-The collector script automatically sanitizes live data in a temporary file (deleted on exit):
-- Gateway client keys, admin keys, and provider API keys are masked (`********` / `••••••••••••••••`) with no visible prefix or suffix.
-- Auth header on Dashboard is masked (`x-api-key: ********`).
-- Local user home directory paths and OS usernames in client integration states are replaced with `~` / `user`.
-- Request/trace/session identifiers in token-usage events are replaced with synthetic labels.
+## 当前脚本边界
 
-Never commit generated `.mp4` files or raw live snapshots into the Git repository.
+- 两个脚本均没有安全的 `--help` 分支，未知参数不会阻止导出或录制；先读参数解析函数。输出会覆盖已有文件，使用明确的临时输出路径。
+- collector 读取默认 state dir 的 `config.json`，不统一跟踪自定义 API home；provider helper 使用 runtime 的配置来源，可能与该 JSON 不同，并可能通过 `readEditableConfigFromDisk` 触发持久化 migration。不能承诺整个流程只读。
+- HTTP 失败返回 `null`，collector 仍构造运行和认证成功状态。today summary/daily 缺失时使用 30-day 数据；today events/sessions 直接复用 30-day 数据。发布前核对页面 period，不能将这些画面称为当前日统计。
+- 采集请求携带凭据且未禁用 redirect；目标 listener 与重定向安全无法确认时不要执行。若必须保证配置只读，改用[只读采集流程](../desktop-screenshots/references/live-gateway.md)，不运行该 collector。
+- 自动脱敏仅覆盖部分密钥、home/用户名、事件与 session 标识；其他账号、邮箱、路径及 provider 数据仍可能出现。临时快照也按敏感数据处理。
+- `--lang zh` 的中文 tab 文本匹配存在过期限制；找不到按钮时仍可能显示 caption。必须观察实际 tab 和页面，不能仅凭中文字幕确认切换成功。
+- 录制字幕将协议数量写为 4，不能作为当前全部协议的数量；发布前修正该字幕，或明确其仅展示协议子集。
 
-## Verify Before Publishing
+## 发布审核
 
-1. Open the exported Social Preview PNG and confirm `1280x640` framing and crisp text.
-2. Extract spot-check frames across scenes (Dashboard, Client integrations, Token usage 30-day chart, Subscriptions, API Keys, Create, and Outro) using `ffmpeg -ss <sec> -i <mp4> -frames:v 1 <frame.png>`:
-   - Confirm every tab loaded real data (no error boundary or empty failure banners).
-   - Confirm API keys, auth headers, emails, and local paths are masked.
-   - Confirm `git status` shows no untracked binaries or temporary data inside the repository.
+- 对整段视频逐帧进行人工隐私审核，并逐场景检查加载结果。可用 `ffmpeg -ss <sec> -i <mp4> -frames:v 1 <frame.png>` 导出代表帧，但代表帧不能代替整段隐私审核。
+- 密钥、认证 header 全部遮住，不保留前后缀；同时检查邮箱、账号、私人路径、请求内容与关联标识。缺失数据、失败场景或错误 caption 必须修正后再发布。
+- 原始快照、临时 renderer、审核帧和大视频不进入 Git。视频上传到支持托管的平台，README 引用托管链接；Social Preview 在仓库设置中上传 PNG。
 
-## Where to Use the Outputs
-
-- **GitHub Social Preview**: Upload the `1280x640` PNG manually in repository `Settings -> General -> Social preview`.
-- **GitHub README video**: Drag the `.mp4` into the GitHub web editor to generate a hosted `github.com/user-attachments/assets/...` player link rather than committing the binary.
-- **X / Reddit / Communities**: Upload the `.mp4` directly as a native video post (compatible with X, Reddit, Linux.do, and V2EX).
+完成标准：素材没有秘密或误导状态，输出位于仓库外，发布描述明确隔离录制方式与已知限制。

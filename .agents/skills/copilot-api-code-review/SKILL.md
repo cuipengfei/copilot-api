@@ -1,146 +1,95 @@
 ---
 name: copilot-api-code-review
-description: Review pull requests, commits, or working-tree changes in the copilot-api repository using its project checklist and structured review summary.
+description: Use when reviewing copilot-api PRs, commits, or working-tree changes.
 ---
 
-# copilot-api Code Review Guidelines
+# copilot-api 代码审查
 
-This skill is the project-specific code review standard for the copilot-api repository (a Bun/TypeScript API gateway providing OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages compatibility over GitHub Copilot and third-party providers).
+确认 baseline，检查完整调用链，用可达场景证明影响，再输出固定格式。审查本身不授权修改代码或 PR 正文。
 
-MUST NOT review using only `git diff`. Always combine the diff with surrounding code, related tests, configs, and project context.
+## 1. 确认范围与 baseline
 
-## Goal
+采用用户指定的比较范围；否则按下表选择，在 `Context Checked` 记录 revision、范围与理由。
 
-Ship changes that are correct, safe, maintainable, and releasable with minimal overhead.
+| 请求 | baseline |
+|---|---|
+| 未合并 PR | 实际目标分支与 PR head 的 merge-base；影响判断时同时检查目标分支当前行为 |
+| 已合并 PR | 集成前后目标分支；merge commit 比较 `<merge>^1` 与 `<merge>`，squash/rebase 比较最终提交范围与其前一个目标提交 |
+| 单个 commit | parent；merge commit 用第一 parent，首次提交用 empty tree |
+| 已提交分支、未指定目标 | 已确认的开发起点 |
+| 工作树 | `HEAD`，包含 staged、unstaged 与相关 untracked 内容；无提交时用 empty tree |
 
-## Scope and Baseline
+工作树审查读取 `git status --short --untracked-files=all`、未暂存与已暂存 diff、相关 untracked 文件；提交审查读取选定范围。baseline 无法确认时记录限制，不能宣称回归；明确验收条件的失败仍可依据独立证据判断。
 
-Record the reviewed change set, baseline, and selection rationale in `Context Checked`. Use the user's comparison when provided. Otherwise, choose the baseline that matches the review scope.
+**完成条件：**比较对象和所含改动明确，相关工作树内容无遗漏，baseline 已确认或限制已记录。
 
-- For an open PR, compare its head with the merge base of the actual target branch and PR head. Check the target branch's current behavior when it affects a finding.
-- For a merged PR, compare the target before and after the integration. Use `git diff <merge>^1 <merge>` for a merge commit. For squash or rebase merges, compare the actual landed commit or range with its preceding target commit.
-- For a single commit, compare against its parent. Use the first parent for a merge commit and the empty tree for an initial commit. For a committed branch without a merge target, use a verified development starting point.
-- For an uncommitted review, use `HEAD` and inspect staged, unstaged, and relevant untracked files in scope. Use the empty tree for a working tree with no commits.
+## 2. 检查调用链与证据
 
-If the baseline cannot be confirmed, record the limitation. A verified failure of an explicit acceptance criterion can still be a finding when it is attributable to the requested change. Verify the prior behavior for any regression claim.
+每个 hunk 读取所在完整函数、class 或模块，沿真实入口检查相关调用方、被调用方、测试、配置、schema 与迁移。导出符号或接口变化有 LSP 时用 definitions/references；缺少可选文档不阻塞审查。
 
-## Anti-Hallucination Standard
+每项 counted finding 必须具备：
 
-Treat review findings as evidence-backed claims, not guesses.
+1. **证据**：已读取的代码、测试、配置或已核实的依赖行为。
+2. **可达场景**：入口、输入、状态与触发条件；重试、并发、乱序和部分失败须证明必要时序，不能只依赖测试直接调用或强制错误。
+3. **影响链**：变更如何引入问题、扩大影响或违反明确验收条件。回归须在等价条件下比较 baseline；未改 helper 可作为定位点，但须说明哪个新调用方、输入或配置产生影响。
+4. **具体修复**：解决已证明的问题，不扩展为无依据的改造。
 
-- A finding must be based on inspected repository evidence: changed code, nearby implementation, callers/callees, tests, configs, schema, docs, or explicitly checked dependency behavior.
-- Do not claim a file, symbol, test, config, command result, or dependency behavior was checked unless it was actually inspected or run.
-- Record missing context, unchecked behavior, and open questions as limitations in `Context Checked`, `Test Notes`, or `Release Risk`.
-- Verified findings must include all four parts: evidence, impact path, affected scenario, and concrete fix.
-- A review can return zero findings.
+第三方 runtime、CLI 或上游 API 行为须由安装代码、官方资料、测试或已检查的项目用法支持。读取或命令失败、未查明前提写入 `Context Checked`、`Test Notes` 或 `Release Risk`，不能计为已验证问题。允许零 findings。
 
-## Required Context
+**完成条件：**每项 finding 的证据、可达场景、影响链和修复齐全；其余疑问与建议分开记录。
 
-Before judging a change, gather the minimum relevant context:
+## 3. 按变更领域读取
 
-- For working-tree reviews, check `git status --short --untracked-files=all`, `git --no-pager diff`, `git --no-pager diff --cached`, and the contents of relevant untracked files. For committed changes, inspect the selected range and related commits as needed.
-- Local code context: changed files plus nearby callers, callees, tests, config, schema, and related modules.
-- Project docs: `AGENTS.md`, `README.md`, `docs/`, and `package.json` scripts.
-- Protocol contract types under `packages/core/src/types/` (OpenAI Chat Completions, OpenAI Responses, Anthropic Messages) whenever a change touches request/response translation; verify every claimed field against these types instead of assuming it exists.
+仅触发相关行，沿指针覆盖跨文件行为；自动检查已强制的语法和导入规则交由现有工具，不复制规则清单。
 
-If a context file does not exist, continue. Missing optional docs should not block the review.
+| 变更条件 | 读取指针 | 必须判断的行为 |
+|---|---|---|
+| 协议转换、模型选路或执行入口变化 | `src/lib/types/`、`src/protocols/`、`src/services/routing/`、`src/services/execution/`、相关 routes 与 `src/services/upstream-failover.ts` | HTTP wire types 来自 `src/lib/types/`，覆盖 OpenAI Chat/Responses、Anthropic、Google、Decisions；检查请求与响应、流式与非流式、HTTP/WebSocket、fallback 与重试预算。核对请求尝试中的 `prepareUpstreamAttempt()`，其模型授权不依赖 plugin observer |
+| 共享配置、账户或计费类型变化 | `packages/core/src/types/`、`packages/runtime/src/config/`、`packages/runtime/src/auth/`、`src/lib/storage/sqlite.ts` | core 提供 config、OAuth、API Key、usage、pricing、models 共享类型；核对已有安装的读取、默认值、迁移与跨 workspace 调用方，不把共享类型当成 HTTP wire types |
+| 认证、权限或凭据持久化变化 | `src/auth.ts`、`src/lib/auth/`、`packages/runtime/src/auth/`、相关 routes | 核对身份与账户选择、刷新和过期、权限检查、原子保存；日志、错误、telemetry、客户端与配置不能暴露 token、凭据或 PII |
+| PG/Redis 存储、共享状态或限流变化 | `packages/cluster/`、`src/lib/auth/api-key-policy.ts`、`src/lib/token-usage/`、对应 PG/Redis 测试与工作流 | 核对迁移和历史导入保留账目、幂等与去重、配置快照和缓存失效、跨进程状态及重放结算；ledger、quota 或共享存储不可用时，计费准入不能放行 |
+| request context 或延迟异步生命周期变化 | `packages/runtime/src/http/request-context-store.ts`、创建流的执行入口及间接 helper | 按当前 `RequestContext` 核对 `sessionAffinity`、`rootSessionId`、`parentSessionId`、`traceId`、`copilotRuntime`、`rateLimitLease`、`deferRateLimitRelease`；检查包装和间接回调保留所需快照、账户与租约，不能以语法检查代替生命周期判断 |
+| Request Trace、诊断或用量观察变化 | `src/lib/http/request-trace.ts`、`src/lib/http/request-context.ts`、`src/lib/token-usage/`、`src/routes/token-usage/read-only-trace.ts`、`tests/request-traces.test.ts` | 核对每次 attempt 的实际模型、账户、耗时与失败归属；凭据、prompt 和响应正文不进入诊断导出。只读视图与 API Key 之间保持隔离，不泄露内部模型或账户信息 |
+| 图片流、Response wrapper 或限流释放变化 | `src/lib/token-usage/images.ts`、`src/lib/auth/api-key-policy.ts`、`src/lib/http/proxy-response.ts`、`tests/images-usage.test.ts` | `deferRateLimitRelease` 穿透上下文与响应包装，lease 延续至流结束、取消或失败；核对标记清除、usage 结算与错误响应，避免 wrapper 导致提前释放 |
+| Decisions 或 SystemOne 入口变化 | `src/lib/types/decisions.ts`、`src/protocols/decisions/systemone.ts`、`src/services/copilot/create-decisions.ts`、`src/services/copilot/agent-host.ts`、`src/services/copilot/create-systemone.ts`、`tests/decisions.test.ts` | 统一 Decisions 及其 SystemOne 转换分支用 GitHub token 与 agent-host headers；独立 `/systemone` 用 Copilot token。分别核对非流式输入输出、认证与实际目标模型，不合并为同一认证分支 |
+| 普通 `/v1/messages` Chat 流或 `renderStream` 桥接变化 | `src/routes/messages/api-flows.ts`、`src/services/execution/messages.ts`、`tests/messages-api-flows.test.ts`、`tests/copilot-stream-cleanup.test.ts` | 普通 Chat 流等待上游 drain，保留 finish 之后的错误和 usage；`renderStream` 桥接可在普通 stop 时结束客户端 SSE，后台继续 drain。分别检查终态、断连、失败和 usage recorder，不把一种结束时序套给另一种 |
+| 公共 HTTP、proxy/TLS 或 timeout 变化 | `src/services/upstream-http.ts`、`src/lib/http/timeout-dispatcher.ts`、`src/lib/http/proxy.ts`、`src/lib/http/tls.ts`、`packages/runtime/src/http/electron-fetch.ts`、`tests/upstream-http-lifecycle.test.ts` | 公共 HTTP 层负责 headers timeout、流 inactivity timeout、取消、reader 与 listener 清理；核对 dispatcher 配合、错误和 abort 原因传播、响应 headers、企业代理及 `NODE_USE_SYSTEM_CA` 行为 |
+| Web Console、共享 UI 或 website 变化 | `desktop/src/`、`desktop/src/pages/UsageConsole.tsx`、`src/routes/console/route.ts`、`website/`、相关测试 | gateway Web UI 经 `build:web` 使用 Desktop 共享 UI；`/console/usage` 为只读用量入口。核对 Desktop 与浏览器权限差异、只读视图及敏感数据隔离，不把管理能力暴露给只读页面 |
+| 单节点/集群构建、发布或 workspace 依赖变化 | `packages/cluster/src/single-node.ts`、`scripts/check-cluster-bundle.ts`、构建配置、`.github/workflows/ci.yml` | 核对单节点产物不携带集群依赖，集群产物保留其功能；共享 core/runtime 变更同时影响 gateway、Desktop 与 website。验证运行入口和最终产物，不只检查源码 import |
 
-Minimum context protocol:
+**完成条件：**所有触发领域及其消费者均已覆盖，未覆盖分支已写入限制。
 
-- Read the relevant full function, class, or module around every changed hunk before judging it.
-- Search for changed public symbols, exported APIs, commands, config keys, schemas, and routes to find callers and dependents.
-- Read related tests in the affected package before claiming behavior is untested. Record any limits on test inspection in `Test Notes`.
-- Read related configuration, schema, migration, or API docs before claiming compatibility or release risk.
-- If a command fails or a file cannot be read, record the limitation and avoid conclusions that depend on that missing context.
+## 4. 验证与严重性
 
-## Evidence Standard
+按任务授权选择检查；文档变更核对引用，代码变更运行受影响测试。正式集成 gate 为 `bun run check:all`，覆盖 packages 与 website；其首步 `--fix` 可修改工作树，记录修改并重新审查受影响内容。测试与临时 HTTP 脚本通过 `bun run test:isolated-env`，不连接用户真实数据库。
 
-Every counted finding must be attributable to the requested change and supported by a scenario established from inspected evidence.
+需要 PG/Redis 的变更按目标 SHA 核对 `Shared routing state`、`Shared config integration`、`Redis rate-limit integration` 等适用工作流；本地隔离检查跳过的外部库用例不能代替远端验收。区分成功、失败、跳过、取消、运行中与未触发。
 
-- Compare behavior under equivalent conditions. Show how the change introduces a defect, widens its impact, breaks a contract, or fails an explicit acceptance criterion. An unchanged helper can anchor a finding when a changed caller, input, or configuration creates the impact.
-- Trace the scenario from a supported entry point through the relevant inputs, configuration, and state. For retries, out-of-order events, concurrency, and partial failures, establish the prerequisites and timing from inspected code, contracts, configuration, or tests. If a test calls a handler directly or forces a failure, verify how upstream callers can produce those conditions.
-- Use `location` for the exact file and line at the clearest anchor. Use `occurrences` for the number of code locations where the behavior was verified. Use `1` for a single location.
-- Use `reason` to connect the evidence, verified trigger, and user or operational impact. Include the baseline behavior for a regression.
-- Use `fix` for a concrete action that addresses the verified issue.
-- Do not assert runtime behavior of third-party libraries, frameworks, CLIs, upstream provider APIs (GitHub Copilot, OpenAI, Anthropic, etc.), or services unless it was verified from installed code, official docs, tests, or existing project usage.
+现有人工验收要求修改的可执行代码覆盖率至少 85%；使用隔离 coverage 检查，在 `Test Notes` 记录结果或未测限制，不能把 CI 成功当成该比例已确认。记录实际命令与结果，不把已阅读测试写成已运行测试，也不把未运行检查写成失败。
 
-## Severity Levels
+| 等级 | 已验证影响 |
+|---|---|
+| `CRITICAL` | 服务不可用、凭据泄露、数据丢失，或认证、选路、转换、流式等核心流程中断 |
+| `HIGH_PRIORITY` | 对用户或运维有显著影响的缺陷、接口规范破坏，或已确认未满足明确验收条件 |
+| `SUGGESTION` | 本次变更内已验证、影响较小的问题 |
 
-- **CRITICAL (must fix)** applies to verified release-blocking impact such as outages, credential leakage, data loss, or broken core flows such as auth, provider resolution, translation, or streaming.
-- **HIGH_PRIORITY (should fix before merge)** applies to verified defects with material user or operational impact, contract breaks, or a confirmed gap in verification required for acceptance.
-- **SUGGESTION (non-blocking)** applies to verified, low-impact findings within the requested change.
+未改行为的改进、尚需核实触发条件的风险放在可选 `Suggestions`，说明已观察行为、条件、下一步和未确认前提，不计入 findings。
 
-## Suggestions
+**完成条件：**验证状态有证据与限制，counted findings 的严重性只按已证明影响确定。
 
-Use the optional `Suggestions` section after `CODE_REVIEW_SUMMARY` for actionable follow-ups such as improvements to unchanged behavior, hardening ideas, or credible risks whose triggers still need verification. Describe the observed behavior, the conditions where it matters, a concrete next step, and any premise still to verify.
+## 5. 固定审查输出
 
-## Project Checklist
+审查输出使用英文，与 `.github/PULL_REQUEST_TEMPLATE.md` 一致。按顺序包含：
 
-Use the checks relevant to the change and assign severity based on verified impact.
+- **Summary**：变更意图与结论。
+- **Context Checked**：比较范围、baseline 与理由、已读证据及重要限制。
+- **CHANGESET_SUMMARY**：说明改了什么、为什么，约 100 words 以内。
+- **CODE_REVIEW_SUMMARY**：完整使用下方结构化块。
+- **Suggestions**：有可操作建议时放在结构化块之后。
+- **Test Notes**：实际运行结果、已检查测试、修改代码覆盖率及验证限制。
+- **Release Risk**：`low`、`med` 或 `high`，附证据与未确认事项。
 
-1. **Correctness**
-   - Meets requirements; no obvious logic gaps.
-   - Edge cases and failure paths handled (null/empty, retries, timeouts, partial failures).
-2. **Protocol & Translation Fidelity**
-   - Translation between OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages matches the contract types under `packages/core/src/types/`; no invented or mistyped fields.
-   - Request/response/entity/DTO fields are modeled from the actual source types; no `any`, no guessed optional fields.
-   - Both directions of a translation change are checked (request in, response out), including non-stream vs stream parity.
-3. **Streaming & Realtime**
-   - SSE and websocket paths (`src/services/responses-websocket*.ts`, `fetch-event-stream` usage) keep correct event ordering, emit completion/termination events, propagate mid-stream errors, and handle client abort/cancellation without leaked or unterminated streams.
-   - Rate-limit and token-usage accounting (`packages/runtime/src/providers/copilot-rate-limit.ts`, `src/lib/providers/codex-rate-limit.ts`, `src/lib/token-usage/`) stays correct when a stream aborts partway.
-   - Async generators (`async function*`) and deferred stream callbacks must capture `requestContext` fields (`sessionId`, `sessionAffinity`, `traceId`, `initiator`) when the stream is created rather than reading `requestContext.getStore()` during iteration, which can run outside `requestContext.run()`.
-4. **Auth, Credentials & Tokens**
-   - Check authentication, authorization, token refresh and expiry, redaction, and atomic persistence in `src/auth.ts`, `src/lib/auth/`, and `packages/runtime/src/auth/` as applicable.
-   - No tokens, secrets, or PII in logs, error messages, telemetry, client code, or committed config.
-5. **Proxy, TLS & Networking**
-   - Check `src/lib/http/proxy.ts`, `src/lib/http/tls.ts`, and `packages/runtime/src/http/electron-fetch.ts` for compatibility with corporate proxies and `NODE_USE_SYSTEM_CA`.
-   - Check that request timeouts and cancellation use the established dispatcher (`src/lib/http/timeout-dispatcher.ts`) where applicable.
-6. **Config & State Compatibility**
-   - Check backward compatibility, safe migrations, and defaults for existing installs in `packages/runtime/src/config/`, `src/lib/storage/sqlite.ts`, and `packages/runtime/src/storage/atomic-file.ts`.
-   - Public route and API contract changes under `src/routes/` are backward compatible or carry an explicit migration note.
-7. **Reliability**
-   - No obvious races, resource leaks, unbounded loops, or brittle dependencies.
-   - Proper error handling; meaningful errors for callers that match existing route error patterns.
-8. **Maintainability & Project Conventions**
-   - ES modules and strict TypeScript; `~/*` imports for files under `src/`; camelCase variables/functions, PascalCase types/classes, descriptive filenames.
-   - Check formatting with the affected package's ESLint configuration. The gateway embeds Prettier settings, including `semi: false`.
-   - Clear naming; single-responsibility functions; complex logic explained or decomposed; respects the existing `src/lib` vs `src/services` vs `src/routes` boundaries.
-9. **Tests**
-   - Check Bun `*.test.ts` coverage in `tests/`, `desktop/tests/`, or `plugin/` as applicable.
-   - Verify at least 85% unit test coverage on changed code and include relevant request translation, provider, auth, config, and streaming edge cases.
-   - Tests are deterministic; no flaky timing or network assumptions.
-10. **Cross-Surface Impact**
-    - The Electron desktop app under `desktop/` is a workspace managed by the root `bun.lock` with isolated linking and its own ESLint/TypeScript configs; changes shared through `@copilot-api/core` or `@copilot-api/runtime` must not break `bun run build:desktop` or the desktop typecheck.
-    - `plugin/` scripts are excluded from the root ESLint config and `pages/` holds static assets; do not apply root src assumptions to them.
-11. **Observability**
-    - Useful logs for critical behavior via the existing logger (`src/lib/logger.ts`); logs are actionable, not noisy, and contain no sensitive data.
-
-## Additional Checks
-
-- **Performance**: avoid obvious repeated I/O, unnecessary re-parsing/tokenization, or unbounded buffering of streams; consider caching or batching.
-- **Consistency**: matches existing patterns in neighboring modules.
-- **Dependencies**: avoid adding heavy or unvetted dependencies to `package.json`; check version, security, and license implications.
-- **Documentation**: update `README.md`, `README.zh-CN.md`, `docs/`, or comments when behavior or usage changes.
-
-## Verification Commands
-
-For documentation-only changes, inspect the diff and verify referenced paths and commands. For code changes, use the checks in `AGENTS.md` for the affected packages. Redirect test output to a temporary log and record commands, results, coverage, and any verification limits in `Test Notes`.
-
-- Run the affected packages' lint and typecheck commands. Use `bun run lint:all` (or `bun run lint --fix <changed files>` to format) and `bun run typecheck:all` for gateway and desktop checks together.
-- Use `bun run test tests/<file>.test.ts` for targeted runs, `bun run test:changed` for uncommitted changes, or `bun run test:full` for the full gateway, desktop, and plugin suite. Changes in `packages/` make `bun run test:changed` run the full suite because changed-test selection can miss workspace imports. All test scripts run through `bun run test:isolated-env` because the test preload rejects unisolated direct test runs. Select explicit test files when change detection finds no tests, or when tests read changed files at runtime or launch them as subprocesses.
-- Use `bun run test:isolated-env test --isolate --coverage <test-files>` to measure unit test coverage. Inspect coverage for the changed executable lines to verify the 85% requirement.
-- Use `bun run build` to verify the gateway build. Add `bun run build:desktop` when desktop or shared changes affect its server bundle.
-
-CI (`.github/workflows/ci.yml`) runs `bun run lint:all`, gateway and desktop typechecks, `bun run test:full`, `bun run build`, and `bun run build:desktop`; review conclusions should not contradict what CI would enforce.
-
-## Review Summaries
-
-Provide these short summaries so the review output can be consumed by automation, follow-up workflows, or pasted into a pull request:
-
-- `CHANGESET_SUMMARY`: about what changed and why, within roughly 100 words.
-- `CODE_REVIEW_SUMMARY`: output the exact structured block below instead of free-form prose.
-
-`CODE_REVIEW_SUMMARY` format:
+`CODE_REVIEW_SUMMARY` 格式：
 
 ```text
 Review Decision: BLOCKING | NON_BLOCKING
@@ -156,30 +105,11 @@ Findings Total: <N> (CRITICAL=<n1>, HIGH_PRIORITY=<n2>, SUGGESTION=<n3>)
 1. reason=<reason>; location=<file>:<line>; fix=<action>; occurrences=<count>
 ```
 
-Formatting rules for this block:
+- 始终按 `CRITICAL`、`HIGH_PRIORITY`、`SUGGESTION` 顺序输出全部 section；空 section 下一行写 `None`。
+- `CRITICAL > 0` 或 `HIGH_PRIORITY > 0` 时为 `BLOCKING`，否则为 `NON_BLOCKING`；`Findings Total` 等于三个 section 的已验证问题数之和。
+- `reason` 包含证据、触发条件和影响，回归包括 baseline 行为；`location` 指向最明确的文件与行；`fix` 是具体处理；`occurrences` 统计已核实的代码位置，单处为 `1`。
+- 字段名、section 名和分隔格式保持原样，不新增字段。当前块使用 `Review Decision`；调用方若使用 `REVIEW_DECISION` 等机器标识符，保持其原名，不与本块字段互换。
 
-- Always emit all three sections in this order: `CRITICAL`, `HIGH_PRIORITY`, `SUGGESTION`.
-- If a section has no entries, write `None` on the next line.
-- `Review Decision` is `BLOCKING` when `CRITICAL > 0` or `HIGH_PRIORITY > 0`; otherwise use `NON_BLOCKING`.
-- `Findings Total` must equal the sum of the verified findings in `CRITICAL`, `HIGH_PRIORITY`, and `SUGGESTION`.
-- Keep the structured field names unchanged. Put evidence inside `reason` and the exact anchor inside `location`; do not add new fields to the structured block.
+PR 审查准备可放入模板 `Code Review` 的完整输出；只有用户明确授权后才修改 PR 正文，不删减结构化块或有内容的 `Suggestions`。
 
-Keep both summaries concise and avoid unnecessary special characters outside the required structured fields.
-
-## Output Language
-
-All review output is written in English, regardless of reviewer locale or timezone. The structured field names (`Review Decision`, `Findings Total`, `CRITICAL`, `HIGH_PRIORITY`, `SUGGESTION`, `reason`, `location`, `fix`, `occurrences`) must remain exactly as defined for automation compatibility.
-
-## Reviewer Output Template
-
-Use this structure and keep it short and specific:
-
-- **Summary**: <what changed / intent>
-- **Context Checked** records what was reviewed, the baseline and selection rationale, evidence consulted, and material limitations.
-- **CHANGESET_SUMMARY**: <within ~100 words>
-- **CODE_REVIEW_SUMMARY** follows the format and rules in "Review Summaries".
-- **Suggestions** follows the structured block when there are actionable follow-ups.
-- **Test Notes** records what ran, what was inspected, changed-code coverage for code changes, and verification limits.
-- **Release Risk** gives a low, medium, or high rating with the evidence and any remaining uncertainty.
-
-For pull requests, prepare the full output for the `Code Review` section in `.github/PULL_REQUEST_TEMPLATE.md`. Edit the PR body only with explicit user authorization.
+**完成条件：**输出字段、顺序、计数与 decision 一致，所有结论有证据或明确限制，PR 正文修改符合授权范围。

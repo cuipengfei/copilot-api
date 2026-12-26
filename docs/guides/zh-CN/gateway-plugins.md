@@ -152,7 +152,7 @@ on("request.actual_model", (event) => {
 
 `request.first_token` 每个请求只触发一次，不向插件传递输出内容，也不重复读取或解析流。隐藏思考只要有开始标记就可以计时；如果上游既不发思考标记，也不发内容，则无法观察到内部开始时间，仍需等待首个符合条件的事件。记录的是网关收到该事件的时间，不是模型内部的时间戳。非流式响应、由完整结果合成的流、原始透传路由，以及结束前没有思考标记或有效输出的流，`firstTokenMs` 为 `null`。监控示例将该值写入 `ttft_ms`。
 
-`sessionId` 使用现有用量统计的解析顺序：请求上下文的 session affinity 优先，其次使用 handler 原先选出的显式或 fallback session。头部已有的会话在 `request.start` 中提供；需要解析 payload 或 handler fallback 才能确定的，在创建原有用量 recorder 时通过 `request.session` 补充，因此不需要等模型返回 token 才知道会话。未知时为 `null`；插件系统不额外生成会话 ID。
+`sessionId` 使用现有用量统计的解析顺序：`affinity → rootSessionId → explicit sessionId → fallbackSessionId → null`。`request.start.sessionId` 初始仅使用请求上下文的 affinity；只有 root session 时，初始值为 `null`。创建原有用量 recorder 时，可通过 `request.session` 补充 root session，或 handler 选出的显式或 fallback session，不需要等模型返回 token。未知时为 `null`；插件系统不额外生成会话 ID。
 
 用 `request.end.id` 与 `usage.recorded.requestId` 关联两类事件。所有请求生命周期事件和用量事件都带 `userAgent`、`sessionId`。用量事件保留原来的 `model`、`trace_id`、`session_id`、token 和费用等字段；额外的 `sessionId` 与原有 `session_id` 对应，原值为空时为 `null`；`actualModel` 对应该条用量原有的 `model`，不取请求后来切换到的目标。这些模型和会话别名是插件事件的额外元数据，不新增对应的 SQLite 字段。SQLite 和用量事件接口另行保存/返回 `user_agent`，截取传入 User-Agent 的前 64 个字符；插件原有的 `userAgent` 元数据保留原值。SQLite 另行保存请求计时，与插件是否启用无关，见[请求计时](usage.md#request-timing)。原有 token、费用和 session 统计方式不变。没有有效用量时仍然不产生用量事件。用量可能在响应清理期间或之后到达，不保证总在 `request.end` 之前；请求结束后才出现的用量会话以该用量事件为准。
 
@@ -196,7 +196,7 @@ copilot-api start --port 5000
 
 ## 当前版本的范围
 
-- 覆盖现有 POST Chat Completions、Messages、Responses 和 alpha search 路由，包括对应的 `/v1` 与 provider 路径。鉴权失败、模型发现和 token 计数接口不产生这些生命周期事件。
+- 覆盖现有 POST Chat Completions、Messages、Responses 和 alpha search 路由，包括对应的 `/v1` 与 provider 路径，以及 Gemini 推理端点 `/v1beta/models/<model>:generateContent` 和 `/v1beta/models/<model>:streamGenerateContent`。鉴权失败、GET 模型发现和 token 计数接口不产生这些生命周期事件。
 - 图片生成、图片编辑和视频端点不发布插件生命周期或用量事件。图片用量、费用和请求计时仍写入 SQLite。
 - 模型事件复用现有解析结果，zstd 请求在已有解压流程后获取模型。完全透传且不解析正文的 alpha search 请求可能始终为 `model: null`。
 - 同一插件内的事件按顺序执行；异步钩子不会被请求链路等待。每个插件最多积压 1024 次 handler 调用，满后会丢弃新事件并记录警告，因此这是尽力投递的监控接口，没有持久队列或自动重放。

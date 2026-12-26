@@ -120,9 +120,14 @@ interface CAPIChatMessage {
 
 Gemini 模型经 [create-chat-completions.ts](../src/services/copilot/create-chat-completions.ts) 发往 Copilot `/chat/completions` 时自动添加 `copilot_cache_control`，覆盖 Chat Completions 入口、Messages 的 Chat fallback 和 Responses 的 Chat fallback。service 按 `payload.model` 精确查找 `state.models` metadata，仅在 `capabilities.family` 匹配 `/^gemini(?:-|$)/iu` 时调用 [context-cache.ts](../src/services/copilot/context-cache.ts) 的 `applyCopilotContextCache`。metadata 缺失时，service 不添加标记。
 
-共享 helper 选择前两条 content 非空的 system 消息和最后一条 content 非空的非 system 消息，写入的标记数据仅为 `{ type: "ephemeral" }`。已有 `copilot_cache_control` 保持原值，重复调用不会增加或改变标记，消息 content 和工具定义不变。
+共享 helper 按调用方指定的策略添加标记，候选消息的 content 必须为非空字符串或非空数组，新增标记为 `{ type: "ephemeral" }`：
 
-[Messages api-flows.ts](../src/routes/messages/api-flows.ts) 继续在 route 层无条件调用共享 helper，因此非 Gemini 模型保持该入口的现有标记行为。Gemini metadata 判定只作用于 Copilot Chat 上游，不影响其他 provider。标记不保证缓存命中、配额降低或费用节省。
+- **legacy**：选择前两条 content 非空的 system 消息，以及最后一条 content 非空的非 system 消息。
+- **Gemini**：先计入已有标记，最多将总数补至 4 个；已有标记达到 4 个时不再新增，也不删除已有标记。先倒序扫描历史，将最近一条 user、该 user 之后各段连续 tool 消息的末条，以及没有工具调用的 assistant 消息作为候选；若仍有名额，再从头扫描连续的 system/user 前缀补充标记。
+
+两种策略都保留已有标记，不改变消息 content 或工具定义。
+
+[Messages api-flows.ts](../src/routes/messages/api-flows.ts) 在 route 层调用共享 helper：Gemini metadata 命中时采用 Gemini 策略，否则采用 legacy 策略。非 Gemini 模型因此保留该入口原有的标记行为。service 层的 Gemini metadata 判定只作用于 Copilot Chat 上游，不影响其他 provider。标记不保证缓存命中、配额降低或费用节省。
 
 #### Chat 生成失败
 
@@ -190,9 +195,9 @@ type ResponseInputItem =
   | { type: "reasoning"; id: string; summary: []; encrypted_content: string };
 ```
 
-HTTP Responses 收到 `error.message` 包含 `belong` 的实际 `4xx` 且输入含 `encrypted_content` 时，规范化输入并重试一次。同一明确 session 与 agent、模型、上游 URL、`Authorization` 和 `Copilot-Session-Token` 的后续请求会在首发前应用已学习的处理；缓存键只保存两种凭据的 SHA-256 摘要。HTTP 重试更新令牌时，学习使用最终请求凭据。记录仅保存在当前进程，最多 1024 条，按首次插入顺序淘汰。未提供明确 session 身份的请求保留逐次检查，WebSocket 请求沿用原有处理。身份选择顺序见[Responses HTTP replay 兼容](local-features.md#4-responses-http-replay-兼容)。
+HTTP Responses 收到 `error.message` 包含 `belong` 的实际 `4xx` 且输入含 `encrypted_content` 时，规范化输入并重试一次。同一明确 session 与 agent、模型、上游 URL、`Authorization` 和 `Copilot-Session-Token` 的后续请求会在首发前应用已学习的处理；缓存键只保存两种凭据的 SHA-256 摘要。HTTP 重试更新令牌时，学习使用最终请求凭据。记录仅保存在当前进程，最多 1024 条，按首次插入顺序淘汰。未提供明确 session 身份的请求保留逐次检查，WebSocket 请求沿用原有处理。身份选择顺序见[Responses replay 与 fallback](local-features.md#3-responses-replay-与-fallback)。
 
-native Responses 只在模型支持时注入配置 effort，空能力列表时省略配置值，能力数据未知时保留配置默认行为。显式请求继续使用既有能力归一化规则。Chat fallback 的整体终态在上游流结束时提交，流内错误生成 `response.failed`，不会先发送整体成功终态。
+native Responses 只在模型支持时注入配置 effort，空能力列表时省略配置值，能力数据未知时保留配置默认行为。显式请求继续使用既有能力归一化规则。直接 Chat fallback 的整体终态在上游流结束时提交，流内错误生成 `response.failed`，不会先发送整体成功终态。Responses → Messages → Chat 桥接采用不同的流式收尾策略：普通 stop 可以先结束客户端 SSE，服务端继续接收后续用量并完成记录；`tool_use` 终态仍延后至上游流结束。
 
 ### Messages API（Anthropic 原生格式）
 
@@ -333,11 +338,13 @@ data: {"type":"message_stop"}
 
 > ⚠️ 以下为基于源码分析的**推论**，非契约事实。实际可行性需验证。
 
+以下流程与建议保留 2026-01-27 时的分析结论。当前 Proxy 的 native Messages 路径已上线，`useMessagesApi` 默认启用；模型支持 Messages 时优先使用该路径，否则选择可用的 Responses 或 Chat 路径。现行行为见 [Anthropic API Compatibility](anthropic-api-compatibility.md)。
+
 ```
-当前实现：
+2026-01-27 时的实现：
 Client (Anthropic) → 转换 → OpenAI → Copilot /chat/completions
 
-潜在优化：
+当时的潜在优化：
 Client (Anthropic) → 直接透传 → Copilot /v1/messages
 ```
 
@@ -906,21 +913,18 @@ interface IChatModelCapabilities {
 
 ### Headers 差异
 
-| Header                   | 官方值                  | 我们的值                | 状态        |
-| ------------------------ | ----------------------- | ----------------------- | ----------- |
-| `Authorization`          | `Bearer ${token}`       | ✅ 一致                 | ✅          |
-| `X-Request-Id`           | `generateUuid()`        | ✅ `randomUUID()`       | ✅          |
-| `X-GitHub-Api-Version`   | `2025-05-01`            | `2025-10-01`            | ✅ 我们更新 |
-| `X-Interaction-Type`     | `locationToIntent()`    | ❌ **缺失**             | ⚠️          |
-| `OpenAI-Intent`          | `locationToIntent()`    | ✅ `conversation-agent` | ✅          |
-| `X-Interaction-Id`       | `interactionService.id` | ❌ **缺失**             | ⚠️          |
-| `X-Initiator`            | `user` / `agent`        | ✅ 动态计算             | ✅          |
-| `Copilot-Vision-Request` | `true`                  | ✅ 一致                 | ✅          |
+| Header | 官方值 | 我们的值 | 状态 |
+| --- | --- | --- | --- |
+| `Authorization` | `Bearer ${token}` | ✅ 一致 | ✅ |
+| `X-Request-Id` | `generateUuid()` | ✅ `randomUUID()` | ✅ |
+| `X-GitHub-Api-Version` | `2025-05-01` | 默认 `2026-08-01` | ✅ 我们更新 |
+| `X-Interaction-Type` | `locationToIntent()` | 普通及 OpenCode：`conversation-agent`；Claude native proxy：`messages-proxy` | ✅ 已实现 |
+| `OpenAI-Intent` | `locationToIntent()` | 普通：`conversation-agent`；OpenCode OAuth：`conversation-edits`；Claude native proxy：`messages-proxy` | ✅ 按路径设置 |
+| `X-Interaction-Id` | `interactionService.id` | 普通请求缺省用 `state.interactionId`，有会话时绑定会话 ID；OpenCode 按会话设置；native proxy 有会话 ID 时补入 | ✅ 已实现 |
+| `X-Initiator` | `user` / `agent` | ✅ 动态计算 | ✅ |
+| `Copilot-Vision-Request` | `true` | ✅ 一致 | ✅ |
 
-**建议**：
-
-- 添加 `X-Interaction-Id`（可用固定值或生成 UUID）
-- 添加 `X-Interaction-Type`（与 `OpenAI-Intent` 相同值）
+此表的官方值保留历史源码分析结果，本地值描述当前实现。OpenCode 专用 Header 分支由 `COPILOT_API_OAUTH_APP=opencode` 启用；Claude native proxy 指使用 Claude Code 专用 Messages proxy Header 的路径。子 agent 和 compact 请求可将 `X-Interaction-Type` 改为 `conversation-subagent` 或 `conversation-compaction`；非 OpenCode OAuth 的 compact 请求同时将 `OpenAI-Intent` 设为 `conversation-agent`。
 
 ### 类型差异
 
@@ -934,12 +938,12 @@ interface IChatModelCapabilities {
 
 ### 源文件对应
 
-| 官方文件                               | 我们的文件                                            |
-| -------------------------------------- | ----------------------------------------------------- |
-| `networking.ts` (IEndpointBody)        | `create-chat-completions.ts` (ChatCompletionsPayload) |
-| `networking.ts` (postRequest)          | `api-config.ts` (copilotHeaders)                      |
-| `stream.ts` (SSEProcessor)             | `stream-translation.ts`                               |
-| `openai.ts` (FinishedCompletionReason) | `create-chat-completions.ts` (finish_reason)          |
+| 官方文件 | 我们的文件 |
+| --- | --- |
+| `networking.ts` (IEndpointBody) | `src/lib/types/chat-completions.ts` (ChatCompletionsPayload) |
+| `networking.ts` (postRequest) | `packages/runtime/src/providers/api-config.ts` (copilotHeaders) |
+| `stream.ts` (SSEProcessor) | `src/protocols/messages-chat/stream.ts` |
+| `openai.ts` (FinishedCompletionReason) | `src/lib/types/chat-completions.ts` (finish_reason) |
 
 ---
 

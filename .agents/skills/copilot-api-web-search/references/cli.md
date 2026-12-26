@@ -1,145 +1,64 @@
-# CLI Reference (`scripts/web_search.mjs`)
+# 网关搜索 CLI 用例
 
-Set a convenient script variable (works from any working directory):
+以下命令从仓库根目录执行。其他工作目录应相对已加载的 `SKILL.md` 解析 `scripts/web_search.mjs` 的绝对路径，再设置 `WEB_SEARCH`。
 
 ```bash
 export WEB_SEARCH=".agents/skills/copilot-api-web-search/scripts/web_search.mjs"
+node "$WEB_SEARCH" --help
 ```
 
-Run with `node` (Node.js 20+) or `bun`.
+参数、默认值与枚举查脚本及 `--help`。复杂请求可加 `--dry-run` 预览 payload。
 
-## Dry run
+## 多轮查询
 
-Preview the resolved endpoint, redacted auth status, and exact JSON payload without sending a network request:
-
-```bash
-node "$WEB_SEARCH" search \
-  --query "Bun 1.4 release notes" \
-  --recency 30 \
-  --dry-run
-```
-
-## Web search (`search`)
-
-Single or multiple queries in one call:
-
-```bash
-node "$WEB_SEARCH" search \
-  --query "OpenAI Responses API websocket continuation" \
-  --query "copilot-api alpha search" \
-  --response-length medium
-```
-
-With domain filters, recency, context size, and location:
-
-```bash
-node "$WEB_SEARCH" search \
-  --query "TypeScript 5.9 release notes" \
-  --recency 90 \
-  --domain devblogs.microsoft.com \
-  --allowed-domain microsoft.com \
-  --context-size high \
-  --country US \
-  --timezone America/Los_Angeles
-```
-
-JSON output saved to a file (use the OS temp directory unless saving a workspace artifact):
-
-```bash
-node "$WEB_SEARCH" search \
-  --query "xAI Grok video API pricing" \
-  --format json \
-  --out "${TMPDIR:-/tmp}/copilot-api-web-search/xai-video.json"
-```
-
-## Multi-turn open, find, and click
-
-Step 1 — search and note the `Session ID` (or pass your own `--session-id`):
+下面的引用和链接编号是示例值。`open` 使用搜索结果的引用；`find` 和 `click` 均使用 `open` 返回的页面引用。
 
 ```bash
 node "$WEB_SEARCH" search \
   --session-id research-01 \
   --query "Hono middleware error handling docs"
-```
 
-Step 2 — open a returned `ref_id` (e.g. `turn0search0`) or a direct URL:
+SEARCH_REF="turn0search0"
+node "$WEB_SEARCH" open --session-id research-01 --ref "$SEARCH_REF"
 
-```bash
-node "$WEB_SEARCH" open \
-  --session-id research-01 \
-  --ref turn0search0 \
-  --lineno 1
-```
-
-Step 3 — search inside the opened snapshot (`turn0view0`) or URL:
-
-```bash
+PAGE_REF="turn1view0"
 node "$WEB_SEARCH" find \
   --session-id research-01 \
-  --ref turn0view0 \
+  --ref "$PAGE_REF" \
   --pattern "onError"
-```
 
-Step 4 — follow link `[0]` from the opened snapshot:
-
-```bash
 node "$WEB_SEARCH" click \
   --session-id research-01 \
-  --ref turn0view0 \
+  --ref "$PAGE_REF" \
   --link-id 0
 ```
 
-## Structured lookups (`structured`)
+也可直接将 URL 传给 `open`。引用失效时参照 [Responses fallback 的 session 规则](api.md#native-与-responses-fallback)。
 
-Finance:
+## Structured lookup
 
 ```bash
 node "$WEB_SEARCH" structured --ticker AAPL --asset-type equity --market US
-```
-
-Weather:
-
-```bash
 node "$WEB_SEARCH" structured --location "Tokyo" --duration 3
-```
-
-Sports:
-
-```bash
 node "$WEB_SEARCH" structured --sports-fn standings --league nba
-```
-
-Time:
-
-```bash
 node "$WEB_SEARCH" structured --utc-offset +08:00
 ```
 
-## Raw multi-command payload (`raw`)
+## 同次组合操作
 
-Combine multiple command types in a single turn:
+`raw` 接收 commands JSON，也可用 `--commands-file` 读取文件；字段定义见 [API reference](api.md#请求与响应定义)。
 
 ```bash
 node "$WEB_SEARCH" raw \
   --session-id combined-01 \
-  --commands-json '{"search_query":[{"q":"Node.js 22 LTS schedule"}],"time":[{"utc_offset":"+00:00"}],"response_length":"short"}'
+  --commands-json '{"search_query":[{"q":"OpenAI Responses API websocket continuation"}],"time":[{"utc_offset":"+00:00"}],"response_length":"short"}'
 ```
 
-## Targeting a specific gateway or provider
+## 固定 provider
 
 ```bash
-# Custom gateway URL
-COPILOT_API_BASE_URL=http://127.0.0.1:4141 \
-  node "$WEB_SEARCH" search --query "copilot-api"
-
-# Explicit provider-scoped route (POST /deepseek/v1/alpha/search)
 node "$WEB_SEARCH" search \
   --provider deepseek \
   --model deepseek-flash \
   --query "DeepSeek search API pricing"
-
-# Explicit provider/model alias on top-level /v1/alpha/search
-node "$WEB_SEARCH" search \
-  --model codex/gpt-5.6-sol \
-  --query "Codex CLI release notes"
 ```

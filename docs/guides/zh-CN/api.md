@@ -6,14 +6,14 @@
 
 ## API 认证
 
-- **受保护的普通路由：** 当 `auth.apiKeyConfigs` 非空时，普通路由需要认证。`/`、`/health` 和 `/console` 下的静态页面与资源（GET、HEAD）可公开访问。只读用量页仍按网关配置使用普通 API Key 请求 `/token-usage` 和 `/usage` 系列接口。非回环监听要求启动时有非空的 Key 配置，运行期间清空 Key 后仍会拒绝请求。
-- **Admin 路由：** 所有 `/admin/*` 路由都要求 `auth.adminApiKey`。如果缺失，服务会在启动时自动生成并在开始提供服务前写回 `config.json`。
+- **受保护的普通路由：** 当 `auth.apiKeyConfigs` 非空时，普通路由需要认证；在网络暴露模式或 PostgreSQL 共享配置模式下，即使未配置普通 Key，也会拒绝未鉴权的受保护请求。`/`、`/health` 和 `/console` 壳页面与静态资源的 GET/HEAD 请求可公开访问。只读用量页仍按网关配置使用普通 API Key 请求 `/token-usage` 和 `/usage` 系列接口。非回环监听要求启动时有非空的 Key 配置，运行期间清空 Key 后仍会拒绝请求。
+- **Admin 路由：** 所有 `/admin/*` 路由都要求 `auth.adminApiKey`。在本地文件配置模式下，如果缺失，服务会在启动时自动生成并在开始提供服务前写回 `config.json`。PostgreSQL 共享配置模式必须预先提供非空 Admin Key。
 - **允许的认证头：**
   - `x-api-key: <your_key>`
   - `x-goog-api-key: <your_key>`
   - `Authorization: Bearer <your_key>`
 - **CORS 预检：** `OPTIONS` 请求始终允许。
-- **未配置普通 key 时：** 普通路由仍可直接访问；但这条规则不适用于 `/admin/*`，后者只接受 `auth.adminApiKey`。
+- **未配置普通 Key 时：** 只有使用本地文件配置且仅监听回环地址时，受保护的普通路由才允许匿名访问。网络暴露模式或 PostgreSQL 共享配置模式仍会拒绝未鉴权的受保护请求，上述公开路由保持可访问。`/admin/*` 始终要求 `auth.adminApiKey`。
 
 普通受保护路由的示例请求：
 
@@ -67,7 +67,7 @@ Codex model catalog、Copilot 模型缓存和其他自定义 provider 的远程�
 
 ### 图片与搜索接口
 
-顶层图片路由先应用 model mapping。仅省略、空白模型或裸 `gpt-image-2` 会按 **Codex → GitHub Copilot → xAI** 选择首个可用 provider 的默认图片模型。可用性依据 provider 启用状态及凭据判断，不查询模型目录；没有可用 provider 时返回 `404`。
+顶层图片路由先应用 model mapping。仅省略、空白模型或裸 `gpt-image-2` 会按 **Codex → GitHub Copilot → xAI** 选择首个可用 provider 的默认图片模型，不查询模型目录。Codex 与 xAI 会检查启用状态、凭据及上游配额冷却，处于冷却时跳过该候选；GitHub Copilot 不在该冷却跳过分支内——本地 OAuth 模式下转发时才检查冷却，共享 OAuth 模式下冷却中的 Copilot 账号会直接返回 `429` 而不会继续尝试 xAI。没有可用配置与凭据时返回 `404`；符合条件的候选均受上游配额冷却阻断时返回 `429`，并附带 `Retry-After` 响应头。
 
 显式 `provider/model` 别名固定目标 provider，保留上游模型名，包括内置目录中未列出的型号；目标不可用时返回对应错误，不会切换到其他 provider。其他裸模型名保持原样发往 Codex，不会按型号名自动指定 GitHub Copilot 或 xAI；这两类目标通过 provider 别名、model mapping 或 provider 作用域路径指定。provider 作用域路径保留传入模型；内置 provider 的作用域路径仅在模型省略或空白时补充默认型号，并移除与路径匹配的 `provider/` 前缀。自定义 provider 接收原生 Images JSON 或 multipart 请求。使用最终上游模型记账。
 
@@ -100,9 +100,9 @@ xAI 默认请求 `b64_json`；上游仅返回 URL 时，从 xAI 输出 CDN 下�
 | 端点 | 方法 | 说明 |
 | --- | --- | --- |
 | `/v1/videos/generations` | `POST` | 提交 xAI 原生异步视频生成请求。`model` 使用 `xai/grok-imagine-video-1.5`，或映射到该模型的 model mapping 名称，返回上游 `request_id`。 |
-| `/v1/videos/{request_id}` | `GET` | 查询任务状态和视频 URL，使用与提交时相同的 xAI 账号及上游地址。 |
+| `/v1/videos/{request_id}` | `GET` | 查询任务状态和视频 URL，使用与提交时相同的 xAI 账号及上游地址；已归属网关 API Key 的任务还要求使用提交时的 Key。 |
 
-两个端点也支持省略 `/v1`，沿用普通网关鉴权，使用已启用 `xai` provider 的 API key 或 OAuth 凭据。`model` 没有默认值，缺失或不支持的模型返回 `400`，provider 不可用返回 `404`。其余原生生成字段交由上游校验，图片和参考素材输入会原样转发。上游响应体、状态码及元数据保持不变。
+两个端点也支持省略 `/v1`，沿用普通网关鉴权，使用已启用 `xai` provider 的 API key 或 OAuth 凭据。查询归属于其他网关 API Key 的任务返回 `403`；带配额限制的 Key 查询未记录归属的任务也返回 `403`。`model` 没有默认值，缺失或不支持的模型返回 `400`，provider 不可用返回 `404`。其余原生生成字段交由上游校验，图片和参考素材输入会原样转发。上游响应体、状态码及元数据保持不变。
 
 提交生成请求：
 
@@ -181,7 +181,7 @@ OpenCode Go 使用已配置的 provider API key 和 base URL 查询 `GET /v1/usa
 
 ### Admin / 配置端点
 
-这些端点用于本地管理操作，只接受 `auth.adminApiKey`。
+下表中的 `/admin/*` 端点用于管理操作，只接受 `auth.adminApiKey`；`/health` 是免认证的健康探针。
 
 | 端点                                 | 方法 | 说明                                                            |
 | ------------------------------------ | ---- | --------------------------------------------------------------- |
@@ -215,4 +215,4 @@ Provider 管理支持在保存和删除时校验配置版本。
 
 发给上游的 Responses 请求包含 `reasoning.effort`、没有设置 `reasoning.summary` 时，网关将 `reasoning.summary` 设置为 `"auto"`。请求明确指定的 summary 保持不变。
 
-Copilot Responses 流在没有终态事件的情况下结束时，向仍连接的客户端发送一次 `response.failed`。失败后继续接收用量，不报告成功完成。超过 32 MiB 的 Copilot WebSocket 请求在发送前返回 `context_length_exceeded`。Chat Completions 保留自身的错误事件格式：上游结束时既没有 `[DONE]` 也没有 `finish_reason`，返回 `incomplete_stream`。
+Copilot Responses 流在没有终态事件的情况下结束时，向仍连接的客户端发送一次 `response.failed`。失败后继续接收用量，不报告成功完成。Copilot WebSocket 序列化消息上限为 16 MiB；32 MiB 是符合条件的 Copilot compaction 请求回退到 HTTP 时的上限。超过对应上限的请求在发送前返回 `context_length_exceeded`。Chat Completions 保留自身的错误事件格式：上游结束时既没有 `[DONE]` 也没有 `finish_reason`，返回 `incomplete_stream`。

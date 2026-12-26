@@ -10,9 +10,9 @@
 
 在 `copilot-api` 后加上子命令，即可执行对应操作：
 
-- `start`：启动网关。已启用并完成登录的 GitHub Copilot 会自动接入，也可以只使用其他已启用的模型服务。首次使用默认配置且没有可用服务时，会提示你配置。
+- `start`：启动网关。调用模型需要至少一个可用 provider，可以使用已启用并完成登录的 GitHub Copilot，也可以只使用其他已启用的模型服务。默认本地配置下，首次交互式启动且没有可用服务时，会进入配置向导。使用 `--console-setup` 可在没有 provider 时启动，再通过 Web 控制台完成初始化；该模式要求已有 Admin Key。
 - `auth`：仅执行 provider 登录或配置流程，不启动服务。可用于 GitHub Copilot 登录、Codex 或 xAI 账号登录，以及其他模型服务的 API Key 配置。
-- `provider`：启用或禁用 `config.json` 里已经存在的 provider，不启动服务。`copilot-api provider enable <name>` 和 `copilot-api provider disable <name>` 会立刻写入配置。正在运行的服务需要重启后才会生效。
+- `provider`：启用或禁用已配置的 provider，不启动服务；内置 `github-copilot` 即使尚未出现在 `config.json` 中，也可以切换。`copilot-api provider enable <name>` 和 `copilot-api provider disable <name>` 会立刻写入配置。正在运行的服务需要重启后才会生效。
 - `mcp`：在 stdio 上启动 MCP `tool_search` 桥。`copilot-api mcp` 不会启动 HTTP gateway。
 - `debug`：显示诊断信息，包括版本、运行时详情、文件路径以及认证状态，便于排障与支持。
 
@@ -42,6 +42,9 @@
 | --github-token | 直接提供 GitHub token（必须通过 `auth` 子命令生成）；建议使用 `COPILOT_API_GITHUB_TOKEN`，命令行参数会出现在进程列表中 | 无 | -g |
 | --show-token | 在获取和刷新时显示 GitHub 与 Copilot token | false | 无 |
 | --proxy-env | 从环境变量初始化代理 | false | 无 |
+| --native-messages | 对 Claude 模型使用 Copilot 原生 `/v1/messages` 端点 | false | -M |
+| --console-setup | 无需配置 provider 即可启动，通过 Web 控制台完成初始化；要求已有 Admin Key | false | 无 |
+| --force-agent | 已弃用的空操作参数；仍接受此参数，但在 GitHub AI Credits 计费下忽略 | false | -F |
 
 命令行参数会出现在本机进程列表中，建议通过 `COPILOT_API_GITHUB_TOKEN` 环境变量传入 GitHub token。网关依次检查 `--github-token`、`COPILOT_API_GITHUB_TOKEN` 和本地选中的 Copilot 账号。
 
@@ -135,20 +138,20 @@ OpenCode Go 的模型列表（`/opencode-go/v1/models` 及 `/v1/models` 中的�
 
 #### 管理网关 API Key
 
-网关 API Key 存放在 `config.json` 的 `auth.apiKeyConfigs` 中，可通过 `copilot-api auth keys` 管理（每次只执行一种操作）：`--add <key>` 添加、`--remove <key>` 删除、`--list` 列出全部、`--clear` 清空。客户端通过 `x-api-key` 或 `Authorization: Bearer` 使用任意已配置的 Key 认证。未配置任何 Key 时，回环监听会以“不校验认证”的方式启动并输出一条 info 级别提示；非回环监听则拒绝启动。
+网关 API Key 存放在 `config.json` 的 `auth.apiKeyConfigs` 中，可通过 `copilot-api auth keys` 管理（每次只执行一种操作）：`--add <key>` 添加、`--remove <key>` 删除、`--list` 列出全部、`--clear` 清空。客户端通过 `x-api-key` 或 `Authorization: Bearer` 使用任意已配置的 Key 认证。未配置任何 Key 时，使用本地文件配置的回环监听会以“不校验认证”的方式启动并输出一条 info 级别提示；非回环监听则拒绝启动，PostgreSQL 共享配置模式仍会拒绝未鉴权的受保护请求。
 
 旧 `auth.apiKeys` 在首次读取配置时自动迁移到新字段，旧字段保留在 JSON 中供参考。新字段存在后（包括空数组），鉴权和 CLI 只使用新字段，旧字段不会再次导入。CLI 增删 Key 会保留其他 Key 的名称、权限和额度配置。详细设置可在 Desktop 的 Providers 旁边的 API Keys 标签页管理。
 
 ### Provider 命令
 
-`provider` 修改已配置 provider 的 `enabled` 标志：
+`provider` 修改已配置 provider 或内置 `github-copilot` 的 `enabled` 标志：
 
 ```sh
 copilot-api provider enable dashscope
 copilot-api provider disable github-copilot
 ```
 
-名称必须已经存在于 `config.json`。启用或禁用后，需要重启正在运行的服务。
+除内置 `github-copilot` 外，名称必须已经存在于 `config.json`；`github-copilot` 尚未出现在配置中时，也允许启用或禁用。启用或禁用后，需要重启正在运行的服务。
 
 ### MCP 命令
 

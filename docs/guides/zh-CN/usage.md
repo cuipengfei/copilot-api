@@ -46,7 +46,7 @@ npm 发布包、Docker 镜像和桌面安装包已包含 Web 管理台。源码�
 
 xAI 使用上游 `usage.cost_in_usd_ticks` 报告的费用（`10^10` ticks = 1 USD），不内置图片价格。只返回费用时仍计入请求数和费用汇总，token 显示为 0，表示上游未报告 token。没有有效 token 或有效费用的响应不新增记录。
 
-开启 verbose 日志后，图片响应记录 JSON 中除 `data` 外的元数据，流式图片 base64 也会省略；编辑请求记录 prompt、模型和其他参数，图片 base64 使用占位标记，multipart 文件仅记录名称、类型和大小。
+开启 verbose 日志后，图片响应记录 JSON 中除 `data` 外的元数据，流式图片 base64 也会省略。JSON 编辑请求记录 prompt、模型和其他参数，图片 base64 使用占位标记。multipart 图片编辑请求仅记录 `model`、`prompt`、`size`、`quality`、`n` 等选定文本字段，每个字段超过 8192 字符时截断；不记录上传文件内容或文件元数据，包括文件名、MIME 类型和大小。
 
 ### 视频费用
 
@@ -82,6 +82,6 @@ SQLite 按 provider、端点和上游任务 ID 去重，同一任务重复查询
 
 图片请求仍在 SQLite 中记录请求 ID、总耗时和完成/取消状态，不再发布网关插件事件；图片首 token 延迟仍为空。JSON 的 `model` 位于前部时直接流式转发，模型改写也按块处理；模型位于后部及 xAI 格式转换时，大请求体/字符串使用临时文件暂存，暂存请求上限为 512 MiB，使用后自动清理。verbose JSON 日志在转发过程中提取元数据，不完整缓存请求体。
 
-已有 SQLite 用量库会自动增加 `request_id`、`first_token_ms`、`duration_ms`、`safeguard_duration_ms`、`request_outcome` 五个可空计时字段。另增加 `user_agent TEXT NOT NULL DEFAULT ''`，保存传入 User-Agent 的前 64 个字符，与插件或计时是否启用无关；缺失请求头和历史记录使用空字符串。请求 ID 为每次 HTTP 请求单独生成，不使用调用方可能重复传入的 trace ID。原有 token、费用、session 统计方式不变，没有有效用量的请求不新增记录。用量到达时照常保存，响应结束后补齐计时；结束后才到达的用量直接携带完整计时。通过现有刷新操作查看完成后的数据，历史记录不回填。
+已有 SQLite 用量库会自动增加 `request_id`、`first_token_ms`、`duration_ms`、`safeguard_duration_ms`、`request_outcome` 五个可空计时字段。另增加 `user_agent TEXT NOT NULL DEFAULT ''`，保存传入 User-Agent 的前 64 个字符，与插件或计时是否启用无关；缺失请求头和历史记录使用空字符串。请求 ID 为每次 HTTP 请求单独生成，不使用调用方可能重复传入的 trace ID。原有 token、费用、session 统计方式不变。普通推理请求既没有有效 token 用量，也没有有效费用时，不新增记录；原生 Alpha Search 即使 token 和费用都为零，也会记录请求。用量到达时照常保存，响应结束后补齐计时；结束后才到达的用量直接携带完整计时。通过现有刷新操作查看完成后的数据，历史记录不回填。
 
 `/token-usage/events` 返回上述计时字段、`user_agent` 及可空的 `output_tokens_per_second`。`/token-usage` 和 `/token-usage/daily` 的模型条目（含每日模型数据）返回可空的 `average_first_token_ms` 和 `output_tokens_per_second`。沿用现有 usage 的模型字段聚合，即计费统计所用的实际上游目标模型。

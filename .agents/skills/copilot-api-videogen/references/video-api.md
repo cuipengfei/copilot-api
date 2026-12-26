@@ -1,73 +1,26 @@
-# Video API Reference (`copilot-api`)
+# 视频 API 与任务护栏
 
-## Endpoints
+接口只有顶层路由：`POST /v1/videos/generations` 提交任务，`GET /v1/videos/{request_id}` 查询结果；均提供省略 `/v1` 的别名，没有 provider-scoped 视频路由。
 
-Top-level only (no provider-scoped video routes):
+## 认证与模型
 
-- `POST /v1/videos/generations` (alias: `/videos/generations`) — submit an asynchronous xAI video job; returns `{ "request_id": "..." }`.
-- `GET /v1/videos/{request_id}` (alias: `/videos/{request_id}`) — poll job status and retrieve the temporary `video.url` once `status` is `"done"`.
+请求使用 `Authorization: Bearer $GITHUB_COPILOT_API_KEY`。CLI 未配置 key 时会拦截非-loopback 请求；`--dry-run` 只预览。服务端匿名访问还要求未配置 API keys，且 `allowWhenNoApiKeys: !networkExposed && !usesSharedConfig()` 成立。集群／共享配置模式即使使用 loopback 也需要 key；认证策略见 `src/server.ts`。
 
-Authentication uses `Authorization: Bearer $GITHUB_COPILOT_API_KEY`.
+CLI 默认 `xai/grok-imagine-video-1.5`，服务端没有默认模型。请求必须提供非空 `model`，经过 `modelMappings` 后须为 `xai/grok-imagine-video-1.5`；不符合时返回 `400`。没有可用 xAI provider 时返回 `404`。路由条件见 `src/routes/videos/route.ts`。
 
-## Gateway constraints & ownership
+网关保留其余 payload 字段并发送给 xAI，不代表上游已接受这些字段或组合。参数与输入检查查 CLI `--help`；使用扩展字段前核对上游支持情况。参考图的操作规则见 [prompting](prompting.md#图片输入与引用)。
 
-Based on `src/routes/videos/route.ts` and `src/services/xai/videos.ts`:
+## job ownership 与凭据连续性
 
-- **Model validation:** `model` is required and has no server default. After applying `modelMappings`, it must resolve to `xai/grok-imagine-video-1.5` (otherwise `400 invalid_request_error`).
-- **Provider availability:** Requires an enabled `xai` provider (OAuth or API key); otherwise returns `404 Provider 'xai' not found or disabled`.
-- **API key ownership:** When the gateway uses API keys, `GET /v1/videos/{request_id}` enforces that the polling key matches the submitting key (otherwise `403 Video job does not belong to this API key`).
-- **Background billing settlement:** Jobs submitted with a gateway API key are persisted so `copilot-api` settles upstream cost (`usage.cost_in_usd_ticks`) in the background even across restarts. Keep the same `xai` account and base URL during settlement.
+提交和轮询始终使用同一网关 API key。认证后的轮询在 `src/routes/videos/route.ts` 中按以下规则处理：
 
-## Request parameters (`grok-imagine-video-1.5`)
+- 已记录 owner 的 job 比较 `job.api_key_id` 与当前 `key.id`，不一致返回 `403`。
+- 没有 owner 时，带 quota 的 key 返回 `403`；无 quota 的 key 不在此分支被拒绝，但仍须满足其余认证、provider 和上游条件。
 
-| Field | Type | Notes |
-| --- | --- | --- |
-| `model` | `string` | Required. Default `"xai/grok-imagine-video-1.5"` (or a `modelMappings` alias pointing to it). |
-| `prompt` | `string` | Required for text-to-video; optional when `image` or `last_frame` is supplied. |
-| `duration` | `integer` | `1` to `15` seconds (xAI default `8`). |
-| `aspect_ratio` | `string` | `16:9`, `9:16`, `1:1`, `4:3`, `3:4`, `3:2`, `2:3`, `21:9`, `5:2`. Omit for image-to-video to follow input framing unless overriding. |
-| `resolution` | `string` | `480p`, `720p`, `1080p`. Native `1080p` is supported for text-to-video and image-to-video; reference-to-video supports up to `720p`. |
-| `generate_audio` | `boolean` | Controls generated audio track (including lip-synced speech). |
-| `image` | `{ url: string }` | First-frame image (`https://...` or `data:image/<mime>;base64,...`). Keep local base64 files under ~1 MiB (compress/resize or use an `https://` URL) to avoid xAI media-proxy size rejections. |
-| `last_frame` | `{ url: string }` | Optional pinned last-frame image. |
-| `reference_images` | `Array<{ url: string }>` | Up to 14 reference images for reference-to-video. |
+启用用量存储时，网关保存已接受的 job。轮询与后台结算按记录选择上游凭据（`upstream_credential`），有 OAuth 会话绑定时还会记录并使用 `oauth_account_id`。通过网关 API key 提交的任务纳入后台轮询，可跨重启按上游 `usage.cost_in_usd_ticks` 结算；恢复期间保持对应 xAI 账户、凭据与上游地址可用。
 
-All remaining native xAI JSON fields (for example `keyframes`, `reference_audios`, `storage_options`) are forwarded untouched by `copilot-api`.
+## 结果与费用
 
-## Status lifecycle & response shape
+提交返回 `request_id`。查询未完成的任务可继续等待；完成后检查审核结果并立即取得临时 `video.url`。`failed` 或 `expired` 应报告结果与错误信息，不能自动变成新的付费提交。CLI 的 POST 与 GET 重试策略见 [CLI 用例](cli.md#提交与轮询的重试差异)。
 
-Submission response:
-
-```json
-{
-  "request_id": "d97415a1-5796-b7ec-379f-4e6819e08fdf"
-}
-```
-
-Polling response:
-
-| `status` | Meaning |
-| --- | --- |
-| `pending` / `processing` | Video is still rendering (may include numeric `progress` 0-100). Continue polling. |
-| `done` | Video completed. Check `video.respect_moderation !== false` and download `video.url` promptly (temporary URL). |
-| `failed` | Generation failed; inspect `error.code` / `error.message`. |
-| `expired` | Job expired before completion or retrieval. |
-
-Completed payload example:
-
-```json
-{
-  "status": "done",
-  "video": {
-    "url": "https://vidgen.x.ai/.../clip.mp4",
-    "duration": 8,
-    "respect_moderation": true
-  },
-  "model": "grok-imagine-video-1.5",
-  "progress": 100
-}
-```
-
-## Download safety
-
-`video.url` points to an external temporary host (such as `vidgen.x.ai`). `scripts/video_gen.mjs` downloads it over plain `GET` without sending `Authorization: Bearer $GITHUB_COPILOT_API_KEY`, writes atomically via a `.tmp` sibling file, and refuses to overwrite existing files unless `--force` is passed.
+外部视频下载不发送 `GITHUB_COPILOT_API_KEY`。临时结果尚未下载时，不把已有 URL 当作文件交付完成。

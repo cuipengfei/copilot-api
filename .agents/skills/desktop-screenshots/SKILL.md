@@ -1,22 +1,17 @@
 ---
 name: desktop-screenshots
-description: Refresh Copilot API Desktop documentation screenshots from an already running local Desktop instance. Use when updating the Desktop captures in docs/screenshots or adding a capture of a specific tab such as API Keys.
+description: 更新运行中的 Copilot API Desktop 文档截图，或按需拍摄特定 tab、只读 Web Console 与 Request Trace 页面。
 ---
 
-# Desktop Screenshots
+# Desktop 截图
 
-Use the running Desktop app, its live gateway data, and its saved settings. Inspect the existing PNGs and their documentation references to identify the requested views and match their framing. The current desktop set uses a 1366 × 720 viewport.
+使用运行中应用的构建、网关数据与设置。先读取目标 PNG 及其文档引用，确认画面范围；语言和主题保持当前设置，用户指定时再调整。
 
-## Capture
+## 选择范围
 
-1. Identify the running Copilot API Desktop window and use the session's supported window capture controls. On macOS, use native window capture when the system title controls should appear. On Windows, use Computer Use when its JavaScript runtime is available.
-2. Open each requested view and wait for its data to load. Capture the application window. Use the same period on Dashboard and Token usage when comparing their totals. Keep the current language and theme unless the user requests a different presentation.
-3. Capture API Keys with the actual key entries, statuses, quotas, and expiry dates. Mask the entire secret, including any visible prefix and suffix, in the final PNG. Apply the same check to the Dashboard auth header. Keep credentials and private identifying details out of the saved images.
-4. When direct window capture is unavailable, use the installed Desktop renderer with data from the running gateway. Follow [Capturing from the live gateway](references/live-gateway.md) for the data sources and isolated renderer setup. If a requested state cannot be recovered, report the specific limitation. Capture the real empty state whenever the current app has no entries.
+默认 full refresh 覆盖 `docs/screenshots/` 中既定的 9 张 Desktop 截图，viewport 为 **1366×720**。保留文件名，避免影响文档引用。
 
-For a full refresh, use these paths relative to `docs/screenshots/`. Keep the existing names of supported views so documentation links continue to work.
-
-| View | Screenshot |
+| 页面 | 文件 |
 | --- | --- |
 | Dashboard | `desktop-dashboard.png` |
 | Token usage | `desktop-token-usage.png` |
@@ -26,13 +21,25 @@ For a full refresh, use these paths relative to `docs/screenshots/`. Keep the ex
 | Create | `desktop-create.png` |
 | Advanced configuration | `desktop-config-editor.png` |
 | Advanced configuration conflict | `desktop-config-editor-conflict.png` |
-| Settings, Startup, Server runtime | `desktop-server-runtime.png` |
+| Settings、Startup、Server runtime | `desktop-server-runtime.png` |
 
-Capture the conflict banner from an existing conflict or reproduce it in an isolated preview with a disposable draft based on the current config. Identify the previewed conflict in the handoff. For Create, use the current page state or the default form when the live draft is unavailable.
+以下范围按请求增加，不属于上述默认集合：
 
-## Verify
+- 只读 `/console/usage` 的 usage、subscriptions、models 三页；用量隔离模式隐藏 subscriptions，保留该状态。
+- 文档截图 `read-only-usage-trace.png`、`safeguard-request-trace.png`、`cluster-usage-isolation.png`、`codex-models.png`：按各自文档引用选择页面、筛选条件与 framing，不统一套用 Desktop 截图范围。
+- Subscriptions、Logs 或其他指定 tab：先确认运行版本提供该页面及数据来源。
 
-- Open every changed PNG and check the selected view, crop, readability, and credential masking.
-- Compare the visible model count, usage totals, and key quotas with the running gateway for the same period wherever those values appear.
-- Check the changed paths and existing Markdown image references. Run `git diff --check` and follow the repository's guidance for screenshot-only changes.
-- Report the capture method and any view that required an isolated preview. Commit or push when the user requests it.
+完成标准：每个请求的页面均有明确目标文件，原有文档链接继续指向对应画面。
+
+## 采集
+
+1. 确认 Desktop 窗口与网关属于同一实例，使用会话支持的窗口捕获工具；逐页等待数据及布局就绪。比较 Dashboard 与 Token usage 时使用相同 period。
+2. API Keys 使用当前条目、状态、额度与到期时间；没有数据时拍摄真实 empty state。保存前遮住完整 secret，包括前后缀，并检查 Dashboard auth header、账号、邮箱、路径及请求标识。
+3. 无法直接捕获窗口时，按[运行中网关采集](references/live-gateway.md)使用匹配构建与只读数据创建隔离 renderer。数据不可恢复时说明受影响页面，不能构造成功状态。
+4. 配置冲突仅使用已有冲突，或在隔离 preview 中以当前配置为基线创建 disposable draft；生产配置保持不变。Create 没有当前 draft 时使用默认表单。
+
+完成标准：画面对应当前数据；隔离 preview 与模拟的配置冲突已明确标注，未改动生产设置。
+
+## 图片验收
+
+打开每张修改后的 PNG，检查页面、crop、尺寸、可读性与完整脱敏；可见模型数量、用量和额度与同 period 的网关数据一致。交付时说明捕获方法、隔离 preview 及无法取得的数据。

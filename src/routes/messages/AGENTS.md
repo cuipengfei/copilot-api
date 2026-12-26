@@ -1,60 +1,28 @@
-# Anthropic Messages Route Guide
+# Messages 路由指南
 
-## Overview
+## 执行与转换
 
-这里是最敏感的兼容层：Anthropic `/v1/messages` 既能走 OpenAI chat completions，也能走 Responses API，还能在 `-M` 模式下直通 Copilot native messages。
+修改请求顺序查 `src/services/execution/messages.ts`，预处理查同目录的 `messages-preprocess.ts`。执行顺序为 target/provider 解析 → normalize/compact → 请求 runtime → tools → legacy billing preprocessing → endpoint plan；native 分支同样遵守此前的预处理。
 
-## Where To Look
+Chat 转换查 `src/protocols/messages-chat/`，Responses 转换查 `src/protocols/messages-responses/`。`api-flows.ts` 负责 HTTP 输出与跨协议流适配，native payload、beta 与 signature 兼容处理由 `src/services/copilot/messages-compat.ts` 维护。
 
-| Task | Location | Notes |
-|------|----------|-------|
-| Branch ordering | `handler.ts`, `~/services/execution/messages.ts` | compact detection → `sanitizeIdeTools` → native session subagent headers → native messages → warmup/small model → mergeToolResult → responses/chat |
-| Native passthrough | `handler.ts`, `~/services/copilot/create-messages.ts` | raw SSE passthrough，不能重建事件语义 |
-| OpenAI translation | `non-stream-translation.ts`, `stream-translation.ts` | chat completions 路径 |
-| Responses translation | `responses-translation/`, `responses-stream-translation/` | Copilot Responses API 路径 |
-| Token counting | `count-tokens-handler.ts` | Claude/Grok 工具 token 补偿逻辑 |
+## 请求护栏
 
-## Critical Invariants
+- `mergeToolResultForClaude()` 仅在 `!runtime.tokenBasedBilling` 时执行；compact 请求只跳过末条 compact message，其他历史仍按这条 billing 规则处理。
+- compact 请求识别、小模型选择与 Responses context-management 是不同入口。修改时同时查 `src/services/execution/messages.ts`、`api-flows.ts` 与 `src/services/execution/responses/utils.ts`，保留各自触发条件，不能统一裁剪历史。
+- subagent 身份来自显式 dispatch/context 与原生会话请求头，并传入 native、Responses、Chat 路径；不能从用户正文提取身份。仅有 `metadata.user_id` 不构成 Claude 原生会话身份，也不触发 messages-proxy 分组。
+- Thinking/signature 保持 replay 连续性；跨实例 reasoning ID 交给协议适配，不能拼接或截断制造身份。
+- 修改 phase 时查 `src/protocols/messages-responses/responses-adapter/request.ts` 的 `shouldApplyPhase`：`extraPrompt` 的 Intermediary updates 标记和 `grok` 都会触发。effort 与模型能力由 `packages/runtime/src/config/model-policy.ts` 和 native compat 解析，不另建映射表。
+- Adaptive thinking 改写保留 `output_config.format`，尊重请求 effort 与模型能力，不能把 `output_config` 替换成仅含 effort 的对象。
 
-- `state.nativeMessages && isClaudeModel(...)` 分支必须早于其他 payload 改写；compact detection 是唯一允许在前面的例外
-- native messages 流式响应走 **raw body passthrough**，不要把它重建成 `streamSSE()` 的 Anthropic 事件序列
-- `mergeToolResultForClaude()` 只在非 compact 请求上跑，用来避免 skill / hook / todo 文字块额外消耗 premium
-- `mergeToolResultForClaude()` 的适用范围不能再被 `anthropic-beta` 短路；当前规则是“所有非 compact 请求都执行”
-- `tool_calls` finish_reason 是中间态；stream accumulator 不能在这里清空
-- ping 事件必须写 `data: '{"type":"ping"}'`，不能发空字符串
-- Responses 翻译中 reasoning id >64 字符的 thinking block 不转为 `ResponseInputReasoning`（跨实例不可移植的 ID 会导致上游报错）
-- `shouldApplyPhase` 从 `extraPrompts` 动态检测 `"## Intermediary updates"` 字符串，不再硬编码模型名
-- `requestId = generateRequestIdFromPayload(...)` 与 `sessionId = getRootSessionId(...)` 必须在三条分支（native / responses / chat）向下透传；不要只在某一路径生成
-- 子 agent 身份采用请求头优先级：`dispatchOptions.subagentMarker` > 原生会话头（Claude Code / OpenCode `requestContext.subagent`），不再从用户消息正文解析旧版 `__SUBAGENT_MARKER__` 文本；身份结果向下传给 native / responses / chat 三条路径
-- Claude native messages 的 `messages-proxy` 模式仅由原生 Claude 会话请求头（`requestContext.isClaudeCode`）触发；仅携带 `metadata.user_id` 的请求不再触发 proxy 模式或建立 metadata 缓存分组
-- 若 service 返回值附着了 upstream response headers，messages 路由必须把它们继续转发给客户端；native/raw SSE 允许保留原 body 语义，但外层响应头仍要经过统一 helper 过滤与改写
+## safeguards
 
-## Project-Specific Rules
+携带 safeguards beta 时查 `safeguards-route.ts` 与 `src/lib/http/messages-safeguards.ts`：符合 native 能力的上游处理原生 safeguards，其余本地 review。Reviewer 使用独立上下文与自己的模型映射，不递归触发 Auto/search，保留父请求权限、取消与隐私隔离。
 
-- `anthropic-beta` 请求头在 native messages 路径会继续传给 `createMessages()`，但真正转发值会被 service 层过滤
-- `getInitiatorFromPayload()` 会把 tool_result 上下文识别为 `agent`
-- 针对 Claude Code/OpenCode 的 compact 请求，小模型切换逻辑先发生，再决定是否 native passthrough
-- Messages → Responses 路径如命中 `responsesApiContextManagementModels`，必须先 `applyResponsesApiContextManagement()`，再对非 compact 请求执行 `compactInputByLatestCompaction()`
-- `findEndpointModel()` 必须在请求真正发往 service 前映射逻辑模型名；否则 provider/per-endpoint 限制会落在错误模型上
+## 三种流的完成语义
 
-## Effort Parameter Mapping
+- native Messages 通过 `streamSSE()` 读取与写出原生事件、合并 usage，并检查 `message_stop` 与 error。缺少正常终态时发出 error；`finally` 记录用量并清理 stream，不能改成 raw body passthrough。
+- 直接 `/v1/messages` 的 Chat 转换流延后全部终态，直到上游排空，再同步晚到的 `usage` / `copilot_usage`；空 `copilot_usage: {}` 不污染统计。终态后出现错误或上游中断仍须发出 error，不能提前宣布成功。
+- Responses 通过 `renderStream` / `renderChatMessagesStream` 使用 Messages→Chat 桥接时，普通 stop 可及时关闭客户端 SSE，同时继续收集上游 usage；tool-use 仍保留延后终态规则。修改 `api-flows.ts` 时必须保留它与直接 Messages 流的区别。
 
-入站请求携带 Anthropic `output_config.effort`，根据路径翻译到 Copilot 后端不同端点的不同参数名和值：
-
-| 入站 `output_config.effort` | → Copilot `/v1/messages` 出站 | → Copilot `/responses` 出站 |
-|:---:|:---:|:---:|
-| `"low"` | `output_config.effort = "low"` | `reasoning.effort = "low"` |
-| `"medium"` | `output_config.effort = "medium"` | `reasoning.effort = "medium"` |
-| `"high"` | `output_config.effort = "high"` | `reasoning.effort = "high"` |
-| `"max"` | `output_config.effort = "max"` | `reasoning.effort = "xhigh"` |
-
-- Native 路径（`buildEnhancedPayload`）：直传，格式不变
-- Responses 路径（`mapAnthropicEffortToResponses`）：`max` → `xhigh`，其余同名
-- 未传 effort 时，两条路径均从 `modelReasoningEfforts` 配置取默认值（默认 `"high"`）
-
-## Anti-Patterns
-
-- 调整 native branch 顺序，让 payload 先被 OpenAI/mergeToolResult 逻辑污染
-- 在这里实现上游后端 block 顺序修复；那属于 `create-messages.ts`
-- 把 raw native stream 改成翻译后再输出，破坏上游 SSE 兼容性
-- 用 JSON response helper 生成 native SSE 响应头，导致 `content-type` 漂成 `application/json`
+`tool_calls` 是中间状态，不能清空 stream accumulator。Headers 过滤与 body 转换独立，attached headers 与 premium metadata 分别保留。区分终态、错误和取消，仅完整完成记录成功日志，保留 reader、计时器与 stream 的 `finally` 清理。

@@ -1,172 +1,92 @@
-# CLI Reference (`scripts/image_gen.mjs`)
+# 图片 CLI 用例
 
-Set a convenient script variable (works from any working directory):
+以下命令从仓库根目录执行。其他工作目录应相对已加载的 `SKILL.md` 解析 `scripts/image_gen.mjs` 的绝对路径，再设置 `IMAGE_GEN`。
 
 ```bash
 export IMAGE_GEN=".agents/skills/copilot-api-imagegen/scripts/image_gen.mjs"
+node "$IMAGE_GEN" --help
 ```
 
-Run with `node` (Node.js 20+) or `bun`.
+参数、默认值、枚举与尺寸检查以脚本及 `--help` 为准。
 
-## Dry run
+## 生成与能力选择
 
-Preview the resolved gateway URL, redacted auth status, default temp output path(s), and payload without network access:
+预览 payload，不发送生成请求：
 
 ```bash
 node "$IMAGE_GEN" generate \
-  --prompt "A cozy alpine cabin at dawn" \
-  --size 1024x1024 \
+  --prompt "A matte ceramic coffee mug on warm stone, soft studio daylight, no text" \
   --dry-run
 ```
 
-## Generate (`generate`)
-
-Omit `--out` to write to a unique file inside `<os.tmpdir()>/copilot-api-imagegen/` without polluting the current project directory. Pass `--out <path>` only when you explicitly want to save to a specific destination.
-
-Fast square draft (writes to OS temp dir):
+GIF 明确指定 Codex，避免默认 provider 选择改变能力：
 
 ```bash
 node "$IMAGE_GEN" generate \
-  --prompt "A product thumbnail of a matte ceramic mug on warm stone" \
-  --quality low \
-  --size 1024x1024
-```
-
-Final 2K landscape with prompt augmentation fields (explicit workspace destination):
-
-```bash
-node "$IMAGE_GEN" generate \
-  --prompt "A minimal hero image of a ceramic coffee mug" \
-  --use-case product-mockup \
-  --style "clean product photography" \
-  --composition "wide product shot with negative space on the left for page copy" \
-  --lighting "soft studio daylight" \
-  --constraints "no logos, no text, no watermark" \
-  --size 2048x1152 \
-  --quality high \
-  --out ./assets/mug-hero.png
-```
-
-4K landscape (`gpt-image-2`):
-
-```bash
-node "$IMAGE_GEN" generate \
-  --prompt "Architectural visualization of a glass pavilion in misty pines at golden hour" \
-  --size 3840x2160 \
-  --quality high
-```
-
-Animated GIF (Codex `gpt-image-2` only):
-
-```bash
-node "$IMAGE_GEN" generate \
+  --model codex/gpt-image-2 \
   --prompt "A pixel-art campfire flickering gently at night" \
   --output-format gif \
   --frame-count 12 \
-  --frame-duration-ms 150 \
-  --size 1024x1024
+  --frame-duration-ms 150
 ```
 
-Native transparent PNG (confirm switching to `gpt-image-1.5` first unless requested):
+用户要求原生透明背景，或同意使用 `gpt-image-1.5` 后：
 
 ```bash
 node "$IMAGE_GEN" generate \
-  --model gpt-image-1.5 \
+  --model codex/gpt-image-1.5 \
   --prompt "Clean product cutout of a matte ceramic mug" \
   --background transparent \
   --output-format png
 ```
 
-Pin a specific provider via `provider/model` alias or `--provider`:
+## 编辑 transport
 
-```bash
-# GitHub Copilot GPT Image 2.5 Flare
-node "$IMAGE_GEN" generate \
-  --model github-copilot/gpt-image-2.5-flare \
-  --prompt "Clean isometric server rack illustration"
-
-# xAI Grok Imagine Image 2.0
-node "$IMAGE_GEN" generate \
-  --model xai/grok-imagine-image-2.0 \
-  --prompt "Editorial portrait in soft window light" \
-  --aspect-ratio 3:4 \
-  --resolution 2k
-
-# Omit model to use gateway default provider selection without sending gpt-image-2
-node "$IMAGE_GEN" generate \
-  --auto-model \
-  --prompt "A paper boat on a calm alpine lake"
-```
-
-## Edit (`edit`)
-
-Single-image edit (uses `multipart/form-data` by default, compatible with Codex, GitHub Copilot, xAI, and custom providers; omits `--out` to write a new file in `<os.tmpdir()>/copilot-api-imagegen/`):
-
-```bash
-node "$IMAGE_GEN" edit \
-  --image input/mug.png \
-  --prompt "Replace only the background with a warm sunset gradient" \
-  --use-case precise-object-edit \
-  --constraints "change only the background; keep the mug, glaze, and edges unchanged"
-```
-
-Multi-image compositing / style transfer (order of `--image` flags is preserved):
+默认 multipart 适用于本地文件、多个输入图及 mask。输入图顺序与 prompt 中的索引对应；prompt 组织规则见 [prompting](prompting.md)。
 
 ```bash
 node "$IMAGE_GEN" edit \
   --image input/subject.png \
   --image input/style-ref.png \
-  --prompt "Image 1 is the base subject to preserve; Image 2 is the watercolor texture and palette reference. Restyle Image 1 in the watercolor medium of Image 2 while keeping pose and framing identical."
+  --prompt "Image 1 is the base subject; Image 2 is the watercolor reference. Change only the rendering medium of Image 1; preserve its pose and framing."
 ```
 
-Mask-guided edit (PNG with alpha channel; applies to the first `--image`; not supported on xAI):
-
-```bash
-node "$IMAGE_GEN" edit \
-  --model gpt-image-1.5 \
-  --image input/room.png \
-  --mask input/sofa-mask.png \
-  --input-fidelity high \
-  --prompt "Replace the masked sofa with a mid-century walnut bench; keep walls, floor, and lighting unchanged"
-```
-
-JSON edit transport (sends `images: [{ image_url: "data:..." | "https://..." }]`):
+需要 JSON 请求时使用 `--transport json`，发送 `images: [{ image_url: ... }]`：
 
 ```bash
 node "$IMAGE_GEN" edit \
   --transport json \
   --image input/mug.png \
-  --prompt "Add gentle steam rising from the coffee"
+  --prompt "Add gentle steam above the coffee; preserve the mug, label, perspective, and background."
 ```
 
-## Concurrent batch (`generate-batch`)
-
-Create a JSONL file inside the OS temp directory, run concurrently (omit `--out-dir` to output into a unique folder under `<os.tmpdir()>/copilot-api-imagegen/`), and remove the temp JSONL file afterward:
+xAI provider-scoped JSON 使用 native 格式；顶层 JSON 和 provider-scoped multipart 的转换行为见 [API reference](image-api.md#xai-transport)。mask 编辑使用支持该能力的 provider，例如：
 
 ```bash
-BATCH_TMP="${TMPDIR:-/tmp}/copilot-api-imagegen"
-mkdir -p "$BATCH_TMP"
-cat > "$BATCH_TMP/prompts.jsonl" << 'EOF'
-{"prompt":"Cavernous hangar interior with a compact shuttle parked near the center","use_case":"stylized-concept","composition":"wide-angle, low-angle","lighting":"volumetric light rays through fog","size":"1536x1024","out":"hangar.png"}
-{"prompt":"Gray wolf in profile in a snowy pine forest","use_case":"photorealistic-natural","composition":"eye-level","size":"1024x1024","out":"wolf.png"}
-EOF
-
-node "$IMAGE_GEN" generate-batch \
-  --input "$BATCH_TMP/prompts.jsonl" \
-  --concurrency 5
-
-rm -f "$BATCH_TMP/prompts.jsonl"
+node "$IMAGE_GEN" edit \
+  --model codex/gpt-image-1.5 \
+  --image input/room.png \
+  --mask input/sofa-mask.png \
+  --input-fidelity high \
+  --prompt "Replace the masked sofa with a walnut bench; keep walls, floor, and lighting unchanged."
 ```
 
-Batch notes:
-- `--out-dir` is optional; when omitted, outputs are written to a unique directory under `<os.tmpdir()>/copilot-api-imagegen/` (pass `--out-dir <dir>` to target a specific workspace folder).
-- Per-job `out` must be a plain filename inside `--out-dir` (subpaths and `..` are rejected).
-- Supported per-job JSONL overrides: `prompt`, `model`, `provider`, `size`, `quality`, `background`, `output_format`, `output_compression`, `frame_count`, `frame_duration_ms`, `moderation`, `aspect_ratio`, `resolution`, `n`, `out`, and all prompt augmentation fields (`use_case`, `scene`, `subject`, `style`, `composition`, `lighting`, `palette`, `materials`, `text`, `constraints`, `negative`).
-- Use `--fail-fast` to stop scheduling remaining jobs on the first failure.
+## 并发 batch
 
-## Output & overwrite behavior
+不同 prompt 写入临时 JSONL，每行一个任务。输出到默认临时目录；需要工作区资产时再指定 `--out-dir`。
 
-- When `--out` / `--out-dir` is omitted, files are written to unique paths inside `<os.tmpdir()>/copilot-api-imagegen/`.
-- Reruns targeting an explicit existing `--out` path refuse to overwrite unless `--force` is passed.
-- Files are written atomically via temporary sibling files and renamed on success.
-- Pass `--json` to emit machine-readable JSON (`outputs`, `revised_prompts`, `endpoint`, `model`) on stdout.
+```bash
+(
+BATCH_TMP=$(mktemp -d "${TMPDIR:-/tmp}/copilot-api-imagegen-batch.XXXXXX") || exit 1
+trap 'rm -f "$BATCH_TMP/prompts.jsonl"; rmdir "$BATCH_TMP"' EXIT
+cat > "$BATCH_TMP/prompts.jsonl" <<'EOF'
+{"prompt":"Orbital hangar with a compact shuttle, low-angle cinematic composition","model":"codex/gpt-image-2","out":"hangar.png"}
+{"prompt":"Gray wolf in profile in a snowy pine forest, natural documentary photo","model":"codex/gpt-image-2","out":"wolf.png"}
+EOF
+node "$IMAGE_GEN" generate-batch --input "$BATCH_TMP/prompts.jsonl" --concurrency 5
+)
+```
+
+## 付费请求重试
+
+CLI 会重试网络错误及 HTTP `429`、`502`、`503`、`504`。上游可能已接受请求而响应丢失，重试可能生成并计费多次；它不提供幂等保证。需要避免自动重提时使用 `--max-attempts 1`，失败后先核查请求结果与费用，再决定是否再次生成。

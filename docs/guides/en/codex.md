@@ -82,7 +82,7 @@ See the [official configuration reference](https://learn.chatgpt.com/docs/config
 >
 > Sign in to Codex with ChatGPT or an API key before use. `requires_openai_auth = true` shows account information in the UI, plus quota usage and subscription details for ChatGPT sign-in; request authentication still prioritizes `env_key`. To bypass account restrictions in the Codex client, try setting it to `false`. Note that `false` also hides Remote (**Control this Mac** under **Settings → Connections**) in the desktop app ([openai/codex#36879](https://github.com/openai/codex/issues/36879)).
 >
-> `GITHUB_COPILOT_API_KEY` authenticates requests to the gateway. Use one of the [gateway API keys](cli.md#auth-command-options), or any non-empty placeholder when none are configured; if it is unset, Codex fails with a `Missing environment variable` error.
+> `GITHUB_COPILOT_API_KEY` authenticates requests to the gateway. Use a valid client key from the gateway's **API Keys** page (`auth.apiKeyConfigs`). A placeholder such as `dummy` is only for a single-machine setup bound to local loopback with no client keys configured; network-exposed deployments and PostgreSQL shared-configuration mode require a real client key. If the variable is unset, Codex fails with a `Missing environment variable` error.
 
 ### Codex in ChatGPT Desktop
 
@@ -92,7 +92,7 @@ Requests through the gateway use the selected upstream account's quota. For the 
 
 ### Set the `GITHUB_COPILOT_API_KEY` Environment Variable
 
-Use `dummy` as a placeholder if gateway API key authentication is disabled; otherwise use your actual gateway API key.
+Use a valid client key from the gateway's **API Keys** page (`auth.apiKeyConfigs`). The examples below use `dummy`, which is only for a single-machine setup bound to local loopback with no client keys configured. For network-exposed deployments or PostgreSQL shared-configuration mode, replace `dummy` with a real client key.
 
 **macOS (Terminal):**
 

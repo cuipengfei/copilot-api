@@ -86,7 +86,7 @@ The numbers above are illustrative.
 | Field | Meaning |
 | --- | --- |
 | `SUB N RUN` | Running subagents reported in the current AGY statusline JSON |
-| `N FOUND` | Distinct regular subagent conversations found in local metadata and transcripts, including nested agents |
+| `N FOUND` | The larger of the current CLI subagent-list length and the count of regular subagent conversations discovered locally (`Math.max`); the local count includes nested agents, and the two sources are not merged or deduplicated |
 | `WORKFLOW AGENTS N` | Distinct Workflow Agent conversations found in local task logs and reports |
 | `CTX` | Main agent's context usage reported by AGY (`used_percentage`), paired with the latest request's prompt tokens when available |
 | `IN / OUT` | Aggregated transcript usage of the main agent and discovered subagents and Workflow Agents |
@@ -100,7 +100,7 @@ Counts update as AGY records child conversation IDs. A Workflow Agent contribute
 
 - Statusline input: the JSON payload provided to the command by AGY.
 - Session totals read local `transcript_full.jsonl` / `transcript.jsonl`, child-agent metadata, and the tail of local task logs.
-- Disk writes: small local JSON caches containing numeric counters and child conversation IDs, to avoid reparsing unchanged logs.
+- Disk writes: small local JSON caches containing numeric statistics, child conversation IDs, log file paths, and file-state metadata, to avoid reparsing unchanged logs. The caches do not contain conversation text.
 - No Google internal API calls, credentials, network usage, or copilot-api gateway requests.
 
 ## Manage, update, and uninstall
@@ -122,7 +122,7 @@ The statusline also accepts these optional environment variables:
 
 - `GEMINI_HOME` — replace the default `~/.gemini` directory, including the installer's base directory for `antigravity-cli/settings.json`.
 - `ANTIGRAVITY_CLI_HOME` — set the statusline's base directory for `brain/` transcripts and the `statusline-cache/` cache.
-- `ANTIGRAVITY_BRAIN_DIR` — replace the root directory of conversation logs.
+- `ANTIGRAVITY_BRAIN_DIR` — search this conversation-log root directory first; if the logs are not found there, continue searching other known locations.
 - `ANTIGRAVITY_STATUSLINE_CACHE` — replace the numeric summary-cache directory.
 
 ## Development and troubleshooting

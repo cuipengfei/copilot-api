@@ -4,14 +4,14 @@
 
 ## API Authentication
 
-- **Protected non-admin routes:** When `auth.apiKeyConfigs` is non-empty, ordinary routes require authentication. `/`, `/health`, and GET/HEAD requests for the `/console` shell and static assets are public. Read-only reports use a regular API key for the `/token-usage` and `/usage` endpoints when authentication is enabled. Non-loopback listeners require a non-empty key configuration at startup and continue failing closed if the keys are later cleared.
-- **Admin routes:** All `/admin/*` routes require `auth.adminApiKey`. If it is missing, the server generates one at startup and persists it to `config.json` before serving requests.
+- **Protected non-admin routes:** Ordinary routes require authentication when `auth.apiKeyConfigs` is non-empty, and reject unauthenticated requests in network-exposed or PostgreSQL shared-configuration mode even if no regular keys are configured. `/`, `/health`, and GET/HEAD requests for the `/console` shell and static assets are public. Read-only reports use a regular API key for the `/token-usage` and `/usage` endpoints when authentication is enabled. Non-loopback listeners require a non-empty key configuration at startup and continue failing closed if the keys are later cleared.
+- **Admin routes:** All `/admin/*` routes require `auth.adminApiKey`. In local file-configuration mode, if it is missing, the server generates one at startup and persists it to `config.json` before serving requests. PostgreSQL shared-configuration mode requires a non-empty Admin Key to be supplied in advance.
 - **Allowed auth headers:**
   - `x-api-key: <your_key>`
   - `x-goog-api-key: <your_key>`
   - `Authorization: Bearer <your_key>`
 - **CORS preflight:** `OPTIONS` requests are always allowed.
-- **When no regular keys are configured:** Non-admin routes continue to allow requests. This does not apply to `/admin/*`, which only accepts `auth.adminApiKey`.
+- **When no regular keys are configured:** Anonymous access to protected non-admin routes is allowed only with local file configuration and loopback-only listening. Network-exposed or PostgreSQL shared-configuration mode still rejects unauthenticated protected requests; the public routes listed above remain accessible. `/admin/*` always requires `auth.adminApiKey`.
 
 Example request for a regular protected route:
 
@@ -63,7 +63,7 @@ The Codex model catalog, Copilot model cache, and other custom providers retain 
 
 ### Image and Search Endpoints
 
-Top-level image routes apply model mappings first. A missing or blank model, or the bare `gpt-image-2` name, selects the first available provider in this order: **Codex → GitHub Copilot → xAI**, using that provider's default image model. Availability checks the enabled provider and its credentials without querying model catalogs; if none is available, the gateway returns `404`.
+Top-level image routes apply model mappings first. A missing or blank model, or the bare `gpt-image-2` name, selects the first available provider in this order: **Codex → GitHub Copilot → xAI**, using that provider's default image model, without querying model catalogs. Codex and xAI selection check enabled status, credentials, and upstream quota cooldowns (skipping a cooled-down Codex or xAI candidate); GitHub Copilot selection runs outside that cooldown-skip path—in local OAuth mode cooldown is checked during forwarding, and in shared OAuth mode a cooled-down Copilot account can return `429` directly rather than falling through to xAI. If no provider has usable configuration and credentials, the gateway returns `404`; if eligible candidates are blocked by upstream quota cooldown, it returns `429` with a `Retry-After` header.
 
 Explicit `provider/model` aliases stay on that provider and preserve the upstream model name, including names absent from the built-in catalog. An unavailable explicit target returns its error instead of selecting another provider. Other bare model names target Codex unchanged; their names do not select GitHub Copilot or xAI. Use a provider alias, model mapping, or provider-scoped path to specify those targets. Provider-scoped paths preserve supplied model names. Built-in scoped paths fill their provider's default only when the model is omitted or blank and strip a matching `provider/` prefix. Custom providers receive native Images JSON or multipart requests. The final model is used for usage accounting.
 
@@ -96,9 +96,9 @@ Native Alpha Search calls appear in Token usage with `endpoint: "alpha_search"`,
 | Endpoint | Method | Description |
 | --- | --- | --- |
 | `/v1/videos/generations` | `POST` | Submit a native asynchronous video request. Send `model: "xai/grok-imagine-video-1.5"` or a model mapping that resolves to it. Returns the upstream `request_id`. |
-| `/v1/videos/{request_id}` | `GET` | Query the xAI job status and video URL using the same account and upstream address as submission. |
+| `/v1/videos/{request_id}` | `GET` | Query the xAI job status and video URL using the same account and upstream address as submission. Jobs owned by a gateway API key also require the submitting key. |
 
-Both endpoints also work without `/v1` and use regular gateway authentication. The enabled `xai` provider supplies API-key or OAuth credentials. There is no default model; an absent or unsupported `model` returns `400`, and an unavailable provider returns `404`. Other native generation fields are passed through for upstream validation, including image and reference inputs. Native response bodies, status codes, and metadata are preserved.
+Both endpoints also work without `/v1` and use regular gateway authentication. Querying a job owned by another gateway API key returns `403`; a quota-limited key querying a job with no recorded owner also receives `403`. The enabled `xai` provider supplies API-key or OAuth credentials. There is no default model; an absent or unsupported `model` returns `400`, and an unavailable provider returns `404`. Other native generation fields are passed through for upstream validation, including image and reference inputs. Native response bodies, status codes, and metadata are preserved.
 
 Submit a generation request:
 
@@ -177,7 +177,7 @@ All four accept `period`: `today` (default), `this_week`, `last_7_days`, `this_m
 
 ### Admin / Configuration Endpoints
 
-These endpoints are reserved for local administrative actions and only accept `auth.adminApiKey`.
+The `/admin/*` endpoints below are reserved for administrative actions and only accept `auth.adminApiKey`. `/health` is an unauthenticated health probe.
 
 | Endpoint                              | Method | Description                                                                 |
 | ------------------------------------- | ------ | --------------------------------------------------------------------------- |
@@ -211,4 +211,4 @@ Automatic continuation requires the same current-agent session affinity as well 
 
 When an upstream Responses request has `reasoning.effort` and omits `reasoning.summary`, the gateway sets `reasoning.summary` to `"auto"`. An explicit summary setting is preserved.
 
-Copilot Responses streams that end without a terminal event emit one `response.failed` event while the client remains connected. Failed streams continue collecting usage without reporting successful completion. Copilot WebSocket requests larger than 32 MiB fail before sending with `context_length_exceeded`. Chat Completions retains its own error event format, including `incomplete_stream` when the upstream ends without `[DONE]` or `finish_reason`.
+Copilot Responses streams that end without a terminal event emit one `response.failed` event while the client remains connected. Failed streams continue collecting usage without reporting successful completion. Copilot WebSocket transport limits serialized messages to 16 MiB; the 32 MiB limit applies to eligible Copilot compaction requests that fall back to HTTP. Requests exceeding the applicable limit fail before sending with `context_length_exceeded`. Chat Completions retains its own error event format, including `incomplete_stream` when the upstream ends without `[DONE]` or `finish_reason`.

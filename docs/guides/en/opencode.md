@@ -16,10 +16,10 @@ The plugin connects to `http://localhost:4141/v1`. Chat models use v2's bundled 
 
 ### Gateway key and address
 
-- `GITHUB_COPILOT_API_KEY`: the same gateway API key used by Codex; defaults to `dummy`.
+- `GITHUB_COPILOT_API_KEY`: the same client key used by Codex to authenticate to the gateway. The plugin defaults to `dummy`; use this placeholder only for a single-machine setup bound to local loopback with no client keys configured.
 - `COPILOT_API_URL`: optionally overrides the gateway's `/v1` URL.
 
-If gateway `auth.apiKeys` is configured, set `GITHUB_COPILOT_API_KEY` to one of those keys. Otherwise, `dummy` is sufficient. This is a gateway key, not an upstream provider key. See the [Codex guide](codex.md#set-the-github_copilot_api_key-environment-variable) for environment setup.
+Set `GITHUB_COPILOT_API_KEY` to a valid client key from the gateway's **API Keys** page (`auth.apiKeyConfigs`). Use `dummy` only for a single-machine setup bound to local loopback with no client keys configured. Network-exposed deployments and PostgreSQL shared-configuration mode require a real client key. This is a gateway key, not an upstream provider key. See the [Codex guide](codex.md#set-the-github_copilot_api_key-environment-variable) for environment setup.
 
 ### Model discovery and image models
 
@@ -39,15 +39,14 @@ Discovery requests include `opencode` in the User-Agent so the gateway returns t
 
 PDF input is supported by default for the `codex` provider. For `github-copilot`, the gateway also recognizes `application/pdf` in the live model's `capabilities.limits.vision.supported_media_types`. For any provider, `pdf` in the matching models.dev model's `modalities.input` also enables PDF support; catalog lookup respects `modelsDevProviderId`. An explicit `models.<id>.supportPdf` setting takes priority over all these sources, including `false` to disable PDF support. OpenCode discovery and Messages-to-Chat-Completions request translation use the same PDF capability rules. If the upstream does not support PDF in tool results, the gateway moves the file parts to user messages.
 
-The gateway's `config.json` setting `opencodeModelContextWindow` defaults to `400000`. It caps the discovered `limit.context` and any existing `limit.input` independently; smaller values remain unchanged and a missing input limit stays omitted. If no context limit is known, the catalog falls back to `256000` tokens before applying this ceiling. It does not change output limits, upstream model configuration, or other clients' catalogs. For example, set `"opencodeModelContextWindow": 500000` to use a higher ceiling, then restart the gateway to reload the configuration.
+The gateway's `config.json` setting `opencodeModelContextWindow` defaults to `400000`. It caps the discovered `limit.context` at the configured ceiling. Any existing `limit.input` is capped at both the model's context limit and the configured ceiling; smaller values remain unchanged and a missing input limit stays omitted. If no context limit is known, the catalog falls back to `256000` tokens before applying this ceiling. It does not change output limits, upstream model configuration, or other clients' catalogs. For example, set `"opencodeModelContextWindow": 500000` to use a higher ceiling, then restart the gateway to reload the configuration.
 
 ### OpenCode v1: minimal setup
 
 Start the AI gateway with the OpenCode OAuth app:
 
 ```sh
-npx @jeffreycao/copilot-api@latest auth --oauth-app=opencode
-npx @jeffreycao/copilot-api@latest start
+npx @jeffreycao/copilot-api@latest start --oauth-app=opencode
 ```
 
 Then point OpenCode at the gateway with `@ai-sdk/anthropic`.
@@ -106,4 +105,4 @@ Why these fields matter:
 
 - `npm: "@ai-sdk/anthropic"` is the important part. OpenCode will speak Anthropic Messages semantics to this AI gateway instead of flattening everything into OpenAI Chat Completions.
 - `options.baseURL` should be `http://localhost:4141/v1`; the Anthropic SDK will append `/messages`, `/models`, and `/messages/count_tokens` automatically.
-- If you enable `auth.apiKeys` in this AI gateway, replace `dummy` with a real key. Otherwise any placeholder value is fine.
+- Set `options.apiKey` to a valid client key from the gateway's **API Keys** page (`auth.apiKeyConfigs`). Keep `dummy` only for a single-machine setup bound to local loopback with no client keys configured; network-exposed deployments and PostgreSQL shared-configuration mode require a real client key.

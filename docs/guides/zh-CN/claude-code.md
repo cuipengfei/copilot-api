@@ -8,7 +8,7 @@
 
 将 [Claude Code](https://docs.anthropic.com/en/docs/claude-code) 连接到网关，即可使用网关中已配置的模型服务。
 
-启动网关，然后通过 `settings.json` 配置 Claude Code：
+启动网关，然后通过项目本地或用户级设置文件配置 Claude Code：
 
 ```sh
 npx @jeffreycao/copilot-api@latest start
@@ -18,11 +18,11 @@ npx @jeffreycao/copilot-api@latest start
 
 ### 通过 `settings.json` 手动配置
 
-在项目根目录中创建 `.claude/settings.json` 文件，写入 Claude Code 使用网关所需的环境变量。
+在项目中创建 `.claude/settings.local.json` 文件，写入 Claude Code 使用网关所需的环境变量；也可以使用用户级 `~/.claude/settings.json`。手动创建本地文件时，请将 `.claude/settings.local.json` 加入 `.gitignore`。共享项目文件 `.claude/settings.json` 不应存放真实凭据。
 
-如果网关配置了 `auth.apiKeys`，请将下面的 `ANTHROPIC_AUTH_TOKEN` 替换为其中一个实际的网关 API Key。未配置网关 API Key 时，可以使用 `dummy`。这里填写的是网关密钥，不是模型服务的 API Key。
+请将 `ANTHROPIC_AUTH_TOKEN` 设置为网关 **API Keys** 页面（`auth.apiKeyConfigs`）中的有效客户端 Key。下面的 `dummy` 仅适用于单机本地回环模式，且未配置客户端 Key；网络暴露或 PostgreSQL 共享配置模式必须填写真实客户端 Key。这里填写的是网关密钥，不是模型服务的 API Key。
 
-下面是一个 `.claude/settings.json` 示例。模型和其他可选设置可按需调整：
+下面是一个 `.claude/settings.local.json`（或 `~/.claude/settings.json`）示例。模型和其他可选设置可按需调整：
 
 ```json
 {

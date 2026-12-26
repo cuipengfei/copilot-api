@@ -1,183 +1,114 @@
+# Repository Guidelines
 
-# copilot-api AGENTS
+## 项目概览
 
-GitHub Copilot API 反向代理，基于 **Hono**，对外暴露 OpenAI / Anthropic 兼容端点。
+GitHub Copilot / 多 provider API 反向代理，使用 Hono + Bun/TypeScript，提供 OpenAI Chat Completions / Responses、Anthropic Messages、Google Gemini、Decisions / SystemOne、Images、Videos、Alpha Search 兼容端点。Electron 与 Web Console 共用 UI；独立 multi-instance sticky-router 负责多网关调度。
 
-这是 Bun/TypeScript API 网关项目。OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 等协议契约位于 `packages/core/src/types/`；Node 侧共享运行时位于 `packages/runtime/src/`。网关测试位于 `tests/`，按对应功能命名。
+Copilot 按 token 使用 AI Credits 计费；`X-Initiator: agent` 不免扣费。`-F` / `--force-agent` 是退役空操作，仅告警，不改变请求行为；决策见 `docs/adr/0001-retire-smart-agent-under-ai-credits.md`。
 
-## 全局规则
+## 架构与数据流
 
-- 不要猜测；不确定时先验证，无法验证就明确说明。
-- 默认中文回复。
-- 收到明确任务或 skill 指令时直接执行；只有确实缺少关键上下文时才提问。
-- 最小改动原则：新增或修改功能时，仅作满足当前需求的最小必要改动。
-- 运行时代码优先查看 `src/` 与 `packages/runtime/src/`；协议与浏览器安全共享代码查看 `packages/core/src/`；测试优先查看 `tests/`；多实例调遣之器（Sticky Router）藏于 `router/`；提案流程查看 `openspec/`。
-- `.vendor/`、`.sisyphus/`、`.debates/`、`history/`、`experiments/` 默认不是主运行时逻辑，除非任务明确涉及。
-
-## 快速参考
-
-```bash
-bun run dev            # 开发服务器（watch，启用 system CA）
-bun run start          # 生产 API 入口（启用 system CA）
-bun run build          # 构建（tsdown + web 控制台）
-bun run build:desktop  # 构建 desktop server bundle
-bun run build:web      # 构建 web 控制台静态产物
-bun run build:website  # 构建网站
-bun run start:web      # 构建 web 控制台并启动生产服务
-bun run test           # 隔离环境测试（临时应用目录、内存 SQLite、--isolate）
-bun run test tests/foo.test.ts  # 隔离环境中的单文件测试
-bun run test:packages  # 三个共享 workspace 包的隔离测试
-bun run --cwd packages/cluster test  # 单个共享包的隔离测试
-bun run test:changed   # 隔离环境中运行受未提交改动影响的测试；workspace 导入和 website 跨目录输入触发全量测试
-bun run test:full      # 隔离环境中运行全量测试（tests、packages/*/tests、desktop/tests、plugin、website/tests）
-bun run test:isolated-env <script.ts>  # 隔离环境运行验证脚本（内存 SQLite + 临时 HOME/缓存/应用目录/日志）
-bun run test:isolated-env test --isolate --coverage <test-files>  # 隔离环境中测量变更代码覆盖率
-bun run check:all      # 一键跑完下方全部必检项（含 desktop build、test:full 与 typecheck:all）
-bun run lint:all --fix # Lint 并修复
-bun run typecheck      # 类型检查
-bun run typecheck:all  # 网关、workspace 包、桌面端与网站类型检查
-bun run --cwd desktop test  # 桌面端隔离测试
-bun run --cwd desktop build # 桌面端 Electron 构建
+```text
+src/main.ts
+├─ mcp → 独立 fast path，不加载网关
+└─ src/start.ts → src/server.ts → src/routes/*（HTTP、中间件、输出）
+   ├─ 生成 → src/services/execution/*（独立于 Hono）
+   │  ├─ src/services/routing/*：dispatch / plan / translate-request
+   │  │  └─ src/protocols/*：按需转换
+   │  └─ src/services/{copilot,providers,codex,xai}/* → 上游
+   └─ Decisions / 媒体 / 搜索 → 对应 service → 上游
+src/services/telemetry/*：观测旁路
 ```
 
-## 代码检查：WIP 与正式提交（MUST）
+- routing 绑定目标模型与配置，protocols 只转换协议。按模型能力选择原生或跨协议路径，响应转换后由 HTTP 层输出；各请求不必经过每层。
+- `-M` 原生 Claude 路径的上游兼容逻辑在 `src/services/copilot/messages-compat.ts` 与 `create-messages.ts`。
+- Chat、Responses、Models 及决策/媒体/搜索端点双注册于 `/` 与 `/v1/`；Anthropic 为 `/v1/messages`，Google 为 `/v1beta/models`。新增端点核对 `src/server.ts`。
+- Decisions 使用 `agent-host` GitHub token，按模型自动与 SystemOne 互转；原生 `/v1/systemone` 使用 Copilot token，身份不可混用。
+- `/console` 是 Web Console；`/console/usage` 复用共享 UI 的只读用量页。公开页面不授予 `/admin` 写权限。
+- `packages/runtime/src/state.ts` 保存进程状态；`src/services/copilot/runtime.ts` 管理请求/账号级 runtime。凭据、模型与缓存跟随请求账号，不以进程身份覆盖。
+- 网关 JS、Desktop 与普通 native 发行物使用 `copilot-api-single-node` 条件，启动拒绝生产 PostgreSQL/Redis 设置及共享 OAuth。共享后端须用 `-native-cluster` 镜像或 `bun run build:native:cluster`；源码检出保留 PostgreSQL + Redis 能力。依赖边界由 `tests/architecture-boundaries.test.ts` 守卫。
 
-开发、调试和中间 WIP 提交期间，运行直接受影响功能及其调用方的相关测试（可用 `bun run test tests/<file>.test.ts` 或 `bun run test:changed`；涉及运行时读改动文件或子进程的测试须显式传入文件路径），并根据改动运行相应的类型检查或 lint。此阶段无需运行全量测试套件。
+## 关键目录与按需指针（Context Pointers）
 
-准备正式提交或合并包含代码的改动时，在最后一次代码修改后直接运行 `bun run check:all`，或按以下顺序运行并通过完整检查。
+按任务条件加载对应入口，再跟随其指针。
 
-pre-commit hook 只跑 `lint-staged`（仅暂存文件的 lint）。安装项目 hooks 后，`pre-push` 会在推送前执行 `bun run check:all`，检查失败则终止推送；正式提交前仍须主动执行上面的完整检查。CI 覆盖相同检查项。
+| 任务条件 | 入口 |
+| --- | --- |
+| 修改 CLI、启动或全局 HTTP 绑定 | `src/AGENTS.md` |
+| 修改认证中间件、用量存储、日志或响应头 | `src/lib/AGENTS.md` |
+| 修改纯请求/响应转换 | `src/protocols/` |
+| 修改 Messages/Responses 执行流程 | `src/services/execution/` |
+| 修改模型目标、能力选路或转换参数 | `src/services/routing/` |
+| 修改 Anthropic HTTP/SSE 或 count_tokens | `src/routes/messages/AGENTS.md` |
+| 修改 OpenAI Chat HTTP/SSE | `src/routes/chat-completions/AGENTS.md` |
+| 修改 Responses HTTP/SSE 或续传 | `src/routes/responses/AGENTS.md` |
+| 修改客户端模型发现 | `src/routes/models/AGENTS.md` |
+| 修改 provider-scoped HTTP 端点 | `src/routes/provider/AGENTS.md` |
+| 修改 service 组织或集成入口 | `src/services/AGENTS.md` |
+| 修改 Copilot 请求或兼容重试 | `src/services/copilot/AGENTS.md` |
+| 修改第三方 provider 发送 | `src/services/providers/AGENTS.md` |
+| 修改 Telemetry | `src/services/telemetry/AGENTS.md` |
+| 修改跨端共享配置或类型 | `packages/core/` |
+| 修改 PostgreSQL/Redis adapter | `packages/cluster/` |
+| 修改共享配置、HTTP 或账号 lifecycle | `packages/runtime/` |
+| 修改 GitHub 登录或 token exchange | `packages/runtime/src/auth/github/AGENTS.md` |
+| 修改 Electron、Web Console 或共享 UI | `desktop/AGENTS.md` |
+| 修改 Astro 官网 | `website/` |
+| 修改 sticky-router 或 dashboard | `router/AGENTS.md` |
+| 编写网关测试 | `tests/AGENTS.md` |
+| 编写 Router 测试 | `tests/router/AGENTS.md` |
+| 修改 Claude Code agent-inject/tool-search | `plugin/claude/AGENTS.md` |
+| 操作共享配置、OAuth 或数据库迁移 | `scripts/cluster-postgres/` |
+| 发布规格或本地工单 | `docs/agents/issue-tracker.md` |
+| 选择工单状态 | `docs/agents/triage-labels.md` |
+| 命名领域概念或记录设计决定 | `docs/agents/domain.md` |
+| 审查本地 draft、HTML 或 lint 结论 | `.opencode/memory/preferences.md` |
 
-| 规则 | 执行方式 |
-|:---|:---|
-| 暂存代码格式与 lint | `simple-git-hooks` `pre-commit`（`lint-staged`） |
-| 正式提交前全量检查 | 提交前主动执行 `bun run check:all` |
-| 推送前与 CI 全量检查 | `simple-git-hooks` `pre-push`（`bun run check:all`）与 `.github/workflows/ci.yml` |
-| 新增业务路由必须有统计归类 | `tests/router/state.test.ts` 核对实际注册路由及 `router/state.ts` 辅助路径判定 |
+## 开发命令与门禁时机
 
-1. `bun run lint:all --fix` — 先修复格式或 lint；若改动文件，继续后续所有检查
-2. `bun run build`（涉及桌面端或共享代码时一并运行 `bun run build:desktop`）
-3. `bun run test:full`（全量隔离测试，覆盖 `tests`、`packages/core/tests`、`packages/cluster/tests`、`packages/runtime/tests`、`desktop/tests`、`plugin`、`website/tests`；不要只跑目标文件）
-4. `bun run typecheck:all`
-5. `bun run lint:all` — 确认修复后零 lint 错误
+命令定义以根目录及各 workspace 的 `package.json` 为真相源。`build:web` 构建 Web Console，`build:website` 构建 Astro 官网。
 
-任何一步失败，必须修复后从受影响检查重新运行；**不要用 `--no-verify` 跳过**。目标测试可用于定位，但不能替代全量 `bun run test:full`。
+- WIP：运行功能及调用方的目标测试，使用 `bun run test tests/<file>.test.ts` 或 `bun run test:changed`。动态读文件或启动子进程的测试必须显式传入消费者测试路径；再按改动运行对应类型检查与 lint。
+- 临时验证脚本：使用 `bun run test:isolated-env <script.ts>`，避免访问日常应用目录或生产服务。
+- 正式代码提交/合并：最后一次代码修改后运行 `bun run check:all`。它依次执行 `lint:all --fix`、`build`、`build:desktop`、`test:full`、`typecheck:all`、`lint:all`；首步可修改工作树。检查全部通过才提交/合并；禁止用 `--no-verify` 绕过 hooks。
+- 纯文档修改：核对路径、命令与 diff，无需应用测试。
 
-补充要求：
+## 代码惯例与常见模式
 
-- 测试文件以 `*.test.ts` 命名，放在 `tests/`、`packages/*/tests/`、`desktop/tests/` 或 `website/tests/`，与受影响的包对应。
-- 所有测试入口均须通过 `bun run test:isolated-env`（`bun run test` / `bun run test:changed` / `bun run test:full`）；`tests/setup.ts` 会拒绝缺少隔离环境的裸测试调用。
-- `test:isolated-env` 在启动测试前清除外部继承的生产 PostgreSQL、Redis、配置加密密钥和共享 OAuth 环境变量；`COPILOT_API_TEST_*` 服务设置仍可用，集成测试可在测试内显式设置对应的 `process.env.COPILOT_API_*` 值。
-- 运行测试时可将 stdout/stderr 重定向到临时日志文件；汇报测试时只给结果摘要、相关失败与变更代码覆盖率，不要把完整测试输出整段贴进对话。
-- 纯文档改动：核对引用的路径/命令并检查 diff 即可，无需运行应用测试。
+语法、格式及 AsyncLocalStorage 捕获检查见 `eslint.config.js`、`eslint.base.mjs`、`tsconfig.json`。
 
-## Commit 规范
+- 延用同边界的 test seam：模块级 `*Dependencies` 对象或参数注入；测试结束恢复依赖、共享状态和后台任务。
+- 流式正常结束、异常、客户端取消及提前中断均须释放 reader、连接、timer 等资源。生成结束不等于传输结束：普通 `/v1/messages` Chat 流排空上游后才发终态；`renderStream` 桥接允许普通完成时关闭客户端并在后台排空晚到用量。保持工具参数与 ID、尾随 usage 和错误语义。
+- 在进入流/延迟回调前捕获请求上下文；中间件包装须保留 `RequestContext.deferRateLimitRelease`，让限流 lease 跟随响应消费结束释放。
+- 上游兼容补丁放在 `src/services/copilot/*`，HTTP handler 负责绑定与输出。Telemetry 不阻塞请求；账本准入与 spending quota 不可套用该策略，状态不可用时须 fail-closed。
+- 新增日志使用 `consola` 或既有 logger。严禁提交 token、secret 或本地凭据；修改 `src/lib/auth/`、`src/auth.ts`、`packages/runtime/src/auth/github/` 时从严审查账号隔离、刷新与权限。
+- 使用 Conventional Commit。PR 提供变更摘要、关联 issue 和已执行检查证据；UI 修改附截图，覆盖受影响主题与语言。
 
-- Conventional Commit 前缀：`feat:`、`fix:`、`chore:`、`refactor:` 等。
-- subject 简短祈使句，如 `feat: support custom provider auth flow`。
-- PR 须含清晰摘要、关联 issue、测试证据（`bun run test:full`、targeted `bun run test`、lint/typecheck）；desktop 或 UI 变更附截图。
+## 重要文件
 
-## 安全
+| 权威入口 | 用途 |
+|---|---|
+| `src/main.ts`、`src/start.ts`、`src/server.ts` | CLI fast path、启动与路由挂载 |
+| `packages/runtime/src/state.ts` | 进程状态定义 |
+| `packages/core/src/types/` | 共享配置、OAuth、用量与模型类型 |
+| `src/lib/types/` | HTTP 协议 wire types |
+| `tests/setup.ts` | 测试隔离前置检查 |
+| `tests/architecture-boundaries.test.ts` | 包与层间依赖检查 |
+| `tests/router/state.test.ts` | 业务路由统计分类 |
+| `eslint.config.js` | 网关自动代码检查 |
+| `bump.config.ts` | 发布版本与 workspace lock 同步 |
+| `docs/local-features.md` | 本地能力与上游接入指针 |
 
-- 禁止提交 token、本地凭据、生成的 secret。
-- 审查 auth、proxy、TLS、token refresh 变更时格外谨慎，尤其 `src/lib/`、`src/auth.ts`、`packages/runtime/src/auth/github/` 下的文件。
+## 运行时与工具选型
 
-## 测试覆盖要求
+- Bun 是主运行时与包管理器；版本要求查 `package.json` 与 `.github/actions/setup-workspace`。
+- 类型检查分轨：根目录与 `desktop/` 使用 TS6 `tsc`；三个 `packages/*` 使用 `bun check`（TS7 native）；`website/` 使用 Astro 所需的 TS 5.9。
+- `plugin/` 不由根 ESLint 覆盖；Redis 限流 adapter 仅支持 Bun 网关 runtime，不能用于 Node/Electron main。
+- 调试真实 Copilot 上游先读 `.agents/skills/copilot-backend-tester/SKILL.md`；执行真实计费推理前须获授权。
 
-变更代码应达到至少 85% 单元测试覆盖率；通过 `bun run test:isolated-env test --isolate --coverage <test-files>` 检查变更代码覆盖率，覆盖请求翻译、provider 行为、auth、config、流式边界等受影响模块。
+## 测试与 QA
 
-常用启动标志：
-
-- `-M`：Claude 模型走原生 `/v1/messages`
-- `-F` / `--force-agent`：已废弃的空操作，仅打印一行警告
-- `-a business`：指定账户类型
-- `--manual`：手动审批每个请求
-- `--proxy-env`：从环境变量读取代理配置
-
-## 架构总览
-
-- 主链路：`客户端兼容 API → OpenAI 中间格式（多数模型）→ GitHub Copilot API`
-- 例外：`-M` 时，Claude 模型绕过中间格式，直接走 Copilot 原生 `/v1/messages`；该分支上游校验更严格。
-- 路由通常双注册在 `/` 与 `/v1/`；新增公开端点时，先检查是否需要双前缀同时挂载。
-- 共享运行时状态的唯一真相源是 `packages/runtime/src/state.ts`；不要复制平行状态缓存。
-- 后端兼容补丁放 `src/services/copilot/*`；`handler.ts` 负责路由分发与翻译编排，不承载上游 workaround。
-
-## 仓库布局
-
-| 目录 | 职责 |
-|:-----|:-----|
-| `src/` | 网关 CLI、server 与 route 代码 |
-| `src/lib/` | 网关编排与工具（auth、token metadata、SQLite） |
-| `src/services/` | provider 集成（copilot、providers、telemetry） |
-| `src/routes/` | HTTP 路由（messages、chat-completions、responses、models、provider 等） |
-| `packages/core/` | 私有 `@copilot-api/core` workspace：浏览器安全的协议类型、配置验证与客户端预设 |
-| `packages/cluster/` | 私有 Node/Bun PostgreSQL 与 Redis 适配器，导入 core 契约 |
-| `packages/runtime/` | 私有 `@copilot-api/runtime` workspace：网关与 Electron main 共享的 config、auth/OAuth、catalog、storage、HTTP 与状态 |
-| `tests/` | 测试，文件名与对应源模块同名 |
-| `router/` | 多实例 sticky-router（调度、dashboard） |
-| `desktop/src/` | Electron 与 Web Console 共享 UI，含只读 `/console/usage` 用量与 AIU 面板 |
-| `desktop/` | Electron 桌面 workspace，自带 ESLint/TypeScript 配置；由根 bun.lock 管理并使用 isolated linking |
-| `plugin/` | 插件脚本，**被根 ESLint 配置排除**（lint 不覆盖） |
-| `docs/` | 文档与截图 |
-| `website/` | Astro 网站与测试 |
-| `openspec/` | proposal / delta spec 工作流 |
-| `.vendor/` | 第三方 vendor（非主运行时逻辑） |
-
-## 必须记住的跨目录约束
-
-- 所有流式翻译都必须保证 `stream.close()` 能在清理路径中执行，通常通过 `try/finally` 保证。
-- `finish_reason: "tool_calls"` 是中间态，不是终态；不要在这里清空工具调用累加器。
-- 使用 `~` 别名导入 `src/` 下模块。
-- 跨 workspace 通过 `@copilot-api/core/*`、`@copilot-api/cluster/*` 或 `@copilot-api/runtime/*` 导入；共享包内部使用相对路径，不依赖网关的 `~` 别名。
-- core 须保持浏览器安全，不依赖仅限 Node 的 runtime 或 cluster；cluster 不得依赖 runtime 或网关，后端由宿主选择。
-- 发行版仅在 `-native-cluster` Docker 镜像和显式构建的 `bun run build:native:cluster` 二进制中启用 cluster 共享后端；源码检出仍保留 cluster 支持，供开发和迁移工具使用。
-- 默认使用 `consola` 或项目 logger helper；不要新增 `console.log` 风格日志。
-- 调试 Copilot 后端时，使用 `copilot-backend-tester` skill，并带 `X-Initiator: agent`。
-
-## 代码风格
-
-- ES modules + strict TypeScript。
-- `camelCase` 函数/变量，`PascalCase` 类型/类，`UPPER_SNAKE` 常量。
-- 文件名语义化（如 `responses-stream-translation.ts`）。
-- 避免 `any`；request/response/entity/DTO 字段须按真实源类型建模。
-- 格式由 ESLint + Prettier 强制：**无分号**、双引号、尾逗号、`Array<T>` 而非 `T[]`。
-- 函数参数多于两个时用 options 对象 + 解构。
-
-## 目录导航
-
-- `src/AGENTS.md` - 运行时代码总览：CLI、server、routes、services、shared state
-- `src/lib/AGENTS.md` - `state.ts`、`config.ts`、`token.ts` 等共享基础设施约束
-- `src/routes/messages/AGENTS.md` - Anthropic `/v1/messages`、native messages、streaming 约束
-- `src/routes/chat-completions/AGENTS.md` - OpenAI chat completions 路由与 stream/non-stream 分支
-- `src/routes/models/AGENTS.md` - `/v1/models` 过滤、排序与增强字段
-- `src/routes/responses/AGENTS.md` - OpenAI Responses 路由、stream ID sync、tool 预处理
-- `src/routes/provider/AGENTS.md` - `/:provider/v1/*` 代理路由、messages/models/count_tokens 分流
-- `src/services/AGENTS.md` - service 根层边界与目录职责
-- `src/services/copilot/AGENTS.md` - Copilot 上游调用、native messages 兼容、telemetry
-- `packages/runtime/src/auth/github/AGENTS.md` - GitHub auth、device flow、Copilot token、usage
-- `src/services/providers/AGENTS.md` - 多 provider 转发、header allowlist、response 清洗
-- `src/services/telemetry/AGENTS.md` - telemetry envelope、identity、fire-and-forget
-- `tests/AGENTS.md` - Bun 测试布局、mock 约定、fixtures、断言风格
-- `tests/router/AGENTS.md` - 多实例调遣之器测试规约：fetch/time 注入与 sticky 之验证
-- `router/AGENTS.md` - 多实例调遣之器之内里：session-sticky、least-loaded、dashboard、start.sh
-- `plugin/claude/AGENTS.md` - Claude Code plugin / marketplace 与 `__SUBAGENT_MARKER__`
-- `openspec/AGENTS.md` - proposal、delta spec、validate / archive 工作流
-- `docs/agents/issue-tracker.md` - 发布规格、发布工单与查询阻塞关系（`.scratch/<feature-slug>/` 本地 Markdown 文件）
-- `docs/agents/triage-labels.md` - 设置工单状态（默认状态名称）
-- `docs/agents/domain.md` - 领域名称与设计决定（根目录单一领域文档结构）
-
-## 任务入口建议
-
-- 改 CLI 启动、flags、middleware、全局配置：先看 `src/AGENTS.md`
-- 改 Claude / Messages / thinking / tool calling：先看 `src/routes/messages/AGENTS.md` 与 `src/services/copilot/AGENTS.md`
-- 改 OpenAI chat / responses / models 兼容层：先看对应 `src/routes/*/AGENTS.md`
-- 改多实例调遣或 dashboard：先看 `router/AGENTS.md`
-- 改测试或补回归：先看 `tests/AGENTS.md`
-- 做 proposal / spec / architecture 级变更：先看 `openspec/AGENTS.md`
-
-## 近期高价值变更提示
-
-- Claude `-M` 原生 messages 分支别有上游约束；相关兼容逻辑集中在 `src/services/copilot/create-messages.ts`。
-- Provider-scoped 路由、Responses API、`/v1/models` 增强能力都已有现成实现；改动前先读对应目录 AGENTS。
-- Responses 已支持三路分支（原生 / messages fallback / chat fallback）；双向翻译模块 `src/routes/responses/responses-from-messages.ts` 与 `responses-from-chat.ts` 含 monotonic `sequence_number` 与 output item 生命周期。
-- Gemini 支持已完全移除（`src/routes/generate-content/`、`GEMINI.md`、`tests/generate-content/` 不再存在）；quota/rate-limit headers 收束为跨目录契约：`src/services/copilot/*` 附着 headers，`src/lib/response-headers.ts` 过滤转发，`src/routes/*` 最终回包。
+- 所有测试经 `bun run test:isolated-env` 执行；`test`、`test:changed`、`test:full` 与 workspace test 入口复用它。`tests/setup.ts` 拒绝裸 `bun test`；隔离入口清除继承的生产 PostgreSQL、Redis、配置加密密钥及共享 OAuth 环境变量，保留 `COPILOT_API_TEST_*` 测试服务设置。
+- 变更代码覆盖率目标 ≥85%，属于人工检查项，非 CI 自动门禁；使用 `bun run test:isolated-env test --isolate --coverage <files>` 测量。
+- PostgreSQL/Redis 集成分支使用可销毁的 `COPILOT_API_TEST_*` 服务；本地缺少服务时跳过不代表集成验收通过。`.github/workflows/shared-routing-state.yml`、`redis-rate-limits.yml`、`shared-config.yml` 提供真实服务验收：PostgreSQL 17；前两份使用 Redis 7.4，shared-config 使用 `redis:7`。
+- 新增业务路由由 `tests/router/state.test.ts` 守卫统计分类。

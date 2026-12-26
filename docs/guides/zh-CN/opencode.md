@@ -18,10 +18,10 @@ OpenCode 已经有直接的 GitHub Copilot provider。本节适用于你希望�
 
 ### 网关密钥与服务地址
 
-- `GITHUB_COPILOT_API_KEY`：与 Codex 共用的网关 API Key；未配置时使用 `dummy`。
+- `GITHUB_COPILOT_API_KEY`：与 Codex 共用的网关客户端 Key。插件默认使用 `dummy`；此占位值仅适用于单机本地回环模式，且未配置客户端 Key。
 - `COPILOT_API_URL`：可选，覆盖默认的网关 `/v1` 地址。
 
-如果网关配置了 `auth.apiKeys`，请将 `GITHUB_COPILOT_API_KEY` 设置为其中一个实际密钥；未启用网关鉴权时可使用 `dummy`。它是网关连接密钥，不是模型服务的 API Key。环境变量设置方法可参考 [Codex 指南](codex.md#设置-github_copilot_api_key-环境变量)。
+请将 `GITHUB_COPILOT_API_KEY` 设置为网关 **API Keys** 页面（`auth.apiKeyConfigs`）中的有效客户端 Key。仅在单机本地回环模式且未配置客户端 Key 时，才可使用 `dummy`；网络暴露或 PostgreSQL 共享配置模式必须填写真实客户端 Key。它是网关连接密钥，不是模型服务的 API Key。环境变量设置方法可参考 [Codex 指南](codex.md#设置-github_copilot_api_key-环境变量)。
 
 ### 模型列表与图片模型
 
@@ -41,15 +41,14 @@ OpenCode 已经有直接的 GitHub Copilot provider。本节适用于你希望�
 
 `codex` provider 默认支持 PDF 输入；`github-copilot` 也会识别实时模型的 `capabilities.limits.vision.supported_media_types` 中的 `application/pdf`。所有 provider 还会识别匹配的 models.dev 模型 `modalities.input` 中的 `pdf`，目录匹配遵循 `modelsDevProviderId`。显式 `models.<id>.supportPdf` 配置优先于以上来源，包括用 `false` 关闭 PDF 支持。OpenCode 模型发现和 Messages 到 Chat Completions 的请求转换复用同一套 PDF 能力判断；上游不支持 tool result 中的 PDF 时，会将 file part 移到 user 消息中。
 
-网关 `config.json` 中的 `opencodeModelContextWindow` 默认值为 `400000`，分别限制目录返回的 `limit.context` 和已有的 `limit.input`；较小值保持不变，缺失的 input 上限不补填。模型没有已知上下文限制时，目录使用 `256000` tokens 兜底，再应用此配置上限。不改变输出上限、上游模型配置或其他客户端目录。例如设置 `"opencodeModelContextWindow": 500000` 可提高该上限，修改后重启网关加载配置。
+网关 `config.json` 中的 `opencodeModelContextWindow` 默认值为 `400000`，目录返回的 `limit.context` 不超过此配置上限。已有的 `limit.input` 同时不超过模型上下文上限与此配置上限；较小值保持不变，缺失的 input 上限不补填。模型没有已知上下文限制时，目录使用 `256000` tokens 兜底，再应用此配置上限。不改变输出上限、上游模型配置或其他客户端目录。例如设置 `"opencodeModelContextWindow": 500000` 可提高该上限，修改后重启网关加载配置。
 
 ### OpenCode v1：最小配置
 
 使用 OpenCode OAuth app 启动 AI gateway：
 
 ```sh
-npx @jeffreycao/copilot-api@latest auth --oauth-app=opencode
-npx @jeffreycao/copilot-api@latest start
+npx @jeffreycao/copilot-api@latest start --oauth-app=opencode
 ```
 
 然后让 OpenCode 通过 `@ai-sdk/anthropic` 指向这个 AI gateway。
@@ -108,4 +107,4 @@ npx @jeffreycao/copilot-api@latest start
 
 - `npm: "@ai-sdk/anthropic"` 是关键。OpenCode 会以 Anthropic Messages 语义与这个 AI gateway 通信，而不是把一切扁平化为 OpenAI Chat Completions。
 - `options.baseURL` 应设为 `http://localhost:4141/v1`；Anthropic SDK 会自动补上 `/messages`、`/models` 和 `/messages/count_tokens`。
-- 如果你在此代理中启用了 `auth.apiKeys`，请把 `dummy` 替换为真实 key；否则任意占位值都可以。
+- 请将 `options.apiKey` 设置为网关 **API Keys** 页面（`auth.apiKeyConfigs`）中的有效客户端 Key。仅在单机本地回环模式且未配置客户端 Key 时，才可保留 `dummy`；网络暴露或 PostgreSQL 共享配置模式必须填写真实客户端 Key。

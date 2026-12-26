@@ -1,23 +1,15 @@
-## Summary
+## 变更摘要
 
-<!-- What changed and why. Link related issues when applicable. Keep it short and imperative, following the repo's Conventional Commit style (feat:, fix:, chore:, ...). -->
+<!-- 说明变更目的、用户可见行为与关联 issue。 -->
 
-## Code Review (Required)
+## 必需的 Code Review
 
-> [!IMPORTANT]
-> Every pull request in this repository **MUST** be reviewed with the project code-review skill before merge:
->
-> - Skill: `copilot-api-code-review` (`.agents/skills/copilot-api-code-review/SKILL.md`)
-> - Invoke it with a prompt such as: "Use the copilot-api-code-review skill to review this PR".
-> - The review output is written in English and **MUST be pasted in full below**, including the optional Suggestions section when present.
-> - A `BLOCKING` review decision must be resolved before merge. PRs without a completed code-review block will not be merged.
+合并前使用 `.agents/skills/copilot-api-code-review/SKILL.md` 审查本 PR，并在下方粘贴完整英文输出，包括存在时的 Suggestions。保留完整 `CODE_REVIEW_SUMMARY`；`BLOCKING` 项必须解决，无完整审查结果不能合并。
 
 ### Review Output
 
-<!-- Paste the full copilot-api-code-review output here. Keep the complete CODE_REVIEW_SUMMARY block. -->
-
 - **Summary**:
-- **Context Checked**: <!-- Reviewed change set, baseline and rationale, evidence consulted, and material limitations. -->
+- **Context Checked**: <!-- 变更范围、比较基准与理由、证据及重要限制。 -->
 - **CHANGESET_SUMMARY**:
 - **CODE_REVIEW_SUMMARY**:
 
@@ -35,23 +27,22 @@
   None
   ```
 
-- **Suggestions** (optional) <!-- Actionable follow-ups outside CODE_REVIEW_SUMMARY. Omit when empty. -->
+- **Suggestions**: <!-- 有建议时保留完整内容。 -->
 - **Test Notes**:
-- **Release Risk**: <!-- low / med / high + why -->
+- **Release Risk**: <!-- low / med / high，并说明理由。 -->
 
-## Test Evidence
+## 检查证据
 
-<!-- Check what you actually ran. CI runs lint, both typechecks, bun run test:full, and bun run build. -->
+<!-- 仅填写实际执行结果。完整检查首步带 --fix，会修改工作树中的文件；针对性检查不能代替完整检查声明。 -->
 
-- [ ] `bun run lint:all` passes
-- [ ] `bun run typecheck` passes (root and `desktop/` when touched)
-- [ ] `bun run test:full` passes (or targeted `bun run test tests/<file>.test.ts` — record commands run)
-- [ ] `bun run build` succeeds (`bun run build:desktop` for desktop/shared changes)
+- [ ] `bun run check:all` 通过
+- 针对性检查：<!-- 命令、覆盖范围与结果。 -->
+- 未执行项：<!-- 项目、原因及风险。 -->
 
-## Screenshots
+## UI 截图
 
-<!-- Required for desktop or Web Console UI changes; delete this section otherwise. -->
+<!-- Desktop 或 Web Console UI 变更必须提供截图；其他变更删除本节。 -->
 
-## Notes
+## 迁移与兼容风险
 
-<!-- Migration/compatibility notes, follow-ups, or anything reviewers should know. -->
+<!-- 配置、数据库、协议、权限及发布影响；说明数据保留、升级与回退条件。 -->

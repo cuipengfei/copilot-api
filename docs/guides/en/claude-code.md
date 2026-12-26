@@ -6,7 +6,7 @@
 
 Use this gateway with [Claude Code](https://docs.anthropic.com/en/claude-code) to access your configured model providers.
 
-Start the gateway, then configure Claude Code through `settings.json`:
+Start the gateway, then configure Claude Code through a local or user-level settings file:
 
 ```sh
 npx @jeffreycao/copilot-api@latest start
@@ -14,11 +14,11 @@ npx @jeffreycao/copilot-api@latest start
 
 ### Manual Configuration with `settings.json`
 
-Create a `.claude/settings.json` file in your project's root directory with the environment variables Claude Code needs to use the gateway.
+Create `.claude/settings.local.json` in your project with the environment variables Claude Code needs to use the gateway, or use the user-level `~/.claude/settings.json`. If you create the local file manually, add `.claude/settings.local.json` to `.gitignore`. Do not store real credentials in the shared project file `.claude/settings.json`.
 
-If the gateway has `auth.apiKeys` configured, replace `ANTHROPIC_AUTH_TOKEN` below with one of those gateway API keys. Otherwise, `dummy` is sufficient. This is the gateway key, not an upstream provider key.
+Set `ANTHROPIC_AUTH_TOKEN` to a valid client key from the gateway's **API Keys** page (`auth.apiKeyConfigs`). The `dummy` value below is only for a single-machine setup bound to local loopback with no client keys configured; network-exposed deployments and PostgreSQL shared-configuration mode require a real client key. This is the gateway key, not an upstream provider key.
 
-Example `.claude/settings.json`; adjust the models and optional settings as needed:
+Example `.claude/settings.local.json` (or `~/.claude/settings.json`); adjust the models and optional settings as needed:
 
 ```json
 {

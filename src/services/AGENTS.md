@@ -1,44 +1,14 @@
-# Services Runtime Guide
+# 上游服务边界
 
-## Overview
+## 调用职责
 
-`src/services/` 是外部系统交互边界层：Copilot 上游调用、GitHub 认证与 usage、provider 转发、telemetry 发送都在子目录；根层仅保留跨子域的轻量服务入口。
+- HTTP 绑定在 `src/routes/`，负责客户端输入与回包；`execution/` 编排协议执行，`routing/dispatch.ts` 选择模型目标，`routing/translate-request.ts` 绑定本次尝试的配置与账户信息，`src/protocols/` 负责格式转换。Copilot、Codex、xAI 与外部 provider 的通信分别经对应 service。
+- 修改模型或 key failover 时，读取 `upstream-failover.ts` 与 `execution/attempts.ts`；嵌套调用共享 attempts budget，模型与凭据 cooldown 使用独立 scope。切换候选前清理前次响应流，保留取消与失败分类；备用模型不继承前次候选已修改的消息、工具或 compact 状态。
+- 修改 HTTP transport 时，读取 `upstream-http.ts`；请求头超时、流空闲超时与客户端取消覆盖完整响应生命周期，结束、失败和取消均清理 reader、timer 与监听器。已有有界重试不允许扩展为盲目重试。
+- 修改 Responses WebSocket 时，读取 `responses-websocket*.ts` 及 `copilot/`、`codex/` 的调用方；在创建流、消费响应前捕获请求、凭据与会话上下文，续传和中断不得读取已经变化的当前账户或会话。
 
-## Structure
+## 按变更场景读取
 
-- `get-vscode-version.ts` - VSCode 版本探针（当前返回稳定 fallback）
-- `responses-websocket.ts`, `responses-websocket-continuation.ts`, `responses-websocket-helpers.ts`, `responses-websocket-interrupt.ts` - Responses WebSocket 传输、同连接同会话增量续传、字节计数与中断控制
-- `copilot/` - Copilot upstream service 边界（chat/messages/responses/models/embeddings）
-- `github/` - GitHub OAuth/device flow、Copilot token、usage 查询
-- `providers/` - 外部 Anthropic-compatible provider 转发
-- `telemetry/` - telemetry envelope、identity、异步上报
-
-## Nested Guides
-
-- `copilot/AGENTS.md` - Copilot service 约束：headers、initiator、retry、backend workaround
-- `github/AGENTS.md` - GitHub service 约束：OAuth/device flow、token/usage 边界
-- `providers/AGENTS.md` - Provider service 约束：header allowlist、response strip、proxy 边界
-- `telemetry/AGENTS.md` - telemetry service 约束：fire-and-forget、identity、采样语义
-
-## Where To Look
-
-| Task | Location | Notes |
-|------|----------|-------|
-| Copilot upstream behavior | `copilot/*` | messages/chat/responses 适配与重试策略在此收口 |
-| Responses WebSocket & continuation | `responses-websocket*.ts` | 根层共享 WebSocket 传输与续传封装（Copilot 与 Codex 共用），创建流时捕获 `sessionId` |
-| GitHub token/usage | `github/*` | 不在 route 层维护 token 状态副本 |
-| Provider proxy transport | `providers/anthropic-proxy.ts` | 只做 provider 转发，不混 Copilot telemetry 语义 |
-| Telemetry delivery | `telemetry/*` | 事件发送失败不可阻塞主请求 |
-| VSCode version fallback | `get-vscode-version.ts` | 由 `~/lib/utils.ts` 的 `cacheVSCodeVersion()` 调用 |
-
-## Project-Specific Conventions
-
-- 根层 `src/services/*.ts` 应保持轻量（单一职责工具服务）；复杂边界逻辑应归入对应子目录。
-- `get-vscode-version.ts` 当前是稳定 fallback 返回，不直接访问远程 API；调整行为时要同步检查 `cacheVSCodeVersion()` 调用链。
-- service 层承担上游通信语义，route 层承担协议适配与错误透传；不要跨层复制重试/header 组装逻辑。
-
-## Anti-Patterns
-
-- 在 `src/services/` 根层新增高复杂度、跨多个外部系统的聚合逻辑。
-- 在 route 或 lib 层复制 service 已有的上游请求策略（retry、header allowlist、telemetry 发送）。
-- 让 telemetry/usage 失败中断主请求成功路径。
+- 修改具体后端时，读取 `copilot/AGENTS.md`、`providers/AGENTS.md` 或 `telemetry/AGENTS.md`；外部多协议 provider 主入口为 `providers/provider-proxy.ts`。Codex、xAI 的执行入口在 `codex/` 与 `xai/`，网关 OAuth 编排在 `auth/`；GitHub auth/usage 的请求边界见 `packages/runtime/src/auth/github/AGENTS.md`。
+- 修改共享 OAuth、配置或 usage 持久化时，读取 `packages/runtime/src/auth/shared-oauth.ts`、`packages/runtime/src/config/shared-config-context.ts`、`src/lib/token-usage/configured-operations.ts` 与 `packages/cluster/src/` 下 `auth/`、`config/`、`usage/` 的对应 store。PostgreSQL ledger admission 与 API key spending quota 必须 fail-closed；只有 telemetry 发送失败不阻塞业务请求。
+- 修改客户端版本或身份初始化时，读取 `vscode-env.ts`；`cacheVSCodeVersion()` 在此调用 `get-vscode-version.ts`，版本来自 runtime 配置。修改模块依赖或语法时，遵循 `tests/architecture-boundaries.test.ts` 与 `eslint.config.js` 的自动检查。

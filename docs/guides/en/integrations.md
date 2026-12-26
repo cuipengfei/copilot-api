@@ -107,7 +107,7 @@ The gateway uses native `x-claude-code-session-id` and `x-claude-code-agent-id` 
 
 The `agent-inject` plugin also registers a `UserPromptSubmit` hook that returns `{"continue": true}`, and it can inject `SessionStart` reminder rules through environment variables:
 
-- `CLAUDE_PLUGIN_ENABLE_QUESTION_RULES=1` enables the two reminders about using the `question` tool automatically for Claude Code.
+- `CLAUDE_PLUGIN_ENABLE_QUESTION_RULES=1` enables two reminders to use Claude Code's `AskUserQuestion` tool for questions and task-completion confirmation.
 - `CLAUDE_PLUGIN_ENABLE_NO_BACKGROUND_AGENTS_RULE=1` enables the `run_in_background: true` avoidance reminder for agent hooks.
 
 The `tool-search` plugin bundles the same MCP bridge described in [GPT Tool Search](#gpt-tool-search), so Claude Code users do not need to add the `tool_search` server manually when they install that plugin.
@@ -142,4 +142,8 @@ v1 uses the `session.created`, `session.deleted`, `chat.message`, and `chat.head
 
 ### Session attribution details
 
-Trace reads `x-claude-code-session-id`, `session-id`, `x-root-session-id`, then `x-session-id`, skipping blank values. OpenCode v1 retains `x-opencode-session-id` affinity; v2 retains native session affinity. Both Messages and Responses use trace subagent context: a request is a subagent only when the root and affinity are both present and differ, regardless of client or subagent hints. Subagent `session_id` uses the root and `agent_id` uses the affinity. Existing OpenCode plugins require no upgrade. `x-parent-session-id` is forwarded for OpenCode OAuth but does not determine identity or affinity.
+Trace reads `x-claude-code-session-id`, `session-id`, `x-root-session-id`, then `x-session-id`, skipping blank values. OpenCode v1 retains `x-opencode-session-id` affinity; v2 retains native session affinity. Native Claude/OpenCode session headers establish main-agent or subagent context. When the root and affinity are both present and differ, this context identifies a generic `subagent`, with `session_id` using the root and `agent_id` using the affinity.
+
+Copilot Responses gives explicit subagent context priority, including an explicit non-subagent result. Only when that context is absent does it fall back to Codex's `x-openai-subagent` header, accepting `collab_spawn`, `compact`, `memory_consolidation`, or `review`. This fallback requires affinity: `agent_id` uses the affinity, `agent_type` uses the header value, and `session_id` uses the root when present or the affinity otherwise.
+
+Existing OpenCode plugins require no upgrade. `x-parent-session-id` is forwarded for OpenCode OAuth but does not determine identity or affinity.

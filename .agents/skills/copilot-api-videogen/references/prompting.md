@@ -1,32 +1,29 @@
-# Video Prompting Principles
+# 视频 prompt 组织
 
-## Core structure
+## 描述时间与运动
 
-Describe motion and time progression, not just a static frame:
+按主体与初始状态 → 动作节拍 → 镜头运动 → 场景与光照 → 音频／对白 → 连续性约束组织 prompt。
 
-1. **Subject & initial state** — who/what is in frame and where they start
-2. **Concrete motion beats** — physical actions sequenced naturally over the clip duration (avoid cramming too many scene cuts into a 5-second clip)
-3. **Camera choreography** — locked tripod, slow dolly-in, gentle pan left, low tracking shot, handheld close-up
-4. **Setting, lighting & atmosphere** — environment, time of day, weather, lens depth of field, surface textures
-5. **Audio & dialogue (when enabled)** — ambient soundscape, sound effects, or quoted spoken dialogue (`She says: "..."`)
-6. **Continuity constraints** — keep subject identity, clothing, and camera framing steady; no subtitles, watermarks, or abrupt cuts unless requested
+短片只安排一个清楚的动作与适量镜头运动；时长增加后再加入相连的动作或叙事。画面中的人物身份、服装、构图及需要保留的内容明确写入约束。要求对白时引用原文，例如 `She says: "Good morning."`，并确认音频已启用。
 
-## Pacing by duration
+## 图片输入与引用
 
-- **3-5 seconds:** single smooth motion beat + one subtle camera movement (ideal for hero loops, product turntables, image-to-video)
-- **6-10 seconds:** two linked beats or a clear start-to-finish transition
-- **11-15 seconds:** short narrative sequence or dialogue exchange with distinct beginning, middle, and settle
+- `--image` 提供首帧；prompt 重点描述哪些内容运动及镜头如何运动，避免重述已可见的静态对象。
+- `--image` 与 `--last-frame` 指定首尾帧；描述两帧之间的变化与镜头连续性。两者使用同图可请求循环，但成品仍须检查接缝。
+- 使用 `--ref-image` 时，用从 0 开始的 `<IMAGE_0>`、`<IMAGE_1>` 等索引，每张图说明一个角色，例如人物、服装、环境或道具。
+- 同时提供 `--image` 时，它占用 `<IMAGE_0>`，`--ref-image` 从 `<IMAGE_1>` 开始。
+- 参考图模式使用 `720p` 或 `480p`；文字／首帧模式可请求 `1080p`。这属于输入模式能力差异，不能按同一分辨率流程处理所有模式。
 
-## Mode-specific tips
+## 英文参考图示例
 
-- **Image-to-video (`--image`):** Focus the prompt on *what moves* and *how the camera moves* rather than re-describing static objects already visible in the image.
-- **First + last frame (`--image` + `--last-frame`):** Describe the transition motion and camera behavior bridging the start and end states; pass the same image for both to produce a seamless loop.
-- **Reference-to-video (`--ref-image`):**
-  - Reference images by 0-based index: `<IMAGE_0>`, `<IMAGE_1>`, ...
-  - If `--image` is also supplied, `--image` occupies `<IMAGE_0>` and `--ref-image` inputs start at `<IMAGE_1>`.
-  - Give each reference image one clear role (character, outfit, environment, prop) and keep the cast small for stronger consistency.
+```bash
+node "$VIDEO_GEN" generate \
+  --ref-image input/character.png \
+  --ref-image input/cafe.png \
+  --prompt "The character from <IMAGE_0> sits by the sunlit window of the cafe in <IMAGE_1>, lifts a ceramic cup, and smiles, natural ambient cafe sound. Preserve the character's identity and outfit." \
+  --duration 6 \
+  --resolution 720p \
+  --audio
+```
 
-## Draft-then-final workflow
-
-1. Validate composition and motion with `--duration 4` or `5` and `--resolution 720p` (or `480p`).
-2. Once the motion and framing work, render the final clip at `--resolution 1080p` (for T2V / I2V) and target duration.
+`VIDEO_GEN` 的路径设置见 [CLI 用例](cli.md)。

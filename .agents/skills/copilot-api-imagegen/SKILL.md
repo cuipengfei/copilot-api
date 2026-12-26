@@ -1,149 +1,21 @@
 ---
 name: copilot-api-imagegen
-description: Generate and edit raster images (plus animated GIFs on Codex) through a running copilot-api gateway (/v1/images/generations, /v1/images/edits, and /:provider/v1/images/*) using GITHUB_COPILOT_API_KEY and COPILOT_API_BASE_URL. Use whenever the user wants a new bitmap visual (photos, illustrations, product shots, UI mockups, infographics, sprites, logos, transparent cutouts), reference-based edits, mask-guided edits, or concurrent JSONL batch generation via copilot-api (also triggers on imagegen, generate image, edit image). Do not use when editing existing repo-native SVG/vector assets or building graphics directly in HTML/CSS/canvas.
+description: 当需要通过 copilot-api 网关生成位图、编辑参考图片、生成 GIF 或并发执行多 prompt 生图时使用。已有 SVG/vector 资产和直接用 HTML/CSS/canvas 编写的图形不在此范围。
 ---
 
-# Copilot API Image Generation & Editing Skill
+# Copilot API 生图与图片编辑
 
-Generate and edit raster images through a running `copilot-api` gateway using the bundled zero-dependency Node.js/Bun CLI (`scripts/image_gen.mjs`).
+使用随 skill 提供的 `scripts/image_gen.mjs`，由 Node.js 20+ 或 Bun 直接执行。命令入口见 [CLI 用例](references/cli.md)。
 
-No Python environment or `openai` SDK installation is required; the script runs directly on Node.js 20+ or Bun and works across all image providers supported by `copilot-api` (**Codex**, **GitHub Copilot**, **xAI**, and configured custom providers).
+## 执行流程
 
-## When to use
+1. **确定任务。** 新图片用 `generate`；有输入图的修改、风格参考或合成用 `edit`；同一 prompt 的多个版本用 `--n`；不同 prompt 用 `generate-batch`。收集原文要求、图片角色、精确文字与需要保留的内容。完成标准：每个输出对应明确的请求与输入。
+2. **确定 provider。** 对 GIF、特定尺寸、透明背景等能力有明确要求时，先读 [路由与能力护栏](references/image-api.md)，显式指定 `provider/model`。需要原生透明背景时可选 `codex/gpt-image-1.5`。用户未指定该模型或原生透明背景时，切换前征得同意。完成标准：选定的 provider/model 满足全部能力要求。
+3. **组织 prompt 并执行。** 用户要求有多个约束、包含文字或输入图片时，读 [prompting](references/prompting.md)；需要模板时再读 [示例](references/sample-prompts.md)。复杂编辑或 batch 可先用 `--dry-run` 查看 payload；需避免重复付费时读 [重试规则](references/cli.md#付费请求重试)。完成标准：取得输出路径或明确的请求失败结果。
+4. **检查图片并交付。** 查看生成文件，检查主体、构图、精确文字及编辑 invariants；需要调整时只改变一个目标。报告最终路径、prompt 与所用 model/provider。完成标准：图片符合请求，所有要求保留的内容均已检查。
 
-- Generate a new raster image (concept art, product photo, hero banner, illustration, infographic, sprite, mockup)
-- Generate an animated GIF (`--output-format gif`) via Codex `gpt-image-2`
-- Edit an existing local image or image URL (inpainting, lighting/weather shifts, background replacement, object removal, compositing, style transfer, mask-guided edits)
-- Produce multiple variants (`--n`) or many distinct assets concurrently (`generate-batch` JSONL)
+## 输出与凭据
 
-## When not to use
-
-- Extending or editing an existing SVG/vector icon set, logo system, or code-native asset inside the repo
-- Creating simple diagrams, charts, or UI elements better authored in SVG, Mermaid, or HTML/CSS
-- Pure image inspection/analysis without creating or modifying an image file
-
-## Quick start
-
-Resolve `<SKILL_DIR>` relative to this `SKILL.md` (in this repository: `.agents/skills/copilot-api-imagegen`):
-
-```bash
-export IMAGE_GEN=".agents/skills/copilot-api-imagegen/scripts/image_gen.mjs"
-```
-
-Dry-run first to inspect the resolved gateway URL, redacted auth status, default temp output path, and payload:
-
-```bash
-node "$IMAGE_GEN" generate \
-  --prompt "A minimal hero image of a matte ceramic coffee mug on warm stone" \
-  --size 1536x1024 \
-  --dry-run
-```
-
-## Decision tree
-
-Evaluate three questions before running:
-
-1. **Intent (`generate` vs `edit`):**
-   - Modifying an existing image while preserving parts of it -> **`edit`**
-   - Creating a brand-new image (no input image) -> **`generate`**
-   - Note: If the user supplies reference images for style/subject guidance, pass them via **`edit`** (`--image`, repeatable) and describe each image's role by index in the prompt.
-2. **Execution strategy (single vs variants vs batch):**
-   - One prompt, one output -> `generate` (or `edit`)
-   - One prompt, multiple variations -> `--n 2..4`
-   - Many distinct assets/prompts -> `generate-batch --input <temp-dir>/prompts.jsonl` (omit `--out-dir` to write to a unique directory under `<os.tmpdir()>/copilot-api-imagegen/`, or pass `--out-dir <path>` when saving into a target workspace directory; do not misuse `--n` for unrelated assets)
-3. **Provider & model selection:**
-   - Default (`--model gpt-image-2` or `--auto-model`): `copilot-api` applies `modelMappings` first, then automatically picks the first available provider in order:
-     1. **Codex** (`gpt-image-2`)
-     2. **GitHub Copilot** (`gpt-image-2.5-flare`)
-     3. **xAI** (`grok-imagine-image-2.0`)
-   - Explicit provider/model pinning: pass `--model codex/gpt-image-2`, `--model codex/gpt-image-1.5`, `--model github-copilot/gpt-image-2.5-flare`, `--model xai/grok-imagine-image-2.0`, or `--provider <name>`.
-
-## Workflow
-
-1. Determine intent (`generate` vs `edit`), strategy (single vs `generate-batch`), and target provider/model.
-2. Collect inputs up front: prompt, exact verbatim text (if any), invariants/avoid list, optional destination path (only if the user asked to save into the workspace), and input image paths/URLs with explicit per-image roles (`Image 1: base to edit; Image 2: style reference`).
-3. Shape the prompt using the specificity policy below (normalize detailed prompts without inventing extras; add tasteful concrete detail only when generic).
-4. Run `node "$IMAGE_GEN" ...` (optionally `--dry-run` first for complex edits or batches).
-5. Inspect the generated artifact (view it if an image-viewing tool is available) and check subject, framing, text accuracy, and invariants.
-6. Iterate with single targeted changes (`edit` with explicit invariants) rather than rewriting everything at once.
-7. Keep default outputs in the OS temporary directory (`<os.tmpdir()>/copilot-api-imagegen/`) unless the user requested a specific workspace path, remove temporary JSONL batch files when finished, and report the final saved path(s), prompt, and model/provider used.
-
-## Prompt augmentation & specificity policy
-
-Treat the labeled fields as prompt scaffolding, not a closed schema:
-
-- **Detailed user prompt:** preserve the user's specifics; only normalize structure and clarity.
-- **Generic user prompt:** add tasteful composition, lighting, or intended-use hints that materially improve output quality.
-- **Never invent** unrequested characters, brand names, slogans, or story elements.
-- **For edits:** explicitly state invariants (`change only X; keep Y unchanged`) and repeat them on follow-up iterations to prevent drift.
-
-### Use-case taxonomy (slugs)
-
-Generate: `photorealistic-natural`, `product-mockup`, `ui-mockup`, `infographic-diagram`, `scientific-educational`, `ads-marketing`, `productivity-visual`, `logo-brand`, `illustration-story`, `stylized-concept`, `historical-scene`.
-
-Edit: `text-localization`, `identity-preserve`, `precise-object-edit`, `lighting-weather`, `background-extraction`, `style-transfer`, `compositing`, `sketch-to-render`.
-
-### Shared prompt schema
-
-```text
-Use case: <taxonomy slug>
-Primary request: <user's main prompt>
-Scene/backdrop: <environment>
-Subject: <main subject>
-Style/medium: <photo/illustration/3D/etc>
-Composition/framing: <wide/close/top-down; placement>
-Lighting/mood: <lighting + mood>
-Color palette: <palette notes>
-Materials/textures: <surface details>
-Text (verbatim): "<exact text>"
-Constraints: <must keep/must avoid>
-Avoid: <negative constraints>
-```
-
-You can pass structured hints via CLI flags (`--use-case`, `--scene`, `--subject`, `--style`, `--composition`, `--lighting`, `--palette`, `--materials`, `--text`, `--constraints`, `--negative`) or write the complete prompt directly in `--prompt` / `--prompt-file`.
-
-## Provider & model guidance
-
-- **`gpt-image-2` (default / Codex):**
-  - Sizes: `auto` or flexible `WIDTHxHEIGHT` (max edge `<= 3840px`, multiples of `16px`, ratio `<= 3:1`, pixels `655,360..8,294,400`). Popular sizes: `1024x1024`, `1536x1024`, `1024x1536`, `2048x2048`, `2048x1152`, `3840x2160`, `2160x3840`.
-  - Quality: `low` (fast drafts), `medium` (balanced default), `high`, `auto`.
-  - Does **not** support `background=transparent` or `input_fidelity` (image inputs already use high fidelity).
-  - Supports animated GIF generation (`--output-format gif --frame-count 9 --frame-duration-ms 200`).
-- **`gpt-image-1.5` (explicit transparent cutout / `input_fidelity` fallback):**
-  - Ask the user before switching from `gpt-image-2` to `gpt-image-1.5` unless they explicitly requested native transparency or `gpt-image-1.5`.
-  - Supports `--background transparent --output-format png` (or `webp`) and `--input-fidelity low|high`.
-  - Sizes: `1024x1024`, `1536x1024`, `1024x1536`, `auto`.
-- **`github-copilot/gpt-image-2.5-flare`:**
-  - OpenAI-compatible JSON/multipart generation & edits via GitHub Copilot; does not support GIF output.
-- **`xai/grok-imagine-image-2.0`:**
-  - `copilot-api` translates `size` into xAI `aspect_ratio` + `resolution` (`1k`/`2k`) and returns `b64_json` automatically.
-  - Limits: max **5** edit images, **no `--mask`**, **no GIF**, **no streaming**.
-
-## Temp & output conventions
-
-- Default outputs for `generate`, `edit`, and `generate-batch` go to unique paths inside the OS temporary directory (`<os.tmpdir()>/copilot-api-imagegen/`) so the current project directory stays clean and consecutive runs do not collide.
-- Store temporary JSONL batch files in the OS temporary directory (never inside the current repository) and delete them when finished.
-- Pass `--out <path>` or `--out-dir <dir>` only when the user explicitly wants the generated asset(s) saved to a specific workspace path.
-- Existing files are never overwritten unless `--force` is passed.
-
-## Environment & security
-
-- `GITHUB_COPILOT_API_KEY`: gateway API key sent as `Authorization: Bearer <key>` (the shared client key variable used across `copilot-api`).
-  - Optional only for local loopback gateways (`localhost`, `127.0.0.1`, `::1`) with no `auth.apiKeyConfigs`.
-  - Required for protected or non-loopback gateways.
-- `COPILOT_API_BASE_URL`: optional gateway root URL (default `http://localhost:4141`).
-- Never ask the user to paste the full key in chat, never log/echo the key, and never pass keys as CLI flags.
-
-## Guardrails
-
-- Run `scripts/image_gen.mjs` directly; do not write ad-hoc wrapper scripts unless asked.
-- Do not silently downgrade `gpt-image-2` to `gpt-image-1.5` for transparency without confirming with the user.
-- For edits, keep saves non-destructive (new output filename by default).
-
-## Reference map
-
-- `references/cli.md`: CLI subcommands, flags, multipart/JSON edit transport, GIFs, and batch JSONL examples.
-- `references/image-api.md`: `copilot-api` multi-provider routing rules, size/format limits, and provider quirks.
-- `references/prompting.md`: prompting principles, specificity rules, invariants, and iteration patterns.
-- `references/sample-prompts.md`: copy/paste prompt recipes by taxonomy slug.
-- `scripts/image_gen.mjs`: standalone zero-dependency Node.js/Bun CLI.
+- 默认输出保留在 OS 临时目录；只有用户指定保存位置时才写入工作区。编辑使用新文件名；覆盖已有资产须有明确授权。
+- `COPILOT_API_BASE_URL` 指定网关地址，`GITHUB_COPILOT_API_KEY` 提供网关 Bearer key。凭据通过本地环境配置，不进入聊天、日志或 CLI flags。
+- 未配置 key 或准备使用集群／共享配置网关时，先读 [认证条件](references/image-api.md#认证条件)；CLI 接受 loopback 地址不代表服务端允许匿名请求。

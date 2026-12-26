@@ -1,61 +1,22 @@
-# Runtime Code Guide
+# 运行时代码指南
 
-## Overview
+## 边界
 
-`src/` 是运行时代码主干：CLI 入口、Hono server、路由翻译层、Copilot 上游调用、共享状态与配置都在这里。
+运行时按四类职责分层：`routes/` 绑定 HTTP 与输出；`services/execution/` 与 `services/routing/` 负责编排、模型选择与 failover；`protocols/` 负责纯转换；`services/{copilot,providers,codex,xai,telemetry}/` 访问上游。各请求按路径按需组合，不保证经过每一层（例如原生 Chat 路径准备后直接调用 Copilot service）。修改协议查 `protocols/`；修改模型选择、failover 或发送顺序查 `services/execution/` 与 `services/routing/`，不在 HTTP 层复制上游兼容处理。
 
-## Structure
+共享 state/config/paths/token/API headers 属于 `packages/runtime/`，共享类型属于 `packages/core/`，修改时读对应指南。请求、账户、Auto/Fusion 与 transport scoped caches 各有生命周期，不得将隔离数据复制到全局缓存。修改导入或语法边界时查 `tests/architecture-boundaries.test.ts` 与 `eslint.config.js`。
 
-- `main.ts` - CLI 根入口，挂 `auth` / `start` / `check-usage` / `debug`；全局 flags 在此解析并写入 env（早于模块加载）
-- `start.ts` - `citty` 命令定义与 `runServer()`；注意 server 是 lazy import（env 必须先设好）
-- `server.ts` - Hono 中间件与路由注册；`/` 与 `/v1/` 双注册模式；`/v1/messages` 无裸别名
-- `auth.ts` - `auth` 独立子命令（device flow，不启动 server）
-- `check-usage.ts` - `check-usage` 独立子命令
-- `debug.ts` - `debug` 独立子命令
-- `lib/` - 共享状态、配置、日志、限流、paths、proxy、tokenizer、auto-session 等
-- `routes/` - 各兼容 API 的 handler / translation / stream translation
-- `services/` - 真正访问 Copilot / GitHub / telemetry 的边界层
+## 护栏
 
-## Nested Guides
+- 修改启动查 `main.ts` 与 `start.ts`：环境变量先设置，再动态加载依赖模块。`mcp` 的独立 fast path 不加载 citty 或网关；命令以 `main.ts` 为准。
+- 修改挂载查 `server.ts`，保留 Messages 的 `/v1` 要求。Provider Chat 由顶层 Chat 的 provider alias 分流复用，挂载以该文件为准。
+- 上游原始 response headers、客户端可转发 headers、premium metadata 分别维护：service 附着原始数据，`lib/response-headers.ts` 过滤 headers，HTTP 层决定 JSON/SSE。Body 改写保留 quota/rate-limit headers；JSON helper 不用于 SSE headers。
+- 流式输出区分终态、错误与取消，保留 reader、iterator、计时器和 stream 的 `finally` 清理；错误或取消不生成成功日志。新业务日志使用 `consola` 或项目 logger，保留 `server.ts` 的 Hono logger 输出适配。
 
-- `lib/AGENTS.md` - `state.ts`、`config.ts`、`token.ts` 的共享基础设施约束
-- `routes/messages/AGENTS.md` - Anthropic messages / native messages 分支细节
-- `routes/chat-completions/AGENTS.md` - OpenAI chat completions 路由约束、stream/non-stream 分支与 service 边界
-- `routes/models/AGENTS.md` - `/v1/models` 过滤、排序与增强字段映射规则
-- `routes/responses/AGENTS.md` - OpenAI Responses 路由、stream ID sync 与 tool 预处理约束
-- `routes/provider/AGENTS.md` - Provider-scoped Anthropic 代理路由、messages/models/count_tokens 分流
-- `services/AGENTS.md` - service 根层边界与子目录职责分工（copilot/github/providers/telemetry）
-- `services/copilot/AGENTS.md` - 上游 Copilot 请求、retry、telemetry、backend workaround
-- `services/github/AGENTS.md` - GitHub auth/device flow、Copilot token 与 usage 获取边界
-- `services/providers/AGENTS.md` - 多 provider 转发、header allowlist、response 透传规则
-- `services/telemetry/AGENTS.md` - telemetry envelope、identity 与 fire-and-forget 发送规则
+## 按任务读取
 
-## Where To Look
-
-| Task | Location | Notes |
-|------|----------|-------|
-| CLI flags / startup | `start.ts`, `main.ts` | `-M`、`--proxy-env`、Claude Code env script；`-F` / `--force-agent` 为已废弃的空操作，仅打印一行警告 |
-| Global middleware / route mount | `server.ts` | messages logger 例外、CORS、auth、双前缀注册 |
-| Shared runtime state | `lib/state.ts` | 唯一真相源；不要复制缓存 |
-| Config defaults / prompts | `lib/config.ts` | `extraPrompts`、`smallModel`、`modelReasoningEfforts` |
-| Token / auth lifecycle | `lib/token.ts`, `services/github/*` | 刷新循环、GitHub token、Copilot token |
-| Provider proxy / multi-provider | `routes/provider/*`, `services/providers/*`, `lib/config.ts` | `/:provider/v1/*`、per-model temperature/topP/topK、x-api-key 透传 |
-| Endpoint-specific behavior | `routes/*`, `services/copilot/*` | 路由负责分发与翻译，service 负责上游调用 |
-| API request headers | `lib/api-config.ts` | Interaction headers、intent、request ID 组装 |
-
-## Project-Specific Conventions
-
-- 导入 `src/` 下模块时使用 `~` 别名，不要退回长相对路径
-- 新增 OpenAI-compatible 路由时，通常要同时注册 `/foo` 和 `/v1/foo`
-- `handler.ts` 做分支与格式编排；Copilot 后端 workaround 放在 `services/copilot/*`
-- 上游 response headers 的生命周期现分三层：`services/copilot/*` 附着原始 headers，`lib/response-headers.ts` 做可转发过滤与 JSON/SSE 回包 helper，`routes/*` 消费 attached headers 并决定最终响应头
-- provider-scoped 路由只暴露 `/:provider/v1/messages`、`/:provider/v1/models`；messages count_tokens 在 provider messages 子路由内部处理，不额外挂 `/v1` 兼容别名
-- 全局可变状态只放 `lib/state.ts`
-- 日志统一用 `consola` 或项目 logger helper，不用 `console.log`
-
-## Anti-Patterns
-
-- 在多个模块维护平行状态缓存
-- 在 handler 里堆积后端兼容补丁，绕过 `services/copilot/*`
-- 只改 `/v1/...` 或只改无前缀路由，忘记另一侧注册
-- 忽略 `stream.close()` / `finally` 清理路径
+- Decisions/SystemOne 能力与转换：查 `lib/catalog/decision-models.ts`、`protocols/decisions/` 与对应 Copilot service，不能只凭 chat 能力判断。
+- Request trace、准入与实际目标：查 `lib/http/request-trace.ts`、`lib/http/request-context.ts` 与 `services/routing/dispatch.ts`；真实上游尝试须执行 `prepareUpstreamAttempt()`，保留模型与计费权限，不记录明文凭据。
+- Safeguards：查 `routes/messages/safeguards-route.ts` 与 `lib/http/messages-safeguards.ts`，保留 native/local review 分流与 reviewer 隔离。
+- `/console/usage`：查 `routes/console/route.ts`、`routes/token-usage/route.ts` 与 `lib/token-usage/`；公开页面不代表用量和 trace 免鉴权，保留 API key 隔离与隐私过滤。
+- 图片流或下载：查 `routes/images/` 与 `lib/auth/api-key-policy.ts`；非 SSE body 也可能通过 `deferRateLimitRelease` 持有并发租约，完成、错误或取消后才能释放。

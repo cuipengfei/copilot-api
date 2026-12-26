@@ -208,13 +208,13 @@ streams built from complete results, raw passthrough routes, and streams that en
 without a thinking marker or eligible output have `firstTokenMs` set to `null`. The
 monitoring example writes this value as `ttft_ms`.
 
-`sessionId` uses the existing usage accounting resolution order: request-context
-session affinity first, then the explicit or fallback session already selected
-by the handler. Header-derived sessions are available in `request.start`.
-Sessions that require payload parsing or a handler fallback are supplied through
-`request.session` when the existing usage recorder is created, before the model
-returns tokens. Unknown sessions are `null`; the plugin system does not generate
-new session IDs.
+`sessionId` uses the existing usage accounting resolution order:
+`affinity → rootSessionId → explicit sessionId → fallbackSessionId → null`.
+`request.start.sessionId` initially uses only request-context affinity; if only
+a root session is present, it starts as `null`. When the existing usage recorder
+is created, it can supply the root session or a handler-selected explicit or
+fallback session through `request.session`, before the model returns tokens.
+Unknown sessions are `null`; the plugin system does not generate new session IDs.
 
 Join `request.end.id` with `usage.recorded.requestId`. All request lifecycle and
 usage events include `userAgent` and `sessionId`. Usage events retain existing
@@ -282,7 +282,7 @@ temporary file. Cleanup remains subject to the plugin runtime's shutdown deadlin
 
 ## Current scope
 
-- Covers existing POST Chat Completions, Messages, Responses, and alpha search routes, including their `/v1` and provider-scoped paths. Authentication failures, model discovery, and token-count endpoints do not produce these lifecycle events.
+- Covers existing POST Chat Completions, Messages, Responses, and alpha search routes, including their `/v1` and provider-scoped paths, plus Gemini inference endpoints `/v1beta/models/<model>:generateContent` and `/v1beta/models/<model>:streamGenerateContent`. Authentication failures, GET model discovery, and token-count endpoints do not produce these lifecycle events.
 - Image generation/editing and video endpoints do not publish plugin lifecycle or usage events. Image usage, costs, and request timing continue to be stored in SQLite.
 - Model events reuse existing parsed payloads, after the existing decompression step for zstd requests. Fully passthrough alpha search requests that do not parse the body may keep `model: null` throughout.
 - Events within each plugin run in order; requests do not wait for async hooks. Each plugin can queue at most 1024 handler invocations, then drops new events with a warning. Delivery is best effort, without a durable queue or automatic replay.

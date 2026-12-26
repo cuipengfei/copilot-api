@@ -1,35 +1,25 @@
-# Router Test Guide
+# Router 测试指南
 
-## Overview
+继承 `tests/AGENTS.md` 的隔离与资源清理要求；router 的运行护栏见 `router/AGENTS.md`。
 
-这里专门测试 sticky router：验证 least-loaded 选择、binding 复用、代理转发、dashboard 与 SSE 行为。测试重点是语义，不是固定端口号。
+## 按任务读取
 
-## Where To Look
+| 修改范围 | 先读测试 |
+|---|---|
+| parser、binding key、usage/header 输入 | `lib.test.ts` |
+| 选点、状态与 status 展示 | `state.test.ts` |
+| 转发、冷却、重试与 SSE | `proxy.test.ts`、`integration.test.ts` |
+| 实例开关与 PATCH 校验 | `disabled-ports.test.ts`、`instance-toggle.test.ts`、`patch-endpoint.test.ts` |
+| dashboard 静态资源 | `dashboard-static.test.ts` |
+| dashboard/PiP 展示与生命周期 | `dashboard-session-visuals.test.ts` |
 
-| Task | Location | Notes |
-|------|----------|-------|
-| Pure state decisions | `state.test.ts` | least-loaded、sticky、rebalance、history trim |
-| Proxy forwarding | `proxy.test.ts` | host 删除、GET/POST body、502 包装 |
-| End-to-end router handler | `integration.test.ts` | `/status`、`/v1/models`、sticky reuse、dashboard |
-| Pure helper parsing | `lib.test.ts` | header / instance / binding key 解析 |
+## 编写与验证
 
-## Critical Invariants
+- 直接调用 handler/state helpers，复用 `createFetchStub()`，注入 `fetchImpl` 与 `now`，不启动真实 Router 监听端口，也不把全局 fetch 变成跨用例共享依赖。
+- least-loaded 平局含随机性，使用候选集合或 sticky 复用的相等性断言，不固定端口顺序。
+- 改转发或配额时，跨 parser、state/status、proxy/SSE 检查完整行为；连接/fetch 失败的 502 与 402/429、SSE `quota_exceeded` 的冷却重试分别验证。
+- 修改 session 来源或 binding key 时，同时检查 `lib.test.ts` 与 `integration.test.ts` 的会话 header 和 `prompt_cache_key` fallback 用例。
+- dashboard 用例动态读取 HTML/JS，修改资源后显式运行读取它们的测试，不只依靠 `test:changed`。
+- 临时 HTML 文件、SSE reader、订阅者与共享 routing state 都由用例清理，避免其他用例继承状态。
 
-- tie-break 含随机性时，不要断言具体端口号；断言“两个端口都可能出现”或“第二次 sticky 复用第一次端口”
-- `createFetchStub()` / `fetchImpl` 注入是 router 测试的标准模式；不要把全局 `fetch` mock 成共享状态
-- dashboard 测试要使用临时 html 文件，并在 `afterEach` 清理；避免污染 `/tmp`
-- `x-oc-provider` 只进入日志/route record，不进入 binding key；测试 sticky key 时只断言 `session:agent:model`
-- 若改动涉及 router 的 quota/rate-limit 可观测性，至少覆盖三件事：`lib.test.ts` 测 parser 容错，`state.test.ts` 测 `headerSnapshot` 出现在 status payload，`proxy.test.ts` 测代理路径会更新 snapshot
-
-## Project-Specific Rules
-
-- `state.test.ts` 里的 least-loaded 断言以 requestCounts 与 reason 为主，不以端口顺序为主
-- `proxy.test.ts` 必须验证 `host` 被剥离、上游错误变成 502 JSON、GET/HEAD 不强塞 body
-- `integration.test.ts` 里的 nomodel 场景要验证 reason=`nomodel` 与两端口分流，而不是固定某个实例
-
-## Anti-Patterns
-
-- 用真实网络端口起 router 再测试；当前约定是直接调用 handler / state helpers
-- 在 sticky 测试里把随机平局端口写死
-- 忘记清空 `routeHistory`、`sessionBindings` 或 dashboard 临时文件
-- 只测 requestCounts / binding，不测 `headerSnapshot`，导致 router 新增的 quota 观测能力无回归保护
+完成标准：受影响的状态、转发或资源用例通过；随机选择使用稳定的语义断言，PiP/stream 用例结束后无刷新任务、reader 或临时文件残留。

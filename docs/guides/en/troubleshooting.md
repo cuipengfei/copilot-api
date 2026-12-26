@@ -26,7 +26,7 @@ Replace the address with your proxy. Copilot models load at startup and refresh 
 
 ### Client returns 401 or authentication fails
 
-Check the client key first. If the gateway has `auth.apiKeys` configured, use one of those gateway keys instead of `dummy` or an upstream provider key. `/admin/*` endpoints require the separate `auth.adminApiKey`.
+Check the client key first. Use a gateway key from `auth.apiKeyConfigs[].key` instead of `dummy` or an upstream provider key. The legacy `auth.apiKeys` field is used only for historical migration. `/admin/*` endpoints require the separate `auth.adminApiKey`.
 
 ### A configured model is absent from the client picker
 
@@ -34,7 +34,7 @@ Check that its provider is enabled and that **Models shown in Coding Agent** (`a
 
 ### WebSocket requests fail through a proxy
 
-If the model supports HTTP Responses, set `useResponsesApiWebSocket` to `false` in `config.json` and apply the configuration to use HTTP. WebSocket-only models require a proxy or network that permits WebSocket traffic. The gateway does not automatically retry failed WebSocket requests over HTTP. See [connection settings](configuration.md#protocols-reasoning-and-connections).
+If the model supports HTTP Responses, set `useResponsesApiWebSocket` to `false` in `config.json` and apply the configuration to use HTTP. WebSocket-only models require a proxy or network that permits WebSocket traffic. General WebSocket connection or network failures do not trigger automatic HTTP retries. Eligible oversized Copilot compaction requests can fall back to HTTP; this exception does not apply to WebSocket-only models. See [connection settings](configuration.md#protocols-reasoning-and-connections).
 
 ### A chat completion fails after HTTP 200
 

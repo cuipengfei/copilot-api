@@ -1,100 +1,38 @@
-# Alpha Search API Reference (`copilot-api`)
+# Alpha Search API 护栏
 
-## Endpoints
+顶层接口为 `POST /v1/alpha/search`，别名为 `/alpha/search`；provider-scoped 接口为 `POST /:provider/v1/alpha/search`，也有省略 `/v1` 的别名。
 
-- Top-level: `POST /v1/alpha/search` (alias: `POST /alpha/search`)
-- Provider-scoped: `POST /:provider/v1/alpha/search` (alias: `POST /:provider/alpha/search`)
+## 认证条件
 
-Authentication uses standard `copilot-api` gateway headers (`Authorization: Bearer $GITHUB_COPILOT_API_KEY`). Loopback gateways without `auth.apiKeyConfigs` allow unauthenticated requests; protected and non-loopback gateways require a valid gateway API key.
+请求使用 `Authorization: Bearer $GITHUB_COPILOT_API_KEY`。CLI 未配置 key 时会拦截非-loopback 请求；`--dry-run` 只预览。服务端只有在未配置 API keys 且 `allowWhenNoApiKeys: !networkExposed && !usesSharedConfig()` 成立时才允许这些接口匿名访问。集群／共享配置模式即使使用 loopback 地址也需要 key。认证策略见 `src/server.ts`。
 
-## Gateway routing rules
+## 路由选择
 
-1. **Model mapping:** `modelMappings` is applied first on the top-level route.
-2. **Explicit `codex/<model>` alias** or `POST /codex/v1/alpha/search`: forwards to native Codex Alpha Search (`https://chatgpt.com/backend-api/codex/alpha/search`) using the gateway's active Codex OAuth session.
-3. **Codex priority (`alphaSearchCodexPriority`, default `true`):** If `codex` is configured and available, top-level requests prefer native Codex Alpha Search. Non-`gpt*` model names are normalized to `gpt-6-luna`.
-4. **Native DeepSeek Alpha Search:** Explicit `deepseek/<model>` (or `/deepseek/v1/alpha/search`) against the official DeepSeek base URL forwards natively to DeepSeek Alpha Search.
-5. **Responses web-search fallback:** When Codex is unavailable and the target is not native DeepSeek:
-   - Messages-backed models (Anthropic, Google, OpenAI-compatible, or Copilot models without `/responses`) are redirected to configured `alphaSearchModel` (default `gpt-6-luna`).
-   - Supported commands are executed locally (`time`, cached snapshots) or through Responses `web_search`.
+顶层处理顺序见 `src/routes/alpha-search/route.ts`：
 
-## Request contract
+1. 应用 `modelMappings`。显式 `codex/<model>` 直接进入 native Codex Alpha Search。
+2. 启用 `alphaSearchCodexPriority` 且 Codex 可用时，优先使用 native Codex；非 `gpt*` 模型名使用 `gpt-6-luna`。这发生在顶层 DeepSeek alias 的 native 分支之前。
+3. 没有由 Codex priority 接管时，官方 DeepSeek provider 可使用 native Alpha Search；其他请求使用 Responses `web_search` fallback。Messages-backed 模型经 `alphaSearchModel` 选择支持搜索的模型；配置禁用或对应模型不支持所需 endpoint 时返回错误。
 
-Based on `src/routes/alpha-search/alpha-search-types.ts`:
+需要固定 DeepSeek 时使用 `--provider deepseek` 与该 provider 的模型名，走 provider-scoped 路径；顶层 `--model deepseek/<model>` 不具有相同保证。
 
-```json
-{
-  "id": "session-id",
-  "model": "gpt-6-luna",
-  "commands": {
-    "search_query": [{ "q": "query", "recency": 7, "domains": ["example.com"] }],
-    "image_query": [{ "q": "query", "recency": 7, "domains": ["example.com"] }],
-    "open": [{ "ref_id": "turn0search0", "lineno": 1 }],
-    "click": [{ "ref_id": "turn0view0", "id": 0 }],
-    "find": [{ "ref_id": "turn0view0", "pattern": "needle" }],
-    "screenshot": [{ "ref_id": "turn0view0", "pageno": 0 }],
-    "finance": [{ "ticker": "AAPL", "type": "equity", "market": "US" }],
-    "weather": [{ "location": "Tokyo", "start": "2026-11-25", "duration": 3 }],
-    "sports": [{ "tool": "sports", "fn": "schedule", "league": "nba" }],
-    "time": [{ "utc_offset": "+08:00" }],
-    "response_length": "short"
-  },
-  "settings": {
-    "search_context_size": "medium",
-    "external_web_access": "live",
-    "filters": {
-      "allowed_domains": ["example.com"],
-      "blocked_domains": ["spam.example"]
-    },
-    "user_location": {
-      "type": "approximate",
-      "country": "US",
-      "region": "CA",
-      "city": "San Francisco",
-      "timezone": "America/Los_Angeles"
-    },
-    "image_settings": {
-      "max_results": 5,
-      "caption": true
-    }
-  },
-  "reasoning": {
-    "effort": "low",
-    "summary": "concise"
-  },
-  "max_output_tokens": 4096
-}
-```
+## 请求与响应定义
 
-## Response shape
+字段、扩展字段与 schema 查 `src/routes/alpha-search/alpha-search-types.ts` 中的 `alphaSearchRequestSchema`、`alphaSearchCommandsSchema` 和 `AlphaSearchResponse`。
 
-```json
-{
-  "encrypted_output": null,
-  "output": "Grounded answer text and/or snapshot contents...",
-  "results": [
-    {
-      "type": "text_result",
-      "domain": "example.com",
-      "ref_id": "turn0search0",
-      "snippet": "...",
-      "title": "Example Page",
-      "url": "https://example.com/page"
-    }
-  ]
-}
-```
+CLI 的 `--session-id` 同时设置 payload `id` 与 `x-codex-turn-metadata.session_id`。结果的 `ref_id` 依赖 session，来源引用使用实际 `results[].url`。
 
-## Fallback limitations & session state
+## Native 与 Responses fallback
 
-When served by the Responses web-search fallback (`src/routes/alpha-search/alpha-search-responses.ts`):
+Native Codex／官方 DeepSeek 将请求发送到对应 Alpha Search 服务；Responses fallback 在网关中组织操作，再通过 Responses `web_search` 或本地状态完成查询。不能将两类后端的能力、session 生命周期或计费规则视为相同。
 
-- Session state (`ref_id`s and page snapshots) is process-local with a 1-hour TTL, up to 128 sessions, 256 URL references per session, and 16 page snapshots (20,000 characters each).
-- `image_query` and `screenshot` are unsupported and return warnings without failing the request.
-- `external_web_access` only supports live retrieval (`true`, `"live"`, or omitted); `false`, `"cached"`, or `"indexed"` emits a warning and skips remote operations.
-- `time` is evaluated locally from the requested `utc_offset` without an upstream call.
+Responses fallback 的操作行为见 `src/routes/alpha-search/alpha-search-responses.ts`：
 
-## Usage accounting
+- `image_query`、`screenshot` 返回不支持的 warning，不使整次请求失败；按 warning 使用可用的替代操作，不重复相同的不支持请求。
+- `external_web_access` 为未提供、`true` 或 `"live"` 时允许远程查询；`false`、`"cached"`、`"indexed"` 会跳过需要远程检索的操作，并在有此类操作时给出 warning；已缓存的页面仍可在本地读取。
+- session 的引用和 snapshot 只在当前进程内有效，并受过期与容量限制。跨重启或节点不能依赖原 `ref_id`；失效时重新搜索或打开原 URL。
+- `time` 根据请求的 `utc_offset` 在本地计算，无上游请求。
 
-- Native Codex and DeepSeek alpha-search calls are recorded under `endpoint: "alpha_search"` with model suffix `_search` and `0` tokens (Codex cost `$0`; official DeepSeek billed per operation).
-- Requests handled via Responses fallback are recorded under standard Responses usage.
-- Passing `--session-id` sets both `payload.id` and `x-codex-turn-metadata.session_id` for accurate session attribution.
+## 用量记录
+
+Native Codex 与 DeepSeek 使用 `endpoint: "alpha_search"` 及 `_search` 模型后缀记录；Codex 费用为 `$0`，官方 DeepSeek 按操作计费。Responses fallback 按 Responses 用量记录，不能据 native Codex 的费用推断其他搜索请求免费。

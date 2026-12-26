@@ -64,7 +64,7 @@ Open **Subscriptions** to view plan names, remaining allowances, reset times, an
 - **xAI**: Grok Build weekly/monthly allowances, legacy monthly budgets, pay-as-you-go usage, and prepaid balances.
 - **OpenCode Go**: Rolling 5-hour, weekly, and monthly usage percentages and reset times, using the configured API key.
 
-Cards use bundled models.dev logos. Data loads from the local service on the first visit and remains available until you refresh, including after switching tabs. The web viewer offers the same Subscriptions tab; Token Usage shows request history and performance.
+Cards use bundled models.dev logos. Data loads from the local service on the first visit and remains available until you refresh, including after switching tabs. The web viewer offers the same Subscriptions tab for non-isolated access. When signed in with an isolated Client API Key, the web viewer hides that tab and subscription endpoints return HTTP 403. Token Usage shows request history and performance.
 
 ### Image and video creation
 

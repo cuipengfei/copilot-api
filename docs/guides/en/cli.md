@@ -8,9 +8,9 @@ Use `bun run build:native` for a local single-node binary. To build a binary wit
 
 Use these subcommands after `copilot-api`:
 
-- `start`: Start the gateway with enabled, authenticated GitHub Copilot or other enabled providers. With the default configuration, a first start without an available provider opens provider setup.
+- `start`: Start the gateway. Model requests need at least one available provider, which can be authenticated GitHub Copilot or another enabled provider. With the default local configuration, a first interactive start without an available provider opens provider setup. Use `--console-setup` to start without providers and complete setup in the Web Console; this mode requires an Admin Key.
 - `auth`: Run provider login or configuration without starting the server. Use it for GitHub Copilot sign-in, Codex or xAI OAuth, and third-party provider API key setup.
-- `provider`: Enable or disable a provider that is already in `config.json`, without starting the server. `copilot-api provider enable <name>` and `copilot-api provider disable <name>` write the change immediately. Restart a running server to apply it.
+- `provider`: Enable or disable a configured provider, or the built-in `github-copilot` provider even if it is not yet in `config.json`, without starting the server. `copilot-api provider enable <name>` and `copilot-api provider disable <name>` write the change immediately. Restart a running server to apply it.
 - `mcp`: Start the MCP `tool_search` bridge on stdio. `copilot-api mcp` does not start the HTTP gateway.
 - `debug`: Display diagnostic information including version, runtime details, file paths, and authentication status. Useful for troubleshooting and support.
 
@@ -38,6 +38,9 @@ The following command line options are available for the `start` command:
 | --github-token | Provide GitHub token directly (must be generated using the `auth` subcommand); prefer `COPILOT_API_GITHUB_TOKEN`, since arguments are visible in the process list | none       | -g    |
 | --show-token   | Show GitHub and Copilot tokens on fetch and refresh                           | false      | none  |
 | --proxy-env    | Initialize proxy from environment variables                                   | false      | none  |
+| --native-messages | Use Copilot's native `/v1/messages` endpoint for Claude models | false | -M |
+| --console-setup | Start without configured providers for initial setup in the Web Console; requires an Admin Key | false | none |
+| --force-agent | Deprecated no-op; accepted but ignored under GitHub AI Credits billing | false | -F |
 
 Passing the GitHub token on the command line exposes it to every local user through the process list, so prefer the `COPILOT_API_GITHUB_TOKEN` environment variable. The gateway checks `--github-token`, `COPILOT_API_GITHUB_TOKEN`, and then the selected local Copilot account.
 
@@ -131,20 +134,20 @@ Use `copilot-api auth login --provider custom` to add or update another third-pa
 
 #### Manage gateway API keys
 
-Gateway API keys live under `auth.apiKeyConfigs` in `config.json`. Manage them with `copilot-api auth keys` (one operation per invocation): add a key with `--add <key>`, remove one with `--remove <key>`, list all with `--list`, or clear them all with `--clear`. Clients authenticate with any configured key via `x-api-key` or `Authorization: Bearer`. Without keys, loopback listeners start with authentication bypassed and print an info message; non-loopback listeners refuse to start.
+Gateway API keys live under `auth.apiKeyConfigs` in `config.json`. Manage them with `copilot-api auth keys` (one operation per invocation): add a key with `--add <key>`, remove one with `--remove <key>`, list all with `--list`, or clear them all with `--clear`. Clients authenticate with any configured key via `x-api-key` or `Authorization: Bearer`. Without keys, loopback listeners using local file configuration start with authentication bypassed and print an info message; non-loopback listeners refuse to start, and PostgreSQL shared-configuration mode still rejects unauthenticated protected requests.
 
 Legacy `auth.apiKeys` is migrated automatically on the first configuration read and retained in JSON for reference. Once the new field exists, including an empty array, authentication and CLI commands use only the new field and never reimport old keys. CLI updates preserve other keys' policies. Manage names, expiration, model permissions, and quotas in the Desktop API Keys tab next to Providers.
 
 ### Provider Command
 
-`provider` changes the `enabled` flag of a configured provider:
+`provider` changes the `enabled` flag of a configured provider or the built-in `github-copilot` provider:
 
 ```sh
 copilot-api provider enable dashscope
 copilot-api provider disable github-copilot
 ```
 
-The name must already exist in `config.json`. Restart the running server after enabling or disabling a provider.
+The name must already exist in `config.json`, except for the built-in `github-copilot` provider, which can be enabled or disabled before it appears there. Restart the running server after enabling or disabling a provider.
 
 ### MCP Command
 

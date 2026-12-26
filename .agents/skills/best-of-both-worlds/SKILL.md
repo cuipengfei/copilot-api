@@ -1,206 +1,154 @@
 ---
 name: best-of-both-worlds
-description: Use when syncing upstream `caozhiyuan/dev` into `czy-all`, pushing `czy-all`, creating or updating a `czy-all -> dev` PR, running a dry-run upstream diff and conflict check, or resolving `dev <- czy-all` merge conflicts while preserving local `dev` capabilities.
+description: Use when syncing `caozhiyuan/dev` into `czy-all`, pushing `czy-all`, creating or updating a `czy-all -> dev` PR, running an upstream dry-run, or integrating `dev <- czy-all` conflicts.
 ---
 
 # Best of Both Worlds
 
-将上游 `caozhiyuan/dev` 同步到本仓库缓冲区分支 `czy-all`，通过 `czy-all -> dev` PR 合入本仓库 `dev`；若 PR 存在冲突，在本地 `dev <- czy-all` 合并工作区按功能逻辑组分析冲突与伴随调用点，取得用户对逻辑组的决定后落地，兼顾上游新增能力与本仓库 `dev` 独有行为。
+按上游同步与推送/PR、dry-run、冲突集成选择流程；同步经 `czy-all -> dev` PR 进入本仓库。
 
-## 分支职责与红线
+## 分支与授权
 
-| 分支 | 职责 | 允许的提交 | 严禁的动作 |
-|---|---|---|---|
-| `remotes/caozhiyuan/dev` | 上游来源分支（已取代早期的 `caozhiyuan/all`） | 只读 fetch | 任何写入 |
-| `czy-all`（跟踪 `origin/czy-all`） | 只读式上游缓冲区、PR head | 从 `caozhiyuan/dev` fast-forward 的提交，或无冲突的纯同步 merge commit | 修测试/lint/typecheck/build、解 `dev` 冲突、合入 `dev`、改 tracking |
-| `dev`（跟踪 `origin/dev`） | 本仓库集成分支、PR base | 本地开发提交、`dev <- czy-all` 集成 merge commit 及配套修复 | 未经授权直接 commit 或 push |
+| 分支 | 职责与允许内容 |
+|---|---|
+| `caozhiyuan/dev` | 上游来源，只读获取 |
+| `czy-all`，跟踪 `origin/czy-all` | 纯同步缓冲区：上游 fast-forward 或不含本地编辑的同步 merge commit |
+| `dev`，跟踪 `origin/dev` | 本仓库功能、兼容修复与集成 merge commit |
 
-`czy-all` 同步阶段不运行 `bun test`、`bun run lint:all`、`bun run build`、`bun run typecheck`。所有项目级验证与兼容性修复只在 `dev <- czy-all` 集成阶段执行。
+兼容修复只在 `dev`。启动冲突工作区、批准编辑方案、commit、push、远端合并分别需要对应授权；仅分析或 dry-run 不包含写操作授权。提交遵循宿主允许的工具；有专用提交工具时使用该工具，否则使用 `git commit`。备份与异常处理也遵循宿主权限。
 
----
-
-## 步骤 0：前置检查与一次性盘点（Preflight & Inventory）
-
-在任何 checkout、merge、push 或建 PR 之前，运行单次确定性检查：
+## 步骤 0：前置核对与上游盘点
 
 ```bash
 git status --short --branch
+git worktree list --porcelain
 git fetch caozhiyuan --prune
 git fetch origin --prune
 git rev-parse --abbrev-ref czy-all@{upstream}
+git rev-parse --abbrev-ref dev@{upstream}
 git log --oneline caozhiyuan/dev..czy-all
 ```
 
-**完成条件（满足全部才可继续）：**
-1. 工作树干净。
-2. `czy-all` 的 upstream 为 `origin/czy-all`。
-3. `git log --oneline caozhiyuan/dev..czy-all` 为空，或仅含纯同步 merge commit。若出现本地测试/lint/配置等非同步提交，立即停止主流程，读取并执行 [`references/pollution-recovery.md`](references/pollution-recovery.md)。
+工作树须干净，两条 tracking 须符合上表；分支由其他 worktree 持有时在对应工作区处理，不强制切换。检查同步 merge commit 的完整 patch，确认没有夹带本地编辑。发现非同步内容时停止主流程，读取 [污染核对与备份](references/pollution-recovery.md)。
 
-### 上游变更盘点与冲突预测（Dry-run 亦执行此步）
-
-用一条确定性命令盘点 `dev..caozhiyuan/dev` 的全部提交、实际触碰路径与冲突预测，避免分批调用导致截断或把含业务改动的提交误判为纯版本 bump：
+盘点 `dev..caozhiyuan/dev` 的全部提交，每个 SHA 读取完整 patch，覆盖全仓路径：
 
 ```bash
-git log --reverse --format='COMMIT %H %s' dev..caozhiyuan/dev
-for c in $(git log --reverse --format='%H' dev..caozhiyuan/dev); do
-  echo "=== $c $(git log -1 --format='%s' "$c") ==="
-  git show --stat --format='' "$c"
-done
-if git merge-tree --write-tree dev caozhiyuan/dev > /tmp/merge-tree-czy.out 2>&1; then
-  merge_tree_exit=0
-else
-  merge_tree_exit=$?
-fi
-printf 'MERGE_TREE_EXIT=%s\n' "$merge_tree_exit"
-cat /tmp/merge-tree-czy.out
+git log --reverse --format='%H %s' dev..caozhiyuan/dev
+git show --format=fuller --find-renames --find-copies --diff-merges=separate --patch --no-ext-diff <sha>
+git merge-tree --write-tree dev caozhiyuan/dev
 ```
 
-- 对 `dev..caozhiyuan/dev` 的每个提交读取完整 patch（`git show --format=fuller --find-renames --find-copies --patch --no-ext-diff <sha>`），覆盖代码、测试、CI、脚本、配置、plugin 与文档全部路径。按**用户可见的功能与行为变化**分组汇报，每个 SHA 都须有归属；不得仅凭 commit message 或 `--stat` 判断用途。明确标明尚未读取或仍需核查的提交。
-- 识别成对的 commit + Revert（净变化为零直接合并说明）。
-- 明确区分影响 GitHub Copilot 后端链路的改动与仅影响第三方 provider / Codex / Desktop 的改动。
-- 若用户仅要求 dry-run，汇报完上游行为变化与 `merge-tree` 冲突预测后即停止。
-- `merge-tree` 退出码为 `0` 时报告无内容冲突；退出码为 `1` 且输出包含 `CONFLICT` 时列出冲突路径；其他退出码、命令不可用或输出异常时，报告“冲突预测未验证”及错误，停止后续同步操作。使用 Git 的退出码和冲突消息判定，不以文件改动重叠或 conflict marker 数量代替。创建 PR 后再核对 GitHub 的合并状态。
+按用户可见行为分组，每个 SHA 都有归属；成对 commit/Revert 按净变化说明。区分 Copilot 链路与第三方 provider、Desktop 等影响，不以 message 或 stat 代替 patch。大输出分批读取，报告未读范围。
 
----
+`merge-tree` 退出码 `0` 表示无内容冲突；`1` 且有 `CONFLICT` 时列出路径；其他结果报告“冲突预测未验证”并停止同步。
 
-## 步骤 1：同步 `czy-all`、推送并切回 `dev`
+**完成条件：**前置核对通过，全部提交已解释，冲突预测有退出码和输出证据。仅 dry-run 到此结束。
+
+## 步骤 1：同步 `czy-all` 并推送
+
+取得同步与推送授权后：
 
 ```bash
 git checkout czy-all
 git merge --ff-only caozhiyuan/dev
 ```
 
-仅在 fast-forward 成功后继续推送。若 `--ff-only` 失败，检查原因：只有分支分叉、`czy-all` 不含本地修复提交，且 `git merge-tree --write-tree czy-all caozhiyuan/dev` 退出码为 `0` 时，才允许执行 `git merge --no-ff caozhiyuan/dev` 创建纯同步 merge commit。同步预测或实际合并出现内容冲突、命令异常时，立即停止并报告，不在 `czy-all` 解决冲突，也不继续 push；不使用 rebase 或 amend 重写同步历史。
+若仅因分叉不能 fast-forward，须确认缓冲区纯净，且 `git merge-tree --write-tree czy-all caozhiyuan/dev` 返回 `0`，才执行 `git merge --no-ff caozhiyuan/dev`。内容冲突或命令异常立即停止，不在缓冲区修改代码，不用 rebase/amend 重写同步历史。
 
-同步成功后，重新检查下列提交清单为空或仅含纯同步 merge commit，再推送并切回 `dev`：
+核对 `caozhiyuan/dev..czy-all` 仅含纯同步内容后，按下列共用规则执行 `git push origin czy-all`，成功后切回 `dev`。
+
+### 推送规则：`czy-all` 与 `dev` 共用
+
+- `.git/hooks/pre-push` 调用 `bun run check:all`。纯上游 `czy-all` 可能没有该脚本；遇到 hook 与纯同步规则冲突立即停止，报告具体错误。不得向缓冲区补脚本或修复，也不得自行绕过 hook；仅用户明确授权的 `czy-all` 例外可按指定范围执行。`dev` gate 不可绕过。
+- `check:all` 首步 `lint:all --fix` 会修改工作树。检查或 hook 产生修改时保留现场并报告，重新审查提交与工作树的差异；不能把针对修改后文件的检查视为原提交已通过。
+- SSH 断连属于传输故障，不能据此判断 gate 失败。先核对目标本地 SHA 与 `git ls-remote origin refs/heads/<branch>`；远端已等于目标 SHA 就不重复推送。SSH 查询也失败时，可用同一一次性 HTTPS 配置执行 ls-remote；仍失败则报告远端状态未知并停止。确认尚未更新、无新分叉且推送授权仍有效时，可一次性改用 HTTPS：
+  ```bash
+  git -c url."https://github.com/".insteadOf="git@github.com:" push origin <branch>
+  ```
+  此命令仍执行 hook；不改持久 Git 配置，不重复 commit，不用 force push。重试后再次核对远端 ref。
+
+**完成条件：**远端 `czy-all` 等于本地目标 SHA，且包含上游 head；缓冲区无本地编辑，当前工作区回到 `dev`。hook 阻塞未获例外授权时不能宣称同步完成。
+
+## 步骤 2：创建或更新 PR
+
+查找已有 `czy-all -> dev` PR；创建时显式指定 `--base dev --head czy-all`，更新时确认 base 与 head：
 
 ```bash
-git log --oneline caozhiyuan/dev..czy-all
-git push origin czy-all
-git checkout dev
-```
-
-**完成条件：**
-- `origin/czy-all` 与本地 `czy-all` SHA 一致，且 `git merge-base --is-ancestor caozhiyuan/dev origin/czy-all` 退出码为 `0`；fast-forward 时 head 等于上游最新 SHA，纯同步 merge 时 head 为包含该上游 SHA 的 merge commit。
-- `git log --oneline caozhiyuan/dev..czy-all` 无任何本地修复提交。
-- 当前分支已切回 `dev`。
-
----
-
-## 步骤 2：创建或更新 `czy-all -> dev` PR 并校验 Base
-
-创建 PR 时必须显式指定 `--base dev --head czy-all`，并在同一命令链立即校验 `baseRefName`（防止仓库默认分支指向 `master` 导致建错目标分支）：
-
-```bash
-gh pr create --base dev --head czy-all --title "<围绕本次真实变更的标题>" --body "<真实变更与冲突预测摘要>"
+gh pr create --base dev --head czy-all --title "<行为变化标题>" --body "<变更与冲突预测摘要>"
 gh pr view czy-all --json number,url,baseRefName,headRefName,headRefOid,mergeable,mergeStateStatus,isDraft,reviewDecision,statusCheckRollup
 ```
 
-**完成条件：**
-- 返回的 `baseRefName` 严格等于 `"dev"`（若误建到其他分支，立即修改 base 或关闭后按 `--base dev` 重建）。
-- 向用户报告 PR 编号、URL、`mergeable`、`mergeStateStatus`、checks、review、draft 与 merge queue 阻塞状态。合并状态为 `UNKNOWN`、空值或仍在计算时，等待后重新查询；仍未知则报告待确认状态并停止最终合并。检查失败、未完成或存在其他阻塞时，明确报告对应项目。
+base 错误时先更正。报告 PR、URL、head SHA、checks、review、draft 和 merge queue 状态。合并状态未知时等待重新查询；仍未知或检查、队列存在阻塞时停止最终合并。
 
----
+**完成条件：**PR base 为 `dev`、head 为 `czy-all`，状态已核实；按无冲突或冲突分支继续。
 
-## 步骤 3A：PR 无冲突时的合并流程
+## 步骤 3A：无冲突的远端合并
 
-仅在 `mergeable === "MERGEABLE"`、checks 已通过、review/draft/merge queue 均无阻塞且 `mergeStateStatus` 明确允许继续时进入：
-1. 向用户展示 PR 编号、URL、当前 `headRefOid` 与检查状态，取得对此 PR 和 head 的明确合并授权。
-2. 执行前重新查询步骤 2 的全部 PR 字段，并核查 merge queue 状态。确认授权对应的 `headRefOid` 未变，checks、review、draft、`mergeable`、`mergeStateStatus` 与 queue 均仍允许合并；任一条件变化或未知时，停止并报告。head 变化后须重新展示变更并取得授权。
-3. 通过 head SHA 保护执行合并：
-   ```bash
-   gh pr merge <number> --merge --match-head-commit "<approved-head-sha>"
-   gh pr view <number> --json state,mergedAt,headRefOid,url
-   ```
-   只有 PR 状态为 `MERGED` 才继续；若进入 merge queue，等待队列处理并确认最终合并状态，队列阻塞或失败时报告原因，不使用 `--admin` 绕过。
-4. 确认远端合并后，同步本地 `dev` 并进入步骤 4：
-   ```bash
-   git fetch origin dev
-   git merge --ff-only origin/dev
-   ```
+1. `mergeable` 为 `MERGEABLE`，checks 通过，review、draft、merge queue 和 `mergeStateStatus` 允许合并后，展示 PR 与 head SHA，取得明确合并授权。
+2. 执行前重新查询步骤 2 的状态和队列；head 变化须重新取得授权，任何阻塞或未知状态均停止。
+3. 用 `gh pr merge <number> --merge --match-head-commit "<approved-head-sha>"` 合并。进入队列时等待其结果，不使用 `--admin`。
+4. 确认 PR 为 `MERGED` 后，`git fetch origin dev`，在本地 `dev` 执行 `git merge --ff-only origin/dev`。
 
----
+**完成条件：**PR 已合并，本地 `dev` 与远端一致；进入步骤 4。
 
-## 步骤 3B：PR 有冲突时的本地 `dev <- czy-all` 集成流程
+## 步骤 3B：冲突集成与 Companion Check
 
-当 PR 为 `CONFLICTING` / `dirty` 时，所有冲突分析、编辑与验证均在本地 `dev` 分支完成。
+### 建立工作区与形成方案
 
-### 3B.1 建立本地合并工作区
+获启动授权后，在 `dev` 执行 `git merge --no-ff --no-commit czy-all`，读取全部 unmerged hunk。此授权不包含编辑或提交。
 
-取得用户对“在本地 `dev` 启动合并分析工作区”的授权后，执行：
+Companion Check 覆盖冲突文件、自动合并文件及它们的调用方、测试和配置；检查 `dev` 与 `czy-all` 的变化及合并后内容，不能只看冲突标记。范围为全仓受影响目录：`src/`、`packages/{core,cluster,runtime}/`、`router/`、`desktop/`、`website/`、`plugin/`、`scripts/`、`.github/workflows/`、`.agents/`，以及关联根配置和测试。
 
-```bash
-git checkout dev
-git merge --no-ff --no-commit czy-all
-git status --short
-```
+- 导出符号的签名、位置或调用入口变化：有 LSP 时以 definitions/references 为准，只有不可用时才用文本搜索；覆盖本仓库独有调用方，不只检查上游改动文件。
+- 协议或执行流程变化：同时核对 `src/lib/types/`（wire types）、`packages/core/src/types/`（共享类型）、`src/protocols/`、`src/services/execution/` 与路由适配，覆盖 HTTP/WebSocket、流式/非流式和 fallback 的受影响分支。
+- 上游请求入口变化：保留每次请求尝试的 `prepareUpstreamAttempt()`，其模型授权检查不依赖 plugin observer；同时核对 Request Trace 与实际模型记录。
+- 流式生命周期变化：核对 usage recorder、Request Trace、rate-limit lease 与 headers 转发；每次上游调用独立结算，终止事件之后继续读取的 usage、错误和清理不能遗漏，取消或失败也须结束资源生命周期。创建流或延迟回调时捕获所需 request context，避免在 `requestContext.run()` 外重新读取。
+- import 冲突：先核对两侧符号在合并后整文件的引用；两侧都有引用时保留 import 并集，包括 type import，再清除无引用项。
 
-*(此授权仅用于生成冲突工作区，不包含编辑冲突文件、`git add`、commit 或 push。)*
+将全部 hunk 与伴随适配项按功能组成 3–6 组，一次展示合并后行为、保留的本地能力、兼容性变化与 `编号 | 文件:行范围 | 功能组 | 处理方式` 映射表。已安排独立审查时，先取得审查结论再请用户批准；方案改变后重新确认受影响组。
 
-### 3B.2 冲突块与无冲突伴随文件核对（Logical Groups + Companion Check）
+**完成条件：**全部 hunk 与 Companion Check 项有归属，所需审查已完成，用户批准的方案覆盖全部编辑范围。
 
-在向用户提请决策前，完成以下两项核对：
+### 编辑、依赖恢复与 gate
 
-1. **冲突块盘点**：读取所有 unmerged 文件中的每个冲突 hunk，梳理 `dev` 侧保留的功能意图、`czy-all` 侧引入的新能力或重构，以及两边如何组合（Best of Both Worlds）。
-2. **无冲突伴随文件核对（Companion Check，必做）**：Git 自动合并成功的文件仍可能因跨文件契约变化而断裂。必须检查：
-   - `git diff dev...czy-all -- src/` 中被上游修改函数签名、移动或删除的导出符号，用 `lsp references` 或 `grep` 检查本仓库 `dev` 独有模块与测试（如 `auto-session*`、`subagent-marker*`、`decisions*`、`responses-local-*`）中的所有调用点；
-   - 上游在 handler 中替换辅助函数时，是否顺带删掉了 `dev` 原有的调用入口（如子 agent marker 解析、流式收尾记账、上游响应头转发）；
-   - 流式生成器和延迟回调中新增的上下文读取，是否在创建流时捕获了快照（避免在 `requestContext.run` 外部消费时丢失 `AsyncLocalStorage`）。
+按批准方案解决冲突和伴随调用方；仅按明确路径暂存，确认 `git ls-files --unmerged` 为空且无冲突标记。
 
-### 3B.3 按功能逻辑组向用户汇报并一次性拍板
+依赖统一由根 `bun.lock` 管理，`desktop` 也使用该 lockfile。按原因选择恢复方式：
 
-禁止当冲突块较多时逐块单问刷屏。将全部冲突块及伴随适配项收敛为 **3–6 个功能逻辑组**（例如：会话与子 agent 识别、Responses 流式与续传、依赖与 lockfile、文档与配置、测试与配套调用），一次性向用户展示：
+| 条件 | 处理 |
+|---|---|
+| manifest 与 lockfile 一致，切换分支后 `node_modules` 陈旧 | 在当前 `dev` 的仓库根运行 `bun install --frozen-lockfile` |
+| manifest 合并后与 lockfile 不一致 | 先完成根及全部 workspace manifest 合并，使用项目 Bun 在根运行 `bun install` 重建 `bun.lock`，审查依赖 diff，再运行 `bun install --frozen-lockfile` 复验 |
 
-- 每个逻辑组的**合并后行为**、保留的本地 `dev` 独有能力、以及任何兼容性变化；
-- 一张紧凑的 **Hunk 映射表**（`编号 | 文件:行范围 | 所属逻辑组 | 处理方式`），确保全部冲突块无遗漏；
-- 请用户按逻辑组（或一次性对全部组）拍板。用户对逻辑组给出批准（如“五组全部接受”或 `agreed, go`），即视为授权按映射表编辑对应范围内的全部冲突块与伴随适配文件。
+项目 Bun 版本从 `.github/actions/setup-workspace/action.yml` 读取。记录安装前后的 manifest/lockfile diff；冻结安装不应新增依赖文件改动，不用其他分支的 lockfile 覆盖合并结果，也不为陈旧依赖目录修改源码。
 
-若已安排 sub-agent 独立审查，必须等待所需审查结果返回，纳入逻辑组方案后再取得用户最终决定。审查返回前的同意不作为编辑许可；审查导致方案变化时，更新 Hunk 映射表并重新请用户确认受影响的逻辑组。未安排独立审查时，不额外强制启动。
+运行 `bun run check:all`；修改后重新运行受影响检查及最终 gate，按“推送规则”处理自动修复。临时 HTTP 脚本必须通过 `bun run test:isolated-env <script.ts>` 执行，不连接用户真实数据库。
 
-### 3B.4 落地编辑与项目级全量检查
+**完成条件：**冲突清除，依赖复验通过，gate 通过，暂存内容覆盖全部批准修改；报告检查结果、暂存状态与外部库用例未执行范围。
 
-获得用户对全部逻辑组的批准后：
-1. 编辑解决全部冲突块与伴随适配文件，确认工作区不再残留任何 `<<<<<<<`、`=======`、`>>>>>>>` 标记。
-2. 显式按文件路径暂存本次合并涉及的文件（禁止使用 `git add .` / `git add -A` 盲目暂存无关未跟踪文件），确认 `git ls-files --unmerged` 为空。
-   **跨分支依赖检查**：`node_modules` 不随分支切换。若此前在其他分支安装过依赖，或切换分支后首次检查出现类型、`bun:test`、`@types/bun` 或 type-aware lint 异常，先记录 `package.json`、`bun.lock` 及 desktop 对应文件的当前改动，再在当前 `dev` 运行 `bun install --frozen-lockfile` 和 `bun install --cwd desktop --frozen-lockfile`，按当前分支 lockfile 恢复依赖。安装后核对依赖文件改动未增加，并重新运行原失败命令；问题仍在时按真实源码或依赖问题处理。若冻结安装报告 manifest/lockfile 不一致，核查本次合并的依赖变更，不用其他分支的 lockfile 覆盖当前内容，也不为陈旧依赖目录修改源码。
-3. 运行仓库一键全量门禁检查：
-   ```bash
-   bun run check:all
-   ```
-   若需要运行自定义本地 HTTP 冒烟脚本，必须使用 `bun run test:isolated-env <script.ts>`，严禁连接 `~/.local/share/copilot-api/` 真实数据库。
-4. 若检查发现格式或代码问题，修复后重新跑通受影响检查及最终 `lint:all`，并更新对应文件的暂存状态。
-5. 向用户报告验证结果与当前暂存状态，等待用户下达 `commit` / `push` 指令。
+### 提交集成 merge 并推送
 
-### 3B.5 提交 Merge Commit 并推送 `origin/dev`
+取得 commit/push 授权后，使用宿主允许的提交机制完成当前 merge。提交工具必须保留双亲：第一 parent 为集成前 `dev`，第二 parent 为本次 `czy-all` head；核对双亲及 `git merge-base --is-ancestor <czy-all-head> HEAD`。不以 squash 代替 merge。
 
-取得用户明确的 `commit` / `push` 指令后，核对 `git status --short` 无遗漏未暂存改动与未跟踪临时文件，执行：
+仅提交本次集成内容，按“推送规则”推送 `origin/dev`；查询 `gh pr view <number> --json state,mergedAt,headRefOid,url`。
 
-```bash
-git commit --no-edit
-git push origin dev
-gh pr view <number> --json state,mergedAt,headRefOid,url
-```
+**完成条件：**远端 `dev` 包含已批准的 `czy-all` head，PR 被识别为 `MERGED`；进入步骤 4。
 
-确认 GitHub 已识别 `dev` 包含 `czy-all` head 并将原 PR 自动标记为 `MERGED`。
-
----
-
-## 步骤 4：核对远端 `dev` 的 GitHub Actions CI
-
-无论通过步骤 3A 还是 3B 完成合并，推送后都必须核对远端 `dev` 最新 SHA 对应的 GitHub Actions `CI` workflow 运行直至完成：
+## 步骤 4：按远端目标 SHA 验收全部工作流
 
 ```bash
 git fetch origin dev
 dev_sha=$(git rev-parse origin/dev)
-gh run list --branch dev --commit "$dev_sha" --workflow CI --json databaseId,headSha,status,conclusion,url
+gh run list --commit "$dev_sha" --json databaseId,workflowName,event,headSha,status,conclusion,url
 ```
 
-- 只选择 `headSha === dev_sha` 的 `CI` run。运行尚未创建时等待后重新查询；持续找不到时报告该 SHA 的 CI 尚未验证，不宣称通过。
-- 对已找到的运行等待完成，再读取最终状态：
-  ```bash
-  gh run watch <run-id> --exit-status
-  gh run view <run-id> --json headSha,status,conclusion,url
-  ```
-  确认 `headSha` 对应目标 SHA、`status === "completed"` 且 `conclusion === "success"`。再次刷新 `origin/dev`；若远端 head 已变化，改为核对新 head 对应的 CI。
-- 若 CI 失败，使用 `gh run view <run-id> --log-failed` 读取失败作业日志，在 `dev` 定位并修复，运行项目完整检查；取得用户对修复提交与推送的明确授权后更新远端，再从刷新 SHA 开始核查新提交的 CI。不得向 `czy-all` 写入修复；取消、跳过或仍在运行的结果均按其实际状态报告，外部阻塞须点明原因。
-- 最终报告远端 `dev` SHA、PR 状态、对应 CI 链接与结论，以及本地分支和工作树状态。
+读取目标 SHA 对应的 `.github/workflows/` 定义，按事件、分支、`paths` 和 job 条件列出应触发工作流；不能只筛选 `CI`，也不能用分支过滤遗漏 `tag` 或 `workflow_run` 事件。至少核对 `CI`、`Shared routing state`、`Shared config integration`、`Redis rate-limit integration`；`Shared config integration` 的 `dev` `push` 受路径条件限制，其余是否触发也须按对应事件核对。返回记录须逐项确认 `headSha` 等于目标 SHA，结果分页读取至完整。真实 PG/Redis 用例由对应工作流验收，本地隔离 `check:all` 跳过的外部库用例不能代替它们。
+
+对每项记录 `未触发 / 跳过 / 取消 / 运行中 / 成功 / 失败`、原因和链接。应触发却未创建的运行须再次查询，仍缺失则报告未验证；等待已创建运行使用 `gh run watch <run-id> --exit-status`，读取最终状态与 job 结果，不能把跳过或取消视为通过。
+
+`Deploy to GitHub Pages` 按路径、`workflow_run` 或手动事件触发；`Release`、`Release Desktop`、`Docker Build and Push` 按 tag 事件触发。fork 不发布 Desktop 时，按已确认的部署政策处理 Pages/Release 是否适用，不为合并验收额外创建 tag、启用发布或泄露发布凭证；政策未确定时报告部署待确认，不伪称成功。
+
+失败时读取对应 run 的 `--log-failed`，在 `dev` 修复并重新执行受影响检查与 gate；取得修复提交、推送授权后验收新 SHA。再次刷新远端 head；若已改变，核对新 head 的全部适用工作流。
+
+**完成条件：**当前远端 `dev` SHA 的全部适用 gate 成功，非适用工作流有触发条件或部署政策依据。最终报告 SHA、PR 状态、各工作流结论和链接、本地分支与工作树状态；任何未验证项明确列出。

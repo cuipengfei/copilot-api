@@ -1,8 +1,6 @@
-# Sample Image Prompts
+# 图片 prompt 示例
 
-Adapt these recipes to the user's request without inventing extra story elements or unrequested brands.
-
-## Generate
+## 生成
 
 ### `photorealistic-natural`
 ```text
@@ -74,7 +72,7 @@ Lighting/mood: volumetric daylight beams cutting through high skylight vents
 Constraints: no logos or trademarks; no watermark
 ```
 
-## Edit
+## 编辑
 
 ### `precise-object-edit`
 ```text

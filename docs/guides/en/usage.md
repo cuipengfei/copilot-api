@@ -44,7 +44,7 @@ Image generations and edits appear in token usage events and model, daily, and s
 
 xAI uses the upstream `usage.cost_in_usd_ticks` amount (`10^10` ticks = 1 USD), with no built-in image prices. Cost-only responses still count toward request and cost totals; zero token counts mean no tokens were reported. Responses without valid tokens or a valid cost do not create events.
 
-Verbose logs include image response JSON metadata except `data` and streamed image base64. Edit request logs retain prompts, models, and parameters, replacing image base64 with placeholders; multipart files log only names, MIME types, and sizes.
+Verbose logs include image response JSON metadata except `data` and streamed image base64. JSON edit request logs retain prompts, models, and parameters, replacing image base64 with placeholders. Multipart edit request logs retain only selected text fields (`model`, `prompt`, `size`, `quality`, and `n`), truncated after 8192 characters per field. They omit uploaded file contents and file metadata, including filenames, MIME types, and sizes.
 
 ### Video costs
 
@@ -109,7 +109,7 @@ SQLite automatically adds nullable `request_id`, `first_token_ms`, `duration_ms`
 characters of the incoming User-Agent, independently of plugin/timing activation.
 Missing headers and historical rows have an empty string. Request IDs are generated
 per HTTP request, independently of caller-supplied/reused trace IDs. Token, cost,
-and session accounting stay unchanged; zero-usage requests do not create rows.
+and session accounting stay unchanged. Ordinary inference requests with neither valid token usage nor a valid cost do not create rows; native Alpha Search requests are recorded even with zero tokens and zero cost.
 Usage is saved as soon as it arrives, then timing is completed when the response
 ends. Usage arriving after completion carries the final timing directly. Refresh
 the existing viewer to see completed timing; old rows are not backfilled.

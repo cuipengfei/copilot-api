@@ -1,48 +1,23 @@
-# Responses Route Guide
+# Responses 路由指南
 
-## Overview
+## 执行入口
 
-这里是 OpenAI-compatible `/v1/responses` 路由层：负责请求预处理、agent/vision 推断，以及为下游 SDK 修正 Copilot 原生 Responses stream 的事件细节。
+`handler.ts` 通过 `http-execution.ts` 绑定 HTTP，实际编排在 `src/services/execution/responses/execute.ts`。Native/provider 与本地行为/task title 分别查同目录的 `native.ts` / `provider.ts` / `local-behavior.ts` / `task-title.ts`。
 
-## Where To Look
+`preflight.ts` 不在生产调用链。生产工具变更位于 `execute.ts`，仅改 preflight 不改变生产行为。模型不支持原生 Responses 时先选 Chat/Messages fallback，仅 endpoint plan 为 unsupported 时返回 400；Messages fallback 的协议转换位于 `src/protocols/messages-responses/`。
 
-| Task | Location | Notes |
-|------|----------|-------|
-| Route entry | `route.ts`, `handler.ts` | stream / non-stream 共用 `handleResponses()` |
-| Stream ID sync | `~/services/execution/responses/stream-id-sync.ts` | 修正 added/done 事件 ID 不一致 |
-| Local gateway behavior & stream log | `~/services/execution/responses/local-behavior.ts`, `stream-error.ts` | 本地 reasoning/effort 解析、SSE 进度日志、前置错误响应 |
-| Terminal stream failure guard | `~/services/execution/responses/stream-failure.ts` | 确保流式响应仅发送单次终态，缺少终态或本地异常时补发 `response.failed` |
-| WebSocket continuation state | `~/lib/responses-continuation/`, `~/services/responses-websocket-continuation.ts` | 同连接且同 `sessionAffinity` 下的 `previous_response_id` 增量续传与回退 |
-| Vision / initiator detection | `~/services/execution/responses/utils.ts` | 只看 `payload.input` 与最后一项 role |
-| Payload preflight | `preflight.ts` | Shared mutation: `removeUnsupportedTools` → conditional `removeWebSearchTool` |
-| Input normalization | `~/services/execution/responses/utils.ts` (`normalizeResponsesInputForReplay`) | HTTP 上游 `4xx` 的 `error.message` 包含 `belong` 时剥除 `encrypted_content` 并重试一次；同一明确身份、模型、上游 URL 和认证凭据命中学习缓存时，在首发前应用相同处理 |
-| Compact input collapse | `~/services/execution/responses/utils.ts` (`compactInputByLatestCompaction`) | Path A 仅在 `applyResponsesApiContextManagement()` 启用时裁剪；Path B/C 在翻译前保留 replay 裁剪 |
-| Messages backend fallback | `responses-from-messages.ts` | Anthropic Messages ↔ Responses 双向翻译，含 monotonic `sequence_number` 与 assistant 合并 |
-| Chat completions fallback | `responses-from-chat.ts` | Chat Completions ↔ Responses 双向翻译，含 stream event 序列号 |
+## 流式与 continuation 边界
 
-## Critical Invariants
+- 流输出/失败查 `src/services/execution/responses/stream.ts` 与 `src/services/execution/responses/stream-failure.ts`。单次终态不可重复，错误不可被后续成功覆盖；缺少终态或本地异常为失败，取消与完成分别清理。
+- Copilot 的下游 JSON 经 `src/services/execution/responses/stream-id-sync.ts` 的 `createCopilotResponsesSseMessage()` 同步 ID；`fixStreamIds` 为内部函数。Provider/Codex 不套用该处理。
+- ID 同步只修改 downstream JSON。WebSocket continuation 保留上游原始 `response.completed` ID，供 `previous_response_id` 使用；查 `src/lib/responses-continuation/` 与 `src/services/responses-websocket-continuation.ts`，不能将客户端展示 ID 写入 continuation 状态。
+- 已完成 compaction item 的 ciphertext 不得被后续 completed snapshot 的另一份密文覆盖，保持客户端 checkpoint 连续。
+- Chat fallback 查 `chat-handler.ts`、`messages-handler.ts` 与 `src/routes/messages/api-flows.ts`。`renderChatMessagesStream` 桥接允许普通 stop 及时关闭客户端 SSE，并继续收集上游 usage；直接 Messages→Chat 流仍须等待上游排空。
+- Attached headers 与 premium metadata 分别维护；JSON/SSE 保留过滤后的 quota/rate-limit headers，包装或读取首帧不能丢失附着数据。保留 iterator、计时器与 stream 的 `finally` 清理。
 
-- 流式 Responses 事件在写回 SSE 前，必须经过 `createStreamIdTracker()` + `fixStreamIds()`；这是 `@ai-sdk/openai` 兼容补丁，不可跳过
-- `hasAgentInitiator()` 只检查最后一个 input item；历史里出现过 assistant 不能把当前用户请求误记为 agent
-- `handleResponses()` 同时承担 stream / non-stream 两条路径；不要拆成第二套 handler 逻辑
-- Responses 路由若拿到 attached upstream headers，则 non-stream 用 `jsonWithForwardedHeaders()`，stream 在开始写事件前先过滤并应用可转发 headers；不能只修 body 不修外层响应头
+## 输入与准入
 
-## Project-Specific Rules
-
-- `apply_patch` custom tool 按上游策略保持 custom 形态；不要在 handler 里复制预处理逻辑重新改写它
-- `web_search` tool 是否移除由 `useResponsesApiWebSearch` 配置决定；关闭时才在这里剥离
-- 当模型不支持 `/responses` 时，直接返回 400 `invalid_request_error`；不要把这个失败拖到上游 fetch
-- `stream-id-sync.ts` 会在 `response.output_item.added` 缺少 `item.id` 时补造 `oi_*` ID；后续事件必须复用该映射
-- `responses-from-messages.ts` 的 stream 翻译现在必须输出 monotonic `sequence_number` 和完整的 `response.output_item.added/done` 生命周期；assistant text + tool_use 合并为同一 message（防止 Claude replay 断流）
-- `preflight.ts` 独立管理共享工具 mutation；reasoning 条目原样放行（含 `encrypted_content`），Path A 的 compaction 由 context-management gate 决定，Path B/C 在各自 fallback 前裁剪
-- `prompt_cache_key` 由客户端提供；`normalizeResponsesInputForReplay()` 用于 HTTP belong-4xx 单次重试及已学习身份的首发前处理，保留 reasoning 的 id/type/summary。学习缓存最多 1024 条并按首次插入顺序淘汰，无明确 session 身份时逐次检查；WebSocket 使用原有处理。路径级 `compactInputByLatestCompaction()` 必须在 stream id sync 之前完成
-- `compactInputByLatestCompaction()` 在 messages → responses 路径（`api-flows.ts`）也复用；改语义时两处一并验
-- stream/non-stream 两条路径都要保留上游 quota/rate-limit headers；缺口通常先查 route helper 调用，再查 service 是否附着了 headers
-
-## Anti-Patterns
-
-- 直接透传 Copilot 原始 Responses stream，忘记做 ID 同步
-- 在别的路由里复制 `web_search` 预处理，造成规则分叉
-- 通过扫描整段历史推断 agent/user，而不是看最后一个 input item
-- 把 Responses 路由的流式收尾逻辑外包给调用者，丢掉本地 `finally`
-- 只在 non-stream 分支转发 upstream headers，遗漏 stream 分支的 quota/rate-limit 可观测性
+- Reasoning replay 查 `src/services/copilot/responses-compat.ts`；HTTP belong-4xx 的单次重试与已学习的首发处理按明确身份、模型、上游 URL 和认证 token 隔离，不能跨账户复用。Normalize 保留 reasoning 的 id/type/summary，不能把此策略推广到 WebSocket。
+- Compact/context-management 查 `src/services/execution/responses/utils.ts`，并同步检查 Messages 的调用入口；保留原生路径的启用条件与 fallback 的 replay 处理，不能对所有路径统一裁剪。
+- 压缩输入查 `src/lib/http/zstd-request.ts`：在 JSON 解析前处理 zstd，保留解压大小限制、无效输入错误和客户端取消；不能将压缩 body 当作普通 JSON 转发。
+- 每次上游发送前执行 `src/lib/http/request-context.ts` 的 `prepareUpstreamAttempt()`，保留模型、计费准入与实际目标记录；没有 plugin observer 也不能跳过。

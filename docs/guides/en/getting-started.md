@@ -6,7 +6,7 @@
 
 Copilot API connects multiple model providers to one local address. Point Claude Code, OpenCode, Codex, or another compatible client at the gateway to use your configured models.
 
-Sign in to GitHub Copilot, Codex, or xAI, or configure an API key for a provider such as DeepSeek or DashScope. GitHub Copilot is optional; at least one configured and enabled provider is required.
+Sign in to GitHub Copilot, Codex, or xAI, or configure an API key for a provider such as DeepSeek or DashScope. GitHub Copilot is optional. Model requests require at least one available provider, but Web Console setup mode can start without providers so you can configure them afterward.
 
 ## Prerequisites
 
@@ -30,7 +30,7 @@ For example, configure DashScope without GitHub Copilot:
 bunx --bun @jeffreycao/copilot-api auth login --provider dashscope
 ```
 
-Then start the gateway with Bun or npx below. With the default configuration, a first `start` without an available account or provider also opens provider setup. Before using GitHub Copilot, read the [security notice](../../../NOTICE.md#github-copilot-security-notice).
+Then start the gateway with Bun or npx below. With the default local configuration, a first interactive `start` without an available account or provider opens provider setup. To start without providers and configure them in the Web Console, run `bunx --bun @jeffreycao/copilot-api start --console-setup`, open `/console`, and sign in with `auth.adminApiKey`. This mode requires a non-empty Admin Key and a build that includes the Web Console. Non-interactive startup also selects this mode automatically when the Web Console and an Admin Key are available. Before using GitHub Copilot, read the [security notice](../../../NOTICE.md#github-copilot-security-notice).
 
 <a id="using-with-bun"></a>
 
