@@ -423,6 +423,7 @@ export async function applyCopilotRuntime({
     copilotApiUrl: runtime.copilotApiUrl,
     tokenBasedBilling: runtime.tokenBasedBilling,
     accountType: runtime.accountType,
+    vsCodeVersion: runtime.vsCodeVersion,
   })
   notifyGlobalCopilotTokenPublished({
     previousToken,

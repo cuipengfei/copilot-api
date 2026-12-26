@@ -1,3 +1,5 @@
+import * as zlib from "node:zlib"
+
 import { describe, expect, spyOn, test } from "bun:test"
 import { Hono } from "hono"
 
@@ -117,6 +119,79 @@ describe("zstd request middleware", () => {
     const fromShared = toUint8Array(sharedView)
     expect(fromShared.buffer).toBeInstanceOf(ArrayBuffer)
     expect(Array.from(fromShared)).toEqual([11, 12, 13])
+  })
+
+  test("preserves ArrayBuffer-backed slices and copies only the selected SharedArrayBuffer bytes", () => {
+    const direct = new Uint8Array([10, 20, 30, 40])
+    const slice = direct.subarray(1, 3)
+    const fromSlice = toUint8Array(slice)
+    expect(fromSlice).toBe(slice)
+    expect(fromSlice.buffer).toBe(direct.buffer)
+    expect(fromSlice.byteOffset).toBe(slice.byteOffset)
+    expect(Array.from(fromSlice)).toEqual([20, 30])
+
+    const shared = new Uint8Array(new SharedArrayBuffer(4))
+    shared.set([50, 60, 70, 80])
+    const sharedSlice = shared.subarray(1, 3)
+    const fromSharedSlice = toUint8Array(sharedSlice)
+    expect(fromSharedSlice).not.toBe(sharedSlice)
+    expect(fromSharedSlice.buffer).toBeInstanceOf(ArrayBuffer)
+    expect(Array.from(fromSharedSlice)).toEqual([60, 70])
+    sharedSlice[0] = 99
+    expect(Array.from(fromSharedSlice)).toEqual([60, 70])
+  })
+
+  test("passes the decompressed buffer directly to Request and preserves multibyte UTF-8 JSON", async () => {
+    const app = createApp()
+    const payload = { prompt: "雪山上的猫 🐈 café", model: "image-model" }
+    const body = await Bun.zstdCompress(JSON.stringify(payload))
+    const originalRequest = globalThis.Request
+    const originalDecompress = zlib.zstdDecompress
+    let decompressedBody: Uint8Array | undefined
+    let requestBody: Uint8Array | undefined
+    const decompressSpy = spyOn(zlib, "zstdDecompress").mockImplementation(
+      Object.assign((...args: Parameters<typeof originalDecompress>) => {
+        const [input, options, callback] = args
+        originalDecompress(input, options, (error, result) => {
+          if (!error) decompressedBody = result
+          callback(error, result)
+        })
+      }, originalDecompress),
+    )
+    globalThis.Request = new Proxy(originalRequest, {
+      construct(target, args: Array<unknown>, newTarget) {
+        const init = args[1] as RequestInit | undefined
+        if (
+          init?.headers instanceof Headers
+          && !init.headers.has("content-encoding")
+          && init.body instanceof Uint8Array
+        ) {
+          requestBody = init.body
+        }
+        return Reflect.construct(target, args, newTarget) as Request
+      },
+    })
+    try {
+      const response = await app.request("/echo", {
+        body,
+        headers: {
+          "content-encoding": "zstd",
+          "content-type": "application/json",
+        },
+        method: "POST",
+      })
+      expect(response.status).toBe(200)
+      expect(await response.json()).toEqual({
+        contentEncoding: null,
+        contentLength: null,
+        payload,
+      })
+      expect(decompressedBody).toBeInstanceOf(Uint8Array)
+      expect(requestBody).toBe(decompressedBody)
+    } finally {
+      globalThis.Request = originalRequest
+      decompressSpy.mockRestore()
+    }
   })
 
   test("rejects zstd bodies exceeding configured zstdMaxOutputBytes", async () => {

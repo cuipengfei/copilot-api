@@ -1,12 +1,16 @@
 import { Database } from "bun:sqlite"
 import { afterAll, beforeAll, expect, test } from "bun:test"
+import { createHash } from "node:crypto"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 
 import postgres from "postgres"
 
-import { persistApiKeyQuotaLedger } from "~/lib/auth/api-key-quota-store"
+import {
+  persistApiKeyQuotaLedger,
+  readApiKeyQuotaLedger,
+} from "~/lib/auth/api-key-quota-store"
 import type { SqliteDatabase, SqliteStatement } from "~/lib/storage/sqlite"
 import { initializeTokenUsageDb } from "~/lib/token-usage/db"
 
@@ -77,8 +81,8 @@ afterAll(async () => {
   }
 })
 
-function makeSnapshot(): void {
-  const db = new Database(snapshotPath)
+function makeSnapshot(filename = snapshotPath): void {
+  const db = new Database(filename)
   try {
     // Fixtures use the production SQLite schema and quota ledger.
     const source: SqliteDatabase = {
@@ -115,14 +119,195 @@ function makeSnapshot(): void {
   }
 }
 
-function updateSnapshot(query: string): void {
-  const db = new Database(snapshotPath)
+function updateSnapshot(query: string, filename = snapshotPath): void {
+  const db = new Database(filename)
   try {
     db.exec(query)
   } finally {
     db.close()
   }
 }
+
+function historicalSnapshotDigest(
+  filename: string,
+  includeNanoCosts: boolean,
+): string {
+  const db = new Database(filename, { readonly: true })
+  try {
+    // The 0a50fb63 projection is independent of the importer's column helpers.
+    const columns = [
+      "id",
+      "created_at_ms",
+      "created_at_utc",
+      "trace_id",
+      "session_id",
+      "user_id",
+      "user_agent",
+      "source",
+      "endpoint",
+      "provider_name",
+      "model",
+      "input_tokens",
+      "output_tokens",
+      "cache_read_input_tokens",
+      "cache_creation_input_tokens",
+      "total_tokens",
+      "total_nano_aiu",
+      ...(includeNanoCosts ?
+        [
+          "nano_cost_input",
+          "nano_cost_output",
+          "nano_cost_cache_read",
+          "nano_cost_cache_write",
+        ]
+      : []),
+      "cost_currency",
+      "total_cost_nanos",
+      "cost_source",
+      "api_key_id",
+      "api_key_name",
+      "api_key_cost_nanos",
+      "request_id",
+      "upstream_request_id",
+      "upstream_credential",
+      "root_session_id",
+      "first_token_ms",
+      "duration_ms",
+      "safeguard_duration_ms",
+      "request_outcome",
+    ]
+    const events = db
+      .query<Record<string, string | number | null>, []>(
+        `
+      SELECT ${columns.join(", ")} FROM token_usage_events ORDER BY id
+    `,
+      )
+      .all()
+    const digest = createHash("sha256")
+    for (const event of events)
+      digest.update(JSON.stringify(event)).update("\n")
+    const sequence =
+      db
+        .query<{ seq: number }, []>(
+          "SELECT seq FROM sqlite_sequence WHERE name = 'token_usage_events'",
+        )
+        .get()?.seq ?? 0
+    const nextId = Math.max(Number(events.at(-1)?.id ?? 0), sequence) + 1
+    digest.update(`sequence:${nextId}\n`)
+    const source: SqliteDatabase = {
+      exec: (query) => {
+        db.exec(query)
+      },
+      prepare: <Row>(query: string): SqliteStatement<Row> =>
+        db.prepare<Row, Array<string | number | null>>(query),
+    }
+    const buckets = readApiKeyQuotaLedger(source)
+      .snapshot()
+      .sort(
+        (a, b) =>
+          a.api_key_id.localeCompare(b.api_key_id, "en")
+          || a.period.localeCompare(b.period, "en")
+          || a.period_start_ms - b.period_start_ms,
+      )
+    for (const bucket of buckets)
+      digest.update(JSON.stringify(bucket)).update("\n")
+    const jobs = db
+      .query<Record<string, string | number | null>, []>(
+        `
+      SELECT provider_name, request_id, api_key_id, api_key_name, upstream_credential,
+        oauth_account_id, model, trace_id, root_session_id, session_id, settled, next_poll_at_ms
+      FROM api_key_video_jobs ORDER BY provider_name, request_id
+    `,
+      )
+      .all()
+    for (const job of jobs) digest.update(JSON.stringify(job)).update("\n")
+    return digest.digest("hex")
+  } finally {
+    db.close()
+  }
+}
+
+function previouslyImportedUsageSql(snapshot: string): postgres.Sql {
+  const tx = (strings: TemplateStringsArray) => {
+    const query = strings.join("").replace(/\s+/g, " ").trim()
+    if (query.startsWith("SELECT pg_advisory_xact_lock")) {
+      return Promise.resolve([])
+    }
+    if (query.startsWith("SELECT version, usage_snapshot")) {
+      return Promise.resolve([{ version: 4, usage_snapshot: snapshot }])
+    }
+    throw new Error(
+      `Unexpected PostgreSQL query on an imported snapshot: ${query}`,
+    )
+  }
+  return {
+    begin: (task: (transaction: postgres.TransactionSql) => Promise<unknown>) =>
+      task(tx as unknown as postgres.TransactionSql),
+  } as unknown as postgres.Sql
+}
+
+test("recognizes a nonempty 0a50fb63 snapshot and rejects changed legacy data", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "copilot-legacy-digest-"))
+  const filename = path.join(directory, "usage.sqlite")
+  try {
+    makeSnapshot(filename)
+    updateSnapshot("UPDATE api_key_video_jobs SET settled = 0", filename)
+    const target = previouslyImportedUsageSql(
+      historicalSnapshotDigest(filename, false),
+    )
+    expect(await importSqliteUsageSnapshot(target, filename)).toBe(
+      "This SQLite snapshot was already imported; no rows changed.",
+    )
+    updateSnapshot(
+      "UPDATE token_usage_events SET output_tokens = 4 WHERE id = 2",
+      filename,
+    )
+    await expect(importSqliteUsageSnapshot(target, filename)).rejects.toThrow(
+      "different SQLite snapshot",
+    )
+  } finally {
+    await removeTestDirectory(directory)
+  }
+})
+
+test("rejects changes to legacy or nano-cost fields after a full-digest import", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "copilot-full-digest-"))
+  const filename = path.join(directory, "usage.sqlite")
+  try {
+    makeSnapshot(filename)
+    updateSnapshot("UPDATE api_key_video_jobs SET settled = 0", filename)
+    const target = previouslyImportedUsageSql(
+      historicalSnapshotDigest(filename, true),
+    )
+    expect(await importSqliteUsageSnapshot(target, filename)).toBe(
+      "This SQLite snapshot was already imported; no rows changed.",
+    )
+    for (const [column, value] of [
+      ["output_tokens", 3],
+      ["nano_cost_input", 100],
+      ["nano_cost_output", 200],
+      ["nano_cost_cache_read", 300],
+      ["nano_cost_cache_write", 400],
+    ] as const) {
+      updateSnapshot(
+        `UPDATE token_usage_events SET ${column} = ${value + 1} WHERE id = 2`,
+        filename,
+      )
+      await expect(importSqliteUsageSnapshot(target, filename)).rejects.toThrow(
+        "different SQLite snapshot",
+      )
+      updateSnapshot(
+        `UPDATE token_usage_events SET ${column} = ${value} WHERE id = 2`,
+        filename,
+      )
+      expect(await importSqliteUsageSnapshot(target, filename)).toBe(
+        "This SQLite snapshot was already imported; no rows changed.",
+      )
+    }
+  } finally {
+    await removeTestDirectory(directory)
+  }
+})
 
 test.skipIf(!maintenanceUrl)(
   "migrates and imports SQLite atomically with quota reconciliation and safe reruns",

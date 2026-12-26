@@ -27,6 +27,7 @@ import * as copilotToken from "@copilot-api/runtime/auth/github/get-copilot-toke
 import * as copilotUsage from "@copilot-api/runtime/auth/github/get-copilot-usage"
 import { requestContext } from "~/lib/http/request-context"
 import { closeUsageStore } from "~/lib/token-usage/runtime"
+import { createCopilotAgentHostHeaders } from "~/services/copilot/agent-host"
 import * as modelsCache from "~/services/copilot/models-cache"
 import * as copilotModels from "~/services/copilot/get-models"
 import {
@@ -446,6 +447,37 @@ test("a client abort during in-flight account init rejects only that caller", as
     Object.assign(state, snapshot)
     invalidateConfigCache()
     await closeUsageStore()
+  }
+})
+
+test("publishes the new VS Code version to global state and agent-host headers", async () => {
+  spyOn(tokenAuth, "notifyGlobalCopilotTokenPublished").mockImplementation(
+    () => {},
+  )
+  spyOn(tokenAuth, "startCopilotRefreshLoop").mockImplementation(() => {})
+  spyOn(modelsCache, "cacheModels").mockResolvedValue(undefined)
+  const snapshot = { ...state }
+  try {
+    state.vsCodeVersion = "1.140.0"
+    const runtime: State = {
+      ...state,
+      githubToken: "token-1",
+      githubTokenSource: "file",
+      copilotToken: "copilot-token-1",
+      userName: "user-1",
+      vsCodeVersion: "1.155.0",
+    }
+    await applyCopilotRuntime({
+      runtime,
+      refreshIn: undefined,
+      models: { data: [], object: "list" },
+    })
+    expect(state.vsCodeVersion).toBe("1.155.0")
+    const headers = await createCopilotAgentHostHeaders(state)
+    expect(headers["editor-version"]).toBe("vscode/1.155.0")
+  } finally {
+    for (const key of Object.keys(state)) Reflect.deleteProperty(state, key)
+    Object.assign(state, snapshot)
   }
 })
 

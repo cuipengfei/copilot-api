@@ -275,6 +275,7 @@ export const buildEnhancedPayload = (
         }),
       },
       output_config: {
+        ...payload.output_config,
         effort:
           payload.output_config?.effort
           ?? getAnthropicEffortForModel(payload.model),

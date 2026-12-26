@@ -1,4 +1,5 @@
 import { workerData } from "node:worker_threads"
+import consola from "consola"
 
 import {
   initializeApiKeyQuotaTables,
@@ -161,20 +162,57 @@ export function initializeTokenUsageDb(db: SqliteDatabase): void {
   ensureColumn(db, "safeguard_duration_ms", "REAL")
   ensureColumn(db, "request_outcome", "TEXT")
   // NULL provider names must still deduplicate Copilot usage by request ID.
-  const upstreamRequestIndex = db
-    .prepare(
-      "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_token_usage_events_upstream_request'",
-    )
-    .get()
+  const upstreamRequestIndex = db.prepare(
+    "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_token_usage_events_upstream_request'",
+  )
+  let upstreamRequestIndexSql = upstreamRequestIndex.get()?.sql
   if (
-    typeof upstreamRequestIndex?.sql !== "string"
-    || !upstreamRequestIndex.sql.includes("COALESCE")
+    typeof upstreamRequestIndexSql !== "string"
+    || !upstreamRequestIndexSql.includes("COALESCE")
   ) {
-    db.exec("DROP INDEX IF EXISTS idx_token_usage_events_upstream_request")
-    db.exec(`
-      CREATE UNIQUE INDEX idx_token_usage_events_upstream_request
-      ON token_usage_events(source, COALESCE(provider_name, ''), endpoint, upstream_request_id)
-    `)
+    db.exec("BEGIN IMMEDIATE")
+    try {
+      upstreamRequestIndexSql = upstreamRequestIndex.get()?.sql
+      if (
+        typeof upstreamRequestIndexSql !== "string"
+        || !upstreamRequestIndexSql.includes("COALESCE")
+      ) {
+        // Preserve historical accounting; only the oldest row retains deduplication.
+        const result = db
+          .prepare(
+            `
+            UPDATE token_usage_events
+            SET upstream_request_id = NULL
+            WHERE upstream_request_id IS NOT NULL
+              AND id NOT IN (
+                SELECT MIN(id)
+                FROM token_usage_events
+                WHERE upstream_request_id IS NOT NULL
+                GROUP BY source, COALESCE(provider_name, ''), endpoint, upstream_request_id
+              )
+          `,
+          )
+          .run()
+        if (result.changes > 0) {
+          consola.warn(
+            "Cleared duplicate upstream request IDs during token usage index migration",
+            {
+              index: "idx_token_usage_events_upstream_request",
+              changes: result.changes,
+            },
+          )
+        }
+        db.exec("DROP INDEX IF EXISTS idx_token_usage_events_upstream_request")
+        db.exec(`
+          CREATE UNIQUE INDEX idx_token_usage_events_upstream_request
+          ON token_usage_events(source, COALESCE(provider_name, ''), endpoint, upstream_request_id)
+        `)
+      }
+      db.exec("COMMIT")
+    } catch (error) {
+      db.exec("ROLLBACK")
+      throw error
+    }
   }
   initializeVideoUsageJobs(db)
   db.exec(`

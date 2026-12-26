@@ -19,14 +19,17 @@ import {
   getApiKeyRateLimitUsage,
   isRateLimitedRequest,
   resetApiKeyRateLimits,
+  setSharedRateLimitStore,
 } from "~/lib/auth/api-key-rate-limit"
 import { reloadServerConfig } from "~/services/config-reload"
 import { invalidateConfigCache } from "@copilot-api/runtime/config/config-store"
 import { forwardError, HTTPError } from "~/lib/http/error"
 import { requestContext } from "~/lib/http/request-context"
+import { requestEventsMiddleware } from "~/lib/http/request-events"
 import { traceIdMiddleware } from "~/lib/http/trace"
 import { PATHS } from "@copilot-api/runtime/storage/paths"
 import { recordTokenUsageEvent } from "~/lib/token-usage"
+import { observeImagesResponse } from "~/lib/token-usage/images"
 import { closeUsageStore } from "~/lib/token-usage/store"
 import type { GatewayApiKeyConfig } from "@copilot-api/core/types/api-key"
 import { createServer } from "~/server"
@@ -577,6 +580,224 @@ describe("apiKeyPolicyMiddleware rate limiting", () => {
     expect(errRes.status).toBe(500)
     expect((await getApiKeyRateLimitUsage(key)).activeRequests).toBe(0)
   })
+
+  function createImagesTestApp(key: GatewayApiKeyConfig) {
+    const streams: Array<{
+      writer: WritableStreamDefaultWriter<Uint8Array>
+      closed: Promise<unknown>
+    }> = []
+    const app = new Hono()
+    app.onError((error, c) => forwardError(c, error))
+    app.use("*", traceIdMiddleware)
+    app.use("*", async (_c, next) => {
+      requestContext.getStore()!.apiKey = key
+      await next()
+    })
+    app.use("*", apiKeyPolicyMiddleware)
+    app.use("*", requestEventsMiddleware(undefined, 4141))
+    app.post("/v1/images/generations", () => {
+      const stream = new TransformStream<Uint8Array, Uint8Array>()
+      const writer = stream.writable.getWriter()
+      streams.push({
+        writer,
+        closed: writer.closed.then(
+          () => "closed",
+          (reason: unknown) => reason,
+        ),
+      })
+      return observeImagesResponse(
+        new Response(stream.readable, {
+          headers: { "content-type": "application/json" },
+        }),
+        {
+          model: "image-model",
+          operation: "generations",
+          providerConfig: {
+            name: "fixture",
+            type: "openai-compatible",
+            baseUrl: "https://images.test/v1",
+            apiKey: "fixture",
+            authType: "authorization",
+          },
+          onMetadata: () => {},
+        },
+      )
+    })
+    return { app, streams }
+  }
+
+  test.each(["complete", "cancel"])(
+    "holds wrapped image JSON concurrency until %s",
+    async (outcome) => {
+      const key: GatewayApiKeyConfig = {
+        id: "image-stream-key",
+        key: "sk-image-stream",
+        rateLimit: { maxConcurrency: 1 },
+      }
+      const { app, streams } = createImagesTestApp(key)
+      const encoder = new TextEncoder()
+      try {
+        const response = await app.request("/v1/images/generations", {
+          method: "POST",
+        })
+        expect(response.status).toBe(200)
+        const reader = response.body!.getReader()
+        const firstWrite = streams[0].writer.write(encoder.encode('{"data":['))
+        expect((await reader.read()).done).toBe(false)
+        await firstWrite
+        expect((await getApiKeyRateLimitUsage(key)).activeRequests).toBe(1)
+
+        const blocked = await app.request("/v1/images/generations", {
+          method: "POST",
+        })
+        expect(blocked.status).toBe(429)
+        expect(await blocked.json()).toMatchObject({
+          error: { code: "api_key_concurrency_exceeded" },
+        })
+
+        if (outcome === "complete") {
+          const lastWrite = streams[0].writer.write(encoder.encode("]}"))
+          expect((await reader.read()).done).toBe(false)
+          await lastWrite
+          const closing = streams[0].writer.close()
+          expect((await reader.read()).done).toBe(true)
+          await closing
+          expect(await streams[0].closed).toBe("closed")
+        } else {
+          const reason = new Error("client cancelled image response")
+          await reader.cancel(reason)
+          expect(await streams[0].closed).toBe(reason)
+        }
+        reader.releaseLock()
+        expect((await getApiKeyRateLimitUsage(key)).activeRequests).toBe(0)
+
+        const admitted = await app.request("/v1/images/generations", {
+          method: "POST",
+        })
+        expect(admitted.status).toBe(200)
+        await admitted.body!.cancel()
+        expect((await getApiKeyRateLimitUsage(key)).activeRequests).toBe(0)
+      } finally {
+        await Promise.allSettled(streams.map(({ writer }) => writer.abort()))
+      }
+    },
+  )
+
+  test("cancels a wrapped image JSON stream when its shared lease is lost", async () => {
+    const key: GatewayApiKeyConfig = {
+      id: "image-lost-key",
+      key: "sk-image-lost",
+      rateLimit: { maxConcurrency: 1 },
+    }
+    const lost = new AbortController()
+    const limiter = new ApiKeyRateLimiter()
+    setSharedRateLimitStore({
+      inspect: (k) => limiter.inspect(k),
+      acquire(k) {
+        const decision = limiter.acquire(k)
+        if (!decision?.allowed) return decision
+        return { ...decision, lease: { ...decision.lease, lost: lost.signal } }
+      },
+    })
+    const { app, streams } = createImagesTestApp(key)
+    try {
+      const response = await app.request("/v1/images/generations", {
+        method: "POST",
+      })
+      expect(response.status).toBe(200)
+      const reader = response.body!.getReader()
+      const firstWrite = streams[0].writer.write(
+        new TextEncoder().encode('{"data":['),
+      )
+      expect((await reader.read()).done).toBe(false)
+      await firstWrite
+      expect(limiter.inspect(key).activeRequests).toBe(1)
+
+      const pendingRead = reader.read()
+      const reason = new Error("shared image lease lost")
+      lost.abort(reason)
+      await expect(pendingRead).resolves.toMatchObject({ done: true })
+      expect(await streams[0].closed).toBe(reason)
+      expect(limiter.inspect(key).activeRequests).toBe(0)
+      reader.releaseLock()
+    } finally {
+      setSharedRateLimitStore(undefined)
+      await Promise.allSettled(streams.map(({ writer }) => writer.abort()))
+    }
+  }, 2_000)
+
+  test.each([502, 200] as const)(
+    "releases image concurrency after handler buffers an observed response at status %s",
+    async (status) => {
+      const key: GatewayApiKeyConfig = {
+        id: "image-buffered-key",
+        key: "sk-image-buffered",
+        rateLimit: { maxConcurrency: 1 },
+      }
+      const { app } = createImagesTestApp(key)
+      const payload =
+        status === 502 ?
+          { error: { message: "image download failed" } }
+        : { data: [] }
+      app.post("/v1/images/edits", async (c) => {
+        const observed = observeImagesResponse(
+          new Response(JSON.stringify({ data: [] }), {
+            headers: { "content-type": "application/json" },
+          }),
+          {
+            model: "image-model",
+            operation: "edits",
+            providerConfig: {
+              name: "fixture",
+              type: "openai-compatible",
+              baseUrl: "https://images.test/v1",
+              apiKey: "fixture",
+              authType: "authorization",
+            },
+            onMetadata: () => {},
+          },
+        )
+        await observed.json()
+        return c.json(payload, status)
+      })
+      const first = await app.request("/v1/images/edits", { method: "POST" })
+      expect(first.status).toBe(status)
+      // Leave the rebuilt body unread: the observed upstream body is already finished.
+      expect((await getApiKeyRateLimitUsage(key)).activeRequests).toBe(0)
+      const second = await app.request("/v1/images/edits", { method: "POST" })
+      expect(second.status).toBe(status)
+      expect((await getApiKeyRateLimitUsage(key)).activeRequests).toBe(0)
+      expect(await first.json()).toEqual(payload)
+      expect(await second.json()).toEqual(payload)
+    },
+  )
+
+  test.each([200, 400, 503] as const)(
+    "releases an unobserved image JSON response immediately at status %s",
+    async (status) => {
+      const key: GatewayApiKeyConfig = {
+        id: "image-json-key",
+        key: "sk-image-json",
+        rateLimit: { maxConcurrency: 1 },
+      }
+      const { app } = createImagesTestApp(key)
+      app.post("/v1/images/edits", (c) =>
+        c.json({ error: { message: "plain JSON response" } }, status),
+      )
+      const first = await app.request("/v1/images/edits", { method: "POST" })
+      expect(first.status).toBe(status)
+      // Leave the first body unread: ordinary JSON must not hold the slot.
+      expect((await getApiKeyRateLimitUsage(key)).activeRequests).toBe(0)
+      const second = await app.request("/v1/images/edits", { method: "POST" })
+      expect(second.status).toBe(status)
+      expect(await first.json()).toEqual({
+        error: { message: "plain JSON response" },
+      })
+      expect(await second.json()).toEqual({
+        error: { message: "plain JSON response" },
+      })
+    },
+  )
 
   test("rolls back RPM and concurrency if spending quota rejects the request", async () => {
     const key: GatewayApiKeyConfig = {

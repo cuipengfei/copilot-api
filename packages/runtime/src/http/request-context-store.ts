@@ -22,6 +22,7 @@ export interface RequestContext {
   copilotRuntime?: State
   upstreamQuotaTarget?: UpstreamQuotaTarget
   rateLimitLease?: SharedApiKeyRateLimitLease
+  deferRateLimitRelease?: boolean
   traceId: string
   startTime: number
   port?: number

@@ -27,7 +27,8 @@ import {
 } from "~/lib/http/request-events"
 import { writeSSEIfConnected } from "~/lib/http/sse"
 import { state } from "@copilot-api/runtime/state"
-import { openSqliteDatabase } from "~/lib/storage/sqlite"
+import { openSqliteDatabase, type SqliteDatabase } from "~/lib/storage/sqlite"
+import { initializeTokenUsageDb } from "~/lib/token-usage/db"
 import {
   closeUsageStore,
   getTokenUsageDailySummary,
@@ -45,7 +46,7 @@ const previousDb = process.env.COPILOT_API_SQLITE_DB_PATH
 let now = 100
 let clock: ReturnType<typeof spyOn<typeof performance, "now">>
 let directory: string | undefined
-const plugins: GatewayPlugins[] = []
+const plugins: Array<GatewayPlugins> = []
 
 async function removeTestDirectory(path: string): Promise<void> {
   let lastError: unknown
@@ -147,6 +148,57 @@ function completed(
     },
     () => usage(output, model),
   )
+}
+
+function createLegacyUpstreamRequestSchema(db: SqliteDatabase) {
+  db.exec(`
+    CREATE TABLE token_usage_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      created_at_ms INTEGER NOT NULL,
+      created_at_utc TEXT NOT NULL,
+      trace_id TEXT NOT NULL,
+      session_id TEXT NOT NULL DEFAULT '',
+      source TEXT NOT NULL,
+      endpoint TEXT NOT NULL,
+      provider_name TEXT,
+      model TEXT NOT NULL,
+      input_tokens INTEGER NOT NULL DEFAULT 0,
+      output_tokens INTEGER NOT NULL DEFAULT 0,
+      cache_read_input_tokens INTEGER NOT NULL DEFAULT 0,
+      cache_creation_input_tokens INTEGER NOT NULL DEFAULT 0,
+      total_tokens INTEGER NOT NULL DEFAULT 0,
+      total_cost_nanos INTEGER,
+      api_key_cost_nanos INTEGER,
+      request_id TEXT,
+      upstream_request_id TEXT
+    );
+    CREATE UNIQUE INDEX idx_token_usage_events_upstream_request
+    ON token_usage_events(source, provider_name, endpoint, upstream_request_id)
+  `)
+  const insert = db.prepare(`
+    INSERT INTO token_usage_events (
+      created_at_ms, created_at_utc, trace_id, source, endpoint, model,
+      request_id, upstream_request_id, output_tokens, total_tokens,
+      total_cost_nanos, api_key_cost_nanos
+    ) VALUES (?, ?, 'legacy-trace', 'copilot', 'responses', 'legacy-model', ?, ?, ?, ?, ?, ?)
+  `)
+  for (const [index, upstreamId] of [
+    "dup-req-1",
+    "dup-req-1",
+    "other-req-1",
+  ].entries()) {
+    const output = (index + 1) * 10
+    insert.run(
+      Date.now(),
+      new Date().toISOString(),
+      `historical-${index + 1}`,
+      upstreamId,
+      output,
+      output + 5,
+      output * 10,
+      output * 7,
+    )
+  }
 }
 
 describe("stored User-Agent", () => {
@@ -771,6 +823,141 @@ describe("persisted request timing", () => {
       expect(await (await server.request(path, { method })).json()).toEqual({
         timed: false,
       })
+    }
+  })
+
+  test("migrates duplicate NULL-provider upstream IDs without losing historical accounting", async () => {
+    const db = await openSqliteDatabase(":memory:")
+    try {
+      createLegacyUpstreamRequestSchema(db)
+      const history = db
+        .prepare("SELECT * FROM token_usage_events ORDER BY id")
+        .all()
+      expect(() => initializeTokenUsageDb(db)).not.toThrow()
+      expect(
+        db
+          .prepare(
+            "SELECT sql FROM sqlite_master WHERE name = 'idx_token_usage_events_upstream_request'",
+          )
+          .get()?.sql,
+      ).toContain("COALESCE")
+      const rows = db
+        .prepare("SELECT * FROM token_usage_events ORDER BY id")
+        .all()
+      expect(rows).toHaveLength(3)
+      for (const [index, row] of rows.entries()) {
+        expect(row).toMatchObject({
+          ...history[index],
+          upstream_request_id:
+            index === 1 ? null : history[index].upstream_request_id,
+        })
+      }
+      expect(rows.map((row) => row.upstream_request_id)).toEqual([
+        "dup-req-1",
+        null,
+        "other-req-1",
+      ])
+      const duplicate = db
+        .prepare(
+          `
+        INSERT INTO token_usage_events (
+          created_at_ms, created_at_utc, trace_id, source, endpoint, model,
+          upstream_request_id, output_tokens, total_tokens, total_cost_nanos,
+          api_key_cost_nanos
+        ) VALUES (?, ?, 'future-trace', 'copilot', 'responses', 'legacy-model',
+          'dup-req-1', 999, 999, 999, 999)
+        ON CONFLICT DO NOTHING
+      `,
+        )
+        .run(Date.now(), new Date().toISOString())
+      expect(Number(duplicate.changes)).toBe(0)
+      expect(
+        db
+          .prepare(
+            `
+          SELECT COUNT(*) AS count, SUM(output_tokens) AS output,
+            SUM(total_tokens) AS tokens, SUM(total_cost_nanos) AS cost,
+            SUM(api_key_cost_nanos) AS quota
+          FROM token_usage_events
+        `,
+          )
+          .get(),
+      ).toEqual({ count: 3, output: 60, tokens: 75, cost: 600, quota: 420 })
+      initializeTokenUsageDb(db)
+      expect(
+        db
+          .prepare(
+            "SELECT upstream_request_id FROM token_usage_events ORDER BY id",
+          )
+          .all(),
+      ).toEqual(
+        rows.map((row) => ({ upstream_request_id: row.upstream_request_id })),
+      )
+    } finally {
+      db.close?.()
+    }
+  })
+
+  test("rolls back upstream index replacement and duplicate edits when migration fails", async () => {
+    const db = await openSqliteDatabase(":memory:")
+    try {
+      createLegacyUpstreamRequestSchema(db)
+      const previousIndex = db
+        .prepare(
+          "SELECT sql FROM sqlite_master WHERE name = 'idx_token_usage_events_upstream_request'",
+        )
+        .get()?.sql
+      const history = db
+        .prepare("SELECT * FROM token_usage_events ORDER BY id")
+        .all()
+      const failure = new Error("Injected upstream index creation failure")
+      const failingDb: SqliteDatabase = {
+        exec: (sql) => {
+          if (
+            sql.includes(
+              "CREATE UNIQUE INDEX idx_token_usage_events_upstream_request",
+            )
+          ) {
+            throw failure
+          }
+          db.exec(sql)
+        },
+        prepare: <Row>(sql: string) => db.prepare<Row>(sql),
+      }
+      expect(() => initializeTokenUsageDb(failingDb)).toThrow(failure)
+      expect(
+        db
+          .prepare(
+            "SELECT sql FROM sqlite_master WHERE name = 'idx_token_usage_events_upstream_request'",
+          )
+          .get()?.sql,
+      ).toBe(previousIndex)
+      expect(previousIndex).not.toContain("COALESCE")
+      const rows = db
+        .prepare("SELECT * FROM token_usage_events ORDER BY id")
+        .all()
+      expect(rows).toHaveLength(3)
+      for (const [index, row] of rows.entries())
+        expect(row).toMatchObject(history[index])
+      expect(rows.map((row) => row.upstream_request_id)).toEqual([
+        "dup-req-1",
+        "dup-req-1",
+        "other-req-1",
+      ])
+      initializeTokenUsageDb(db)
+      expect(
+        db
+          .prepare(
+            "SELECT upstream_request_id FROM token_usage_events ORDER BY id",
+          )
+          .all(),
+      ).toEqual([
+        { upstream_request_id: "dup-req-1" },
+        { upstream_request_id: null },
+        { upstream_request_id: "other-req-1" },
+      ])
+    } finally {
+      db.close?.()
     }
   })
 

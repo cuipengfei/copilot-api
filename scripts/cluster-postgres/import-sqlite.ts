@@ -49,6 +49,19 @@ const eventColumns = [
   "safeguard_duration_ms",
   "request_outcome",
 ] as const
+export const legacyEventColumns = eventColumns.filter(
+  (column) => !nanoCostEventColumns.some((optional) => optional === column),
+)
+
+export function pickLegacyEventRow(
+  row: Readonly<Record<string, string | number | null>>,
+): Record<string, string | number | null> {
+  const legacyRow: Record<string, string | number | null> = {}
+  for (const column of legacyEventColumns) {
+    legacyRow[column] = row[column]
+  }
+  return legacyRow
+}
 const otherIntegerEventColumns = [
   "created_at_ms",
   "cache_read_input_tokens",
@@ -168,6 +181,7 @@ async function importSnapshot(
   }
 
   const digest = createHash("sha256")
+  const legacyDigest = createHash("sha256")
   const eventPage = db.query<EventRow, [number]>(`
     SELECT ${eventColumns
       .map((column) =>
@@ -206,6 +220,7 @@ async function importSnapshot(
         nanoCosts[column] += safeInteger(row[column] ?? 0)
       }
       digest.update(JSON.stringify(row)).update("\n")
+      legacyDigest.update(JSON.stringify(pickLegacyEventRow(row))).update("\n")
     }
     if (!existingSnapshot) {
       await tx`INSERT INTO copilot_usage.token_usage_events ${tx(rows, ...eventColumns)}`
@@ -222,7 +237,9 @@ async function importSnapshot(
       )
       .get()?.seq ?? 0
   const nextId = safeInteger(Math.max(lastId, sequence)) + 1n
-  digest.update(`sequence:${nextId}\n`)
+  const sequenceLine = `sequence:${nextId}\n`
+  digest.update(sequenceLine)
+  legacyDigest.update(sequenceLine)
   const quotaBuckets = readApiKeyQuotaLedger({
     prepare: <Row>(sql: string): SqliteStatement<Row> =>
       db.prepare<Row, Array<string | number | null>>(sql),
@@ -241,7 +258,9 @@ async function importSnapshot(
   for (const bucket of quotaBuckets) {
     safeInteger(bucket.period_start_ms)
     quotaNanos += safeInteger(bucket.used_cost_nanos)
-    digest.update(JSON.stringify(bucket)).update("\n")
+    const serializedBucket = JSON.stringify(bucket)
+    digest.update(serializedBucket).update("\n")
+    legacyDigest.update(serializedBucket).update("\n")
   }
   if (!existingSnapshot) {
     for (let i = 0; i < quotaBuckets.length; i += BATCH_SIZE) {
@@ -265,7 +284,9 @@ async function importSnapshot(
   for (const job of videoJobs.iterate()) {
     safeInteger(job.settled)
     if (job.next_poll_at_ms !== null) safeInteger(job.next_poll_at_ms)
-    digest.update(JSON.stringify(job)).update("\n")
+    const serializedJob = JSON.stringify(job)
+    digest.update(serializedJob).update("\n")
+    legacyDigest.update(serializedJob).update("\n")
     page.push(job)
     videoJobCount += 1
     if (page.length === BATCH_SIZE) {
@@ -280,8 +301,12 @@ async function importSnapshot(
   }
 
   const snapshotId = digest.digest("hex")
+  const legacySnapshotId = legacyDigest.digest("hex")
   if (existingSnapshot) {
-    if (snapshotId !== existingSnapshot) {
+    if (
+      snapshotId !== existingSnapshot
+      && legacySnapshotId !== existingSnapshot
+    ) {
       throw new PostgresCliError(
         "A different SQLite snapshot has already been imported. Import requires a new target database.",
       )

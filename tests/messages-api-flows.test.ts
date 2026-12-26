@@ -9,6 +9,7 @@ import { requestContext, type RequestTiming } from "~/lib/http/request-context"
 import type {
   AnthropicMessagesPayload,
   AnthropicResponse,
+  AnthropicStreamEventData,
 } from "~/lib/types/anthropic"
 import type { Model } from "@copilot-api/core/types/models"
 import type {
@@ -839,6 +840,387 @@ test("messages Chat Completions flow ends without an error event on normal compl
   expect(eventTypes).toContain("message_delta")
   expect(eventTypes).toContain("message_stop")
   expect(eventTypes).not.toContain("error")
+})
+
+test.each(["post-finish error", "drain interruption"] as const)(
+  "messages Chat Completions stream does not report success after %s",
+  async (ending) => {
+    messagesApiFlowDependencies.createChatCompletions = () =>
+      Promise.resolve(
+        (async function* (): AsyncGenerator<{ data: string }> {
+          await Promise.resolve()
+          yield {
+            data: JSON.stringify({
+              id: "chatcmpl-post-finish-failure",
+              object: "chat.completion.chunk",
+              created: 0,
+              model: "gpt-test",
+              choices: [
+                {
+                  index: 0,
+                  delta: { content: "hello" },
+                  finish_reason: "stop",
+                  logprobs: null,
+                },
+              ],
+              usage: {
+                prompt_tokens: 3,
+                completion_tokens: 1,
+                total_tokens: 4,
+              },
+            }),
+          }
+          if (ending === "drain interruption") {
+            throw new Error("upstream connection reset during usage drain")
+          }
+          yield {
+            data: JSON.stringify({
+              error: {
+                type: "server_error",
+                code: "generation_failed",
+                message: "post-finish generation failed",
+              },
+            }),
+          }
+        })(),
+      )
+
+    const app = new Hono()
+    app.post("/v1/messages", (c) =>
+      handleWithChatCompletions(
+        c,
+        {
+          model: "gpt-test",
+          max_tokens: 128,
+          stream: true,
+          messages: [{ role: "user", content: "hello" }],
+        },
+        { logger, requestId: "request-post-finish-failure" },
+      ),
+    )
+
+    const response = await app.request("/v1/messages", { method: "POST" })
+    expect(response.status).toBe(200)
+    const events = parseSseEvents(await response.text())
+    expect(events.map((event) => event.event)).not.toContain("message_stop")
+    expect(events.filter((event) => event.event === "error")).toHaveLength(1)
+    expect(events.at(-1)?.event).toBe("error")
+    if (ending === "post-finish error") {
+      expect(JSON.parse(events.at(-1)?.data ?? "{}")).toMatchObject({
+        type: "error",
+        error: {
+          code: "generation_failed",
+          message: "post-finish generation failed",
+        },
+      })
+    }
+  },
+)
+
+test("messages Chat Completions stream includes late Copilot usage before message_stop", async () => {
+  const copilotUsage = { total_nano_aiu: 1_500_000 }
+  messagesApiFlowDependencies.createChatCompletions = () =>
+    Promise.resolve(
+      createChatCompletionsStream([
+        {
+          id: "chatcmpl-late-cost",
+          object: "chat.completion.chunk",
+          created: 0,
+          model: "gpt-test",
+          choices: [
+            {
+              index: 0,
+              delta: { content: "hello" },
+              finish_reason: "stop",
+              logprobs: null,
+            },
+          ],
+          usage: {
+            prompt_tokens: 3,
+            completion_tokens: 1,
+            total_tokens: 4,
+          },
+        },
+        {
+          id: "chatcmpl-late-cost",
+          object: "chat.completion.chunk",
+          created: 0,
+          model: "gpt-test",
+          choices: [],
+          copilot_usage: copilotUsage,
+        },
+      ]),
+    )
+
+  const app = new Hono()
+  app.post("/v1/messages", (c) =>
+    handleWithChatCompletions(
+      c,
+      {
+        model: "gpt-test",
+        max_tokens: 128,
+        stream: true,
+        messages: [{ role: "user", content: "hello" }],
+      },
+      { logger, requestId: "request-late-cost" },
+    ),
+  )
+
+  const response = await app.request("/v1/messages", { method: "POST" })
+  expect(response.status).toBe(200)
+  const events = parseSseEvents(await response.text())
+  expect(events.map((event) => event.event)).not.toContain("error")
+  expect(
+    events.filter((event) => event.event === "message_delta"),
+  ).toHaveLength(1)
+  expect(JSON.parse(events.at(-2)?.data ?? "{}")).toMatchObject({
+    type: "message_delta",
+    copilot_usage: copilotUsage,
+    usage: { input_tokens: 3, output_tokens: 1 },
+  })
+  expect(events.at(-1)?.event).toBe("message_stop")
+  const usageEvents = await getTokenUsageEventsPage({
+    page: 1,
+    pageSize: 10,
+    period: "today",
+  })
+  expect(usageEvents.items).toHaveLength(1)
+  expect(usageEvents.items[0]).toMatchObject({
+    input_tokens: 3,
+    output_tokens: 1,
+    total_tokens: 4,
+    total_nano_aiu: copilotUsage.total_nano_aiu,
+  })
+})
+
+test("messages Chat Completions stream updates terminal usage from late usage chunks", async () => {
+  messagesApiFlowDependencies.createChatCompletions = () =>
+    Promise.resolve(
+      createChatCompletionsStream([
+        {
+          id: "chatcmpl-late-token-usage",
+          object: "chat.completion.chunk",
+          created: 0,
+          model: "gpt-test",
+          choices: [
+            {
+              index: 0,
+              delta: { content: "hello" },
+              finish_reason: "stop",
+              logprobs: null,
+            },
+          ],
+          usage: {
+            prompt_tokens: 3,
+            completion_tokens: 1,
+            total_tokens: 4,
+          },
+        },
+        {
+          id: "chatcmpl-late-token-usage",
+          object: "chat.completion.chunk",
+          created: 0,
+          model: "gpt-test",
+          choices: [],
+          usage: {
+            prompt_tokens: 5,
+            completion_tokens: 2,
+            total_tokens: 7,
+          },
+        },
+      ]),
+    )
+
+  const app = new Hono()
+  app.post("/v1/messages", (c) =>
+    handleWithChatCompletions(
+      c,
+      {
+        model: "gpt-test",
+        max_tokens: 128,
+        stream: true,
+        messages: [{ role: "user", content: "hello" }],
+      },
+      { logger, requestId: "request-late-token-usage" },
+    ),
+  )
+
+  const response = await app.request("/v1/messages", { method: "POST" })
+  expect(response.status).toBe(200)
+  const events = parseSseEvents(await response.text())
+  expect(
+    events.filter((event) => event.event === "message_delta"),
+  ).toHaveLength(1)
+  expect(events.at(-2)?.event).toBe("message_delta")
+  expect(JSON.parse(events.at(-2)?.data ?? "{}")).toMatchObject({
+    type: "message_delta",
+    usage: { input_tokens: 5, output_tokens: 2 },
+  })
+  expect(events.at(-1)?.event).toBe("message_stop")
+  const usageEvents = await getTokenUsageEventsPage({
+    page: 1,
+    pageSize: 10,
+    period: "today",
+  })
+  expect(usageEvents.items).toHaveLength(1)
+  expect(usageEvents.items[0]).toMatchObject({
+    input_tokens: 5,
+    output_tokens: 2,
+    total_tokens: 7,
+  })
+})
+
+test("messages Chat Completions stream omits empty late Copilot usage from terminal events", async () => {
+  messagesApiFlowDependencies.createChatCompletions = () =>
+    Promise.resolve(
+      createChatCompletionsStream([
+        {
+          id: "chatcmpl-empty-late-copilot-usage",
+          object: "chat.completion.chunk",
+          created: 0,
+          model: "gpt-test",
+          choices: [
+            {
+              index: 0,
+              delta: { content: "hello" },
+              finish_reason: "stop",
+              logprobs: null,
+            },
+          ],
+          usage: {
+            prompt_tokens: 3,
+            completion_tokens: 1,
+            total_tokens: 4,
+          },
+        },
+        {
+          id: "chatcmpl-empty-late-copilot-usage",
+          object: "chat.completion.chunk",
+          created: 0,
+          model: "gpt-test",
+          choices: [],
+          copilot_usage: {},
+        },
+      ]),
+    )
+
+  const app = new Hono()
+  app.post("/v1/messages", (c) =>
+    handleWithChatCompletions(
+      c,
+      {
+        model: "gpt-test",
+        max_tokens: 128,
+        stream: true,
+        messages: [{ role: "user", content: "hello" }],
+      },
+      { logger, requestId: "request-empty-late-copilot-usage" },
+    ),
+  )
+
+  const response = await app.request("/v1/messages", { method: "POST" })
+  expect(response.status).toBe(200)
+  const events = parseSseEvents(await response.text())
+  expect(
+    events.filter((event) => event.event === "message_delta"),
+  ).toHaveLength(1)
+  const terminalEvent = events.at(-2)
+  expect(terminalEvent?.event).toBe("message_delta")
+  expect(
+    (JSON.parse(terminalEvent?.data ?? "{}") as Record<string, unknown>)
+      .copilot_usage,
+  ).toBeUndefined()
+  expect(terminalEvent?.data).not.toContain('"copilot_usage"')
+  expect(events.at(-1)?.event).toBe("message_stop")
+})
+
+test("messages Chat Completions renderStream emits ordinary completion before draining late usage", async () => {
+  const events: Array<AnthropicStreamEventData> = []
+  let eventTypesBeforeLateUsage: Array<string> = []
+  let production: Promise<void> | undefined
+  const copilotUsage = { total_nano_aiu: 1_500_000 }
+  messagesApiFlowDependencies.createChatCompletions = () =>
+    Promise.resolve(
+      (async function* (): AsyncGenerator<{ data: string }> {
+        await Promise.resolve()
+        yield {
+          data: JSON.stringify({
+            id: "chatcmpl-render-late-cost",
+            object: "chat.completion.chunk",
+            created: 0,
+            model: "gpt-test",
+            choices: [
+              {
+                index: 0,
+                delta: {},
+                finish_reason: "stop",
+                logprobs: null,
+              },
+            ],
+            usage: {
+              prompt_tokens: 3,
+              completion_tokens: 1,
+              total_tokens: 4,
+            },
+          }),
+        }
+        eventTypesBeforeLateUsage = events.map((event) => event.type)
+        yield {
+          data: JSON.stringify({
+            id: "chatcmpl-render-late-cost",
+            object: "chat.completion.chunk",
+            created: 0,
+            model: "gpt-test",
+            choices: [],
+            copilot_usage: copilotUsage,
+          }),
+        }
+      })(),
+    )
+
+  const response = await handleWithChatCompletions(
+    createContext(),
+    {
+      model: "gpt-test",
+      max_tokens: 128,
+      stream: true,
+      messages: [{ role: "user", content: "hello" }],
+    },
+    {
+      logger,
+      requestId: "request-render-late-cost",
+      renderStream: (produce) => {
+        production = produce((event) => {
+          events.push(event)
+          return Promise.resolve()
+        })
+        return new Response()
+      },
+    },
+  )
+  await production
+
+  expect(response.status).toBe(200)
+  expect(eventTypesBeforeLateUsage.slice(-2)).toEqual([
+    "message_delta",
+    "message_stop",
+  ])
+  expect(events.filter((event) => event.type === "message_stop")).toHaveLength(
+    1,
+  )
+  expect(events.map((event) => event.type)).not.toContain("error")
+  const usageEvents = await getTokenUsageEventsPage({
+    page: 1,
+    pageSize: 10,
+    period: "today",
+  })
+  expect(usageEvents.items).toHaveLength(1)
+  expect(usageEvents.items[0]).toMatchObject({
+    input_tokens: 3,
+    output_tokens: 1,
+    total_tokens: 4,
+    total_nano_aiu: copilotUsage.total_nano_aiu,
+  })
 })
 
 test("messages Chat Completions stream preserves Copilot AIU across metadata and usage chunks", async () => {

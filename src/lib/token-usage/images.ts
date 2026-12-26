@@ -1,7 +1,10 @@
 import type { ResolvedProviderConfig } from "@copilot-api/runtime/config"
 import { GITHUB_COPILOT_PROVIDER } from "@copilot-api/runtime/providers/github-copilot-provider"
 import { ImageJsonMetadataReader } from "~/lib/images/image-json-metadata"
-import { markDeferredRateLimitStreamResponse } from "~/lib/auth/api-key-policy"
+import {
+  clearDeferredRateLimitStreamResponse,
+  markDeferredRateLimitStreamResponse,
+} from "~/lib/auth/api-key-policy"
 import { requestContext } from "~/lib/http/request-context"
 import { createProviderProxyResponse } from "~/lib/http/proxy-response"
 import type {
@@ -112,8 +115,12 @@ export function observeImagesResponse(
   const finish = () => {
     if (finished) return
     finished = true
-    if (context) requestContext.run(context, () => recordUsage(usage))
-    else recordUsage(usage)
+    const finalize = () => {
+      clearDeferredRateLimitStreamResponse()
+      recordUsage(usage)
+    }
+    if (context) requestContext.run(context, finalize)
+    else finalize()
   }
   const reader = (response.body as ReadableStream<Uint8Array>).getReader()
   const body = new ReadableStream<Uint8Array>({

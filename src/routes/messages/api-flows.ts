@@ -48,6 +48,7 @@ import {
   createCopilotTokenUsageRecorder,
   mergeAnthropicUsage,
   mergeCopilotUsage,
+  nonEmptyCopilotUsageTokens,
   normalizeAnthropicUsage,
   normalizeOpenAIUsage,
   normalizeOptionalToken,
@@ -250,6 +251,7 @@ interface MessagesChatStreamSession extends Omit<
   usage: UsageTokens
   copilotUsage: CopilotUsageTokens
   failure: ChatCompletionFailure | undefined
+  deferAllTerminalEvents: boolean
   terminalEvent: AnthropicMessageDeltaEvent | undefined
   chunks: number
   streamInterrupted: boolean
@@ -424,8 +426,10 @@ const emitMessagesChatEvents = async (
 ): Promise<void> => {
   for (const event of events) {
     if (event.type === "message_delta") {
-      // A tool-call finish can be followed by more output or a failure.
-      if (event.delta.stop_reason === "tool_use") {
+      if (
+        session.deferAllTerminalEvents
+        || event.delta.stop_reason === "tool_use"
+      ) {
         session.terminalEvent = event
         continue
       }
@@ -471,12 +475,34 @@ const processMessagesChatStreamEvent = async (
 const flushMessagesChatStream = async (
   session: MessagesChatStreamSession,
 ): Promise<void> => {
+  if (session.streamInterrupted && !session.failure && session.terminalEvent) {
+    session.terminalEvent = undefined
+    session.streamState.messageCompleted = false
+  }
+
   const finalEvents = flushPendingAnthropicStreamEvents(
     session.streamState,
     session.failure,
   )
-  if (!session.failure && finalEvents.length === 0 && session.terminalEvent) {
-    finalEvents.push(session.terminalEvent, { type: "message_stop" })
+  if (
+    !session.failure
+    && !session.streamInterrupted
+    && finalEvents.length === 0
+    && session.terminalEvent
+  ) {
+    const terminalEvent = { ...session.terminalEvent }
+    const latestUsage = session.streamState.latestUsage
+    if (latestUsage) {
+      terminalEvent.usage = { ...terminalEvent.usage, ...latestUsage }
+    }
+    const mergedCopilotUsage = nonEmptyCopilotUsageTokens(session.copilotUsage)
+    if (mergedCopilotUsage !== null) {
+      terminalEvent.copilot_usage = {
+        ...terminalEvent.copilot_usage,
+        ...mergedCopilotUsage,
+      }
+    }
+    finalEvents.push(terminalEvent, { type: "message_stop" })
   }
   for (const event of finalEvents) {
     await writeAnthropicStreamEvent(session, event)
@@ -537,6 +563,10 @@ const streamMessagesViaChat = (
       usage: {},
       copilotUsage: {},
       failure: undefined,
+      // /v1/messages waits for upstream drain to preserve post-finish errors,
+      // interruptions, and late copilot_usage. The Responses bridge closes client
+      // SSE promptly on ordinary stop while continuing to drain usage.
+      deferAllTerminalEvents: !options.renderStream,
       terminalEvent: undefined,
       chunks: 0,
       streamInterrupted: false,

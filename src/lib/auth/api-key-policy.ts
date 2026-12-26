@@ -14,18 +14,17 @@ import {
 } from "./api-key-rate-limit"
 import type { GatewayApiKeyConfig } from "@copilot-api/core/types/api-key"
 
-// Hono replaces Response objects while preserving their body.
-const deferredRateLimitStreamBodies = new WeakSet<ReadableStream<Uint8Array>>()
-
 export function markDeferredRateLimitStreamResponse(
   response: Response,
 ): Response {
-  if (response.body) {
-    deferredRateLimitStreamBodies.add(
-      response.body as ReadableStream<Uint8Array>,
-    )
-  }
+  const store = requestContext.getStore()
+  if (response.body && store) store.deferRateLimitRelease = true
   return response
+}
+
+export function clearDeferredRateLimitStreamResponse(): void {
+  const store = requestContext.getStore()
+  if (store) store.deferRateLimitRelease = false
 }
 
 function rateLimitHeaderEntries(
@@ -78,9 +77,7 @@ function attachStreamRelease(
     !response.body
     || c.error
     || (!response.headers.get("content-type")?.includes("text/event-stream")
-      && !deferredRateLimitStreamBodies.has(
-        response.body as ReadableStream<Uint8Array>,
-      ))
+      && !requestContext.getStore()?.deferRateLimitRelease)
   ) {
     return false
   }
@@ -294,7 +291,10 @@ export const apiKeyPolicyMiddleware: MiddlewareHandler = async (c, next) => {
 
   try {
     await next()
-    if (isLeaseAbort(c.res.status)) c.res = unavailableRateLimitResponse(c)
+    if (isLeaseAbort(c.res.status)) {
+      c.res = unavailableRateLimitResponse(c)
+      clearDeferredRateLimitStreamResponse()
+    }
     if (rateLimitHeaders && c.res.status !== 429) {
       applyRateLimitHeaders(c, rateLimitHeaders)
     }
@@ -303,7 +303,10 @@ export const apiKeyPolicyMiddleware: MiddlewareHandler = async (c, next) => {
     })
   } catch (error) {
     const response = await forwardError(c, error)
-    if (isLeaseAbort(response.status)) return unavailableRateLimitResponse(c)
+    if (isLeaseAbort(response.status)) {
+      clearDeferredRateLimitStreamResponse()
+      return unavailableRateLimitResponse(c)
+    }
     if (rateLimitHeaders && response.status !== 429) {
       for (const [name, value] of rateLimitHeaderEntries(rateLimitHeaders)) {
         response.headers.set(name, value)

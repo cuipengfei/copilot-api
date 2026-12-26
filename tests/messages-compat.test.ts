@@ -20,6 +20,7 @@ import { isThinkingBlockError } from "~/services/copilot/error-body"
 import {
   buildAnthropicBetaHeader,
   buildEnhancedPayload,
+  getAnthropicEffortForModel,
   hasImageContent,
   isInvalidReasoningEffortError,
   parseSupportedEfforts,
@@ -326,6 +327,48 @@ test("buildEnhancedPayload falls back to config-derived effort when adaptive and
       enhanced.output_config?.effort ?? "",
     ),
   ).toBe(true)
+})
+
+test("buildEnhancedPayload preserves JSON format and fills config-derived effort when adaptive", () => {
+  const payload: AnthropicMessagesPayload = {
+    ...basePayload(),
+    output_config: {
+      format: {
+        type: "json_schema",
+        schema: {
+          type: "object",
+          properties: { answer: { type: "string" } },
+        },
+      },
+    },
+  }
+
+  const enhanced = buildEnhancedPayload(payload, true)
+
+  expect(enhanced.output_config).toEqual({
+    format: payload.output_config?.format,
+    effort: getAnthropicEffortForModel(payload.model),
+  })
+})
+
+test("buildEnhancedPayload preserves request effort and JSON format when adaptive", () => {
+  const payload: AnthropicMessagesPayload = {
+    ...basePayload(),
+    output_config: {
+      effort: "high",
+      format: {
+        type: "json_schema",
+        schema: {
+          type: "object",
+          properties: { answer: { type: "string" } },
+        },
+      },
+    },
+  }
+
+  const enhanced = buildEnhancedPayload(payload, true)
+
+  expect(enhanced.output_config).toEqual(payload.output_config)
 })
 
 test("shouldDisableThinkingForToolChoice only triggers for any/tool choices", () => {
