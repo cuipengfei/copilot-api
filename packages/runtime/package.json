@@ -60,12 +60,12 @@
   "dependencies": {
     "@copilot-api/cluster": "workspace:*",
     "@copilot-api/core": "workspace:*",
-    "consola": "^3.4.2",
-    "zod": "^4.6.7"
+    "consola": "catalog:",
+    "zod": "catalog:"
   },
   "devDependencies": {
-    "@opencode-ai/models": "0.0.166",
-    "ioredis": "5.8.2",
-    "postgres": "3.4.7"
+    "@opencode-ai/models": "catalog:",
+    "ioredis": "catalog:",
+    "postgres": "catalog:"
   }
 }

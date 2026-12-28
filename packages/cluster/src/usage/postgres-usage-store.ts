@@ -165,8 +165,7 @@ export function createPostgresUsageStore(
       >`SELECT api_key_id, period, period_start_ms, used_cost_nanos, deleted
         FROM api_key_quota_usage WHERE ${
           apiKeyId === undefined ? sql`TRUE`
-          : Array.isArray(apiKeyId) ?
-            sql`api_key_id = ANY(${sql.array(apiKeyId)}::text[])`
+          : Array.isArray(apiKeyId) ? sql`api_key_id = ANY(${apiKeyId}::text[])`
           : sql`api_key_id = ${apiKeyId}`
         } AND (period = 'lifetime'
         OR period_start_ms >= CASE period WHEN 'day' THEN ${day}::bigint ELSE ${month}::bigint END)`

@@ -66,9 +66,9 @@
   },
   "dependencies": {
     "@copilot-api/core": "workspace:*",
-    "consola": "^3.4.2",
-    "ioredis": "5.8.2",
-    "postgres": "3.4.7",
-    "zod": "^4.6.7"
+    "consola": "catalog:",
+    "ioredis": "catalog:",
+    "postgres": "catalog:",
+    "zod": "catalog:"
   }
 }

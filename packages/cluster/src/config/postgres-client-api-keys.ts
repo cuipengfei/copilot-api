@@ -230,7 +230,7 @@ export async function replaceClientRows(
   if (deleteIds.size)
     await tx`UPDATE copilot_config.client_api_keys
       SET deleted = true, updated_at = clock_timestamp(), updated_by = 'admin'
-      WHERE NOT deleted AND id = ANY(${tx.array([...deleteIds])}::text[])`
+      WHERE NOT deleted AND id = ANY(${[...deleteIds]}::text[])`
   await writeClientRows(tx, changed, seal, fingerprint)
   return [...invalidations]
 }
