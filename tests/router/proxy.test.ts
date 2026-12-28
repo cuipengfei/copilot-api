@@ -231,6 +231,48 @@ describe("router discovery and proxy helpers", () => {
     expect(logs).toEqual(["PROXY ERROR → :4141: connect ECONNREFUSED"])
   })
 
+  test("proxyTo forwards the request signal and returns 499 without a proxy error on client abort", async () => {
+    const logs: Array<string> = []
+    const controller = new AbortController()
+    let forwardedSignal: AbortSignal | null | undefined
+    let upstreamStarted!: () => void
+    const started = new Promise<void>((resolve) => {
+      upstreamStarted = resolve
+    })
+    const fetchImpl = createFetchStub((_input, init) => {
+      forwardedSignal = init?.signal
+      upstreamStarted()
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          reject(new DOMException("The operation was aborted", "AbortError"))
+        })
+      })
+    })
+    const req = new Request("http://router.local/v1/messages", {
+      method: "POST",
+      body: '{"model":"gpt-4.1"}',
+      signal: controller.signal,
+    })
+
+    const responsePromise = proxyTo({
+      port: 4141,
+      context: {
+        body: '{"model":"gpt-4.1"}',
+        req,
+        url: new URL(req.url),
+      },
+      logger: (line) => logs.push(line),
+      fetchImpl,
+    })
+    await started
+    expect(forwardedSignal).toBe(req.signal)
+    controller.abort()
+
+    const res = await responsePromise
+    expect(res.status).toBe(499)
+    expect(logs.some((line) => line.includes("PROXY ERROR"))).toBe(false)
+  })
+
   test("proxyTo observes quota snapshots from streaming SSE without changing the body", async () => {
     const observedSnapshots: Array<unknown> = []
     const observedUsage: Array<unknown> = []

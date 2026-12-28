@@ -868,6 +868,7 @@ export async function proxyTo(options: ProxyToOptions): Promise<Response> {
       method: req.method,
       headers,
       body: req.method !== "GET" && req.method !== "HEAD" ? body : undefined,
+      signal: req.signal,
     })
 
     const contentType = upstream.headers.get("content-type") || ""
@@ -900,6 +901,7 @@ export async function proxyTo(options: ProxyToOptions): Promise<Response> {
       headers: upstream.headers,
     })
   } catch (error) {
+    if (req.signal.aborted) return new Response(null, { status: 499 })
     logger(`PROXY ERROR → :${port}: ${formatError(error)}`)
     return Response.json(
       { error: `upstream connection failed on port ${port}` },
