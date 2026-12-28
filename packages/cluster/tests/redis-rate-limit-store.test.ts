@@ -1,17 +1,8 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { createHash, randomUUID } from "node:crypto"
-import { createRequire } from "node:module"
 import { createServer, type Socket } from "node:net"
 
 import { RedisRateLimitStore } from "../src/rate-limit/redis-rate-limit-store"
-
-const requireRedis = createRequire(import.meta.url)
-const RedisParser = createRequire(requireRedis.resolve("ioredis"))(
-  "redis-parser",
-) as new (options: {
-  returnReply: (reply: unknown) => void
-  returnError: (error: Error) => void
-}) => { execute: (chunk: Buffer) => void }
 
 type RedisReply = string | number | Array<RedisReply>
 type RedisFailure = "disconnect" | "error" | "disconnect-after-apply"
@@ -22,6 +13,70 @@ function encodeRedisReply(value: RedisReply): string {
     return `$${Buffer.byteLength(value)}\r\n${value}\r\n`
   }
   return `*${value.length}\r\n${value.map(encodeRedisReply).join("")}`
+}
+
+function createRespCommandParser(
+  onCommand: (args: Array<string>) => void,
+  onError: (error: unknown) => void,
+) {
+  let pending: Buffer | undefined
+  let remaining = 0
+  let bulkLength: number | undefined
+  let args: Array<string> = []
+  let failed = false
+
+  return (chunk?: Buffer) => {
+    if (failed) return
+    try {
+      if (chunk === undefined) {
+        if (pending || remaining !== 0) {
+          throw new Error("Incomplete RESP command")
+        }
+        return
+      }
+      const buffer = pending ? Buffer.concat([pending, chunk]) : chunk
+      let offset = 0
+      while (offset < buffer.length) {
+        if (bulkLength === undefined) {
+          const prefix = remaining === 0 ? "*" : "$"
+          if (buffer[offset] !== prefix.charCodeAt(0)) {
+            throw new Error(`Expected RESP ${prefix} header`)
+          }
+          const end = buffer.indexOf("\r\n", offset + 1)
+          if (end === -1) break
+          const digits = buffer.toString("latin1", offset + 1, end)
+          const size = Number(digits)
+          if (!/^\d+$/u.test(digits) || !Number.isSafeInteger(size)) {
+            throw new Error(`Invalid RESP ${prefix} length`)
+          }
+          offset = end + 2
+          if (remaining === 0) {
+            remaining = size
+            if (size === 0) onCommand([])
+          } else bulkLength = size
+          continue
+        }
+
+        if (bulkLength >= buffer.length - offset) break
+        const end = offset + bulkLength
+        if (buffer[end] !== 13) throw new Error("Invalid RESP bulk terminator")
+        if (end + 1 === buffer.length) break
+        if (buffer[end + 1] !== 10)
+          throw new Error("Invalid RESP bulk terminator")
+        args.push(buffer.toString("utf8", offset, end))
+        offset = end + 2
+        bulkLength = undefined
+        if (--remaining === 0) {
+          onCommand(args)
+          args = []
+        }
+      }
+      pending = offset < buffer.length ? buffer.subarray(offset) : undefined
+    } catch (error) {
+      failed = true
+      onError(error)
+    }
+  }
 }
 
 async function localRedis(
@@ -284,27 +339,15 @@ async function localRedis(
     sockets.add(socket)
     socket.on("close", () => sockets.delete(socket))
     socket.on("error", (error) => errors.push(error))
-    const parser = new RedisParser({
-      returnReply: (reply) => {
-        try {
-          if (
-            !Array.isArray(reply)
-            || !reply.every((part: unknown) => typeof part === "string")
-          ) {
-            throw new Error("Unexpected Redis fixture request")
-          }
-          command(socket, reply)
-        } catch (error) {
-          errors.push(error)
-          socket.destroy()
-        }
-      },
-      returnError: (error) => {
+    const parse = createRespCommandParser(
+      (args) => command(socket, args),
+      (error) => {
         errors.push(error)
         socket.destroy()
       },
-    })
-    socket.on("data", (chunk) => parser.execute(chunk))
+    )
+    socket.on("data", parse)
+    socket.on("end", () => parse())
   })
   const listening = Promise.withResolvers<void>()
   server.once("error", listening.reject)
@@ -459,6 +502,81 @@ describe.skipIf(!url)("Redis Client API key rate limits", () => {
     const next = await b.acquire(key)
     expect(next?.allowed).toBe(true)
     if (next?.allowed) await next.lease.release()
+  })
+})
+
+describe("RESP command parser", () => {
+  test("parses pipelined commands across every byte split", () => {
+    const first = ["EVAL", "return '雪🚀'\r\n", ""]
+    const second = ["PING"]
+    const firstFrame = encodeRedisReply(first)
+    const commands = Buffer.from(firstFrame + encodeRedisReply(second))
+    const firstLength = Buffer.byteLength(firstFrame)
+    for (let split = 0; split < firstLength; split++) {
+      const replies: Array<Array<string>> = []
+      const errors: Array<unknown> = []
+      const parse = createRespCommandParser(
+        (args) => replies.push(args),
+        (error) => errors.push(error),
+      )
+      parse(commands.subarray(0, split))
+      expect(replies).toEqual([])
+      parse(commands.subarray(split))
+      parse()
+      expect(replies).toEqual([first, second])
+      expect(errors).toEqual([])
+    }
+  })
+
+  test.each([
+    "+OK\r\n",
+    "*-1\r\n",
+    "*1\r\n:0\r\n",
+    "*1\r\n$-1\r\n",
+    "*1\r\n$1\r\nx\r!",
+  ])(
+    "rejects malformed RESP frame %j and stops accepting commands",
+    (frame) => {
+      const replies: Array<Array<string>> = []
+      const errors: Array<unknown> = []
+      const parse = createRespCommandParser(
+        (args) => replies.push(args),
+        (error) => errors.push(error),
+      )
+      const ping = encodeRedisReply(["PING"])
+      parse(Buffer.from(frame + ping))
+      parse(Buffer.from(ping))
+      expect(replies).toEqual([])
+      expect(errors).toEqual([expect.any(Error)])
+    },
+  )
+
+  test("rejects a truncated bulk terminator when the stream ends", () => {
+    const replies: Array<Array<string>> = []
+    const errors: Array<unknown> = []
+    const parse = createRespCommandParser(
+      (args) => replies.push(args),
+      (error) => errors.push(error),
+    )
+    parse(Buffer.from("*1\r\n$1\r\nx\r"))
+    expect(errors).toEqual([])
+    parse()
+    expect(replies).toEqual([])
+    expect(errors).toEqual([expect.any(Error)])
+  })
+
+  test("reports a command handler error and stops the pipeline", () => {
+    const error = new Error("Command failed")
+    const errors: Array<unknown> = []
+    const parse = createRespCommandParser(
+      () => {
+        throw error
+      },
+      (cause) => errors.push(cause),
+    )
+    const ping = encodeRedisReply(["PING"])
+    parse(Buffer.from(ping + ping))
+    expect(errors).toEqual([error])
   })
 })
 
