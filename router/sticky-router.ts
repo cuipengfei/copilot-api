@@ -66,6 +66,7 @@ export async function main() {
   await discoverModels(state, log)
 
   Bun.serve({
+    hostname: "127.0.0.1",
     idleTimeout: 0,
     port: ROUTER_PORT,
     fetch: createRouterHandler({
@@ -76,6 +77,7 @@ export async function main() {
   })
 
   Bun.serve({
+    hostname: "127.0.0.1",
     idleTimeout: 0,
     port: DASHBOARD_PORT,
     fetch: createDashboardHandler({
