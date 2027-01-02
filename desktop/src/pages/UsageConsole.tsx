@@ -9,8 +9,10 @@ import { isRemoteHttpConsole } from '../lib/web-api/client'
 import { createReadOnlyUsageAPI } from '../lib/web-api/usage'
 import AvailableModels from '../components/dashboard/AvailableModels'
 import SubscriptionsPage from './SubscriptionsPage'
+import WebClientConfigPage from './WebClientConfigPage'
 
 const storageKey = 'copilot-api.console.usage-key'
+const contentClass = 'relative min-h-0 flex-1 overflow-auto p-4'
 
 function readSessionKey() {
   try {
@@ -45,20 +47,24 @@ export default function UsageConsole() {
   }
 
   return (
-    <div className="min-h-screen bg-canvas text-[13px] text-ink">
-      <header className="flex flex-wrap items-center justify-between border-b border-line bg-surface">
-        <div className="flex items-center gap-3 px-4 py-3">
-          <a href="/console" className="font-semibold hover:text-accent">
-            {t('webConsole.title')}
-          </a>
+    <div className="flex h-dvh flex-col bg-canvas text-[13px] text-ink">
+      <header className="flex shrink-0 flex-wrap items-center justify-between border-b border-line bg-surface">
+        <div className="flex items-center gap-2.5 px-4 py-3">
+          <span
+            aria-hidden="true"
+            className="flex h-6 w-6 items-center justify-center rounded-md bg-brand text-[9px] font-bold text-white"
+          >
+            CA
+          </span>
+          <span className="text-sm font-bold">Copilot API</span>
           <span className="rounded-md bg-sunken px-2 py-1 text-xs text-ink-soft">
-            {t('webConsole.readOnlyUsage')}
+            {t('webConsole.clientPortal')}
           </span>
         </div>
         <ConsolePreferences />
       </header>
-      <main className="p-4">
-        {credential === null ?
+      {credential === null ?
+        <main className={contentClass}>
           <form
             className="mx-auto mt-16 max-w-md space-y-4 rounded-2xl border border-line bg-surface p-6 shadow-sm"
             onSubmit={(event) => {
@@ -100,8 +106,8 @@ export default function UsageConsole() {
               {t('webConsole.readOnlyUsage')}
             </button>
           </form>
-        : <UsageReport credential={credential} disconnect={disconnect} />}
-      </main>
+        </main>
+      : <UsageReport credential={credential} disconnect={disconnect} />}
     </div>
   )
 }
@@ -110,6 +116,7 @@ const tabs = [
   { key: 'usage', label: 'dashboard.tabTokenUsage' },
   { key: 'subscriptions', label: 'dashboard.tabSubscriptions' },
   { key: 'models', label: 'dashboard.availableModels' },
+  { key: 'clients', label: 'clients.title' },
 ] as const
 
 function UsageReport({
@@ -145,6 +152,7 @@ function UsageReport({
     api,
   })
   const showSubscriptions = tab === 'subscriptions' && isolated === false
+  const showClients = tab === 'clients' && isolated !== undefined
 
   useEffect(() => {
     if (isolated && tab === 'subscriptions') {
@@ -180,8 +188,8 @@ function UsageReport({
 
   return (
     <>
-      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex max-w-full items-center gap-1 overflow-x-auto rounded-full bg-sunken p-1">
+      <div className="flex min-h-[52px] shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-b border-line-soft bg-surface px-3 py-1.5 sm:px-4">
+        <div className="no-scrollbar flex max-w-full items-center gap-1 overflow-x-auto rounded-full bg-sunken p-1">
           {tabs
             .filter(
               (item) => item.key !== 'subscriptions' || isolated === false,
@@ -194,7 +202,7 @@ function UsageReport({
                 onClick={() => {
                   if (tab === key) return
                   // A model response may reflect a changed key isolation policy.
-                  if (tab === 'models') {
+                  if (tab === 'models' || tab === 'clients') {
                     usage.resetTokenUsageState()
                     setFailed(false)
                   }
@@ -219,48 +227,54 @@ function UsageReport({
           >
             {t('webConsole.changeKey')}
           </button>
-          <button
-            type="button"
-            disabled={tab === 'usage' && usage.isRefreshing}
-            className="rounded-md border border-line bg-surface px-3 py-1.5 hover:bg-sunken disabled:opacity-50"
-            onClick={() => {
-              if (tab === 'models') setModelsRevision((value) => value + 1)
-              else if (showSubscriptions) setRevision((value) => value + 1)
-              else {
-                setFailed(false)
-                void usage.fetchTokenUsageData()
-              }
-            }}
-          >
-            {t(
-              showSubscriptions ?
-                'dashboard.quotaRefreshAll'
-              : 'dashboard.refresh',
-            )}
-          </button>
+          {!showClients && (
+            <button
+              type="button"
+              disabled={tab === 'usage' && usage.isRefreshing}
+              className="rounded-md border border-line bg-surface px-3 py-1.5 hover:bg-sunken disabled:opacity-50"
+              onClick={() => {
+                if (tab === 'models') setModelsRevision((value) => value + 1)
+                else if (showSubscriptions) setRevision((value) => value + 1)
+                else {
+                  setFailed(false)
+                  void usage.fetchTokenUsageData()
+                }
+              }}
+            >
+              {t(
+                showSubscriptions ?
+                  'dashboard.quotaRefreshAll'
+                : 'dashboard.refresh',
+              )}
+            </button>
+          )}
         </div>
       </div>
-      {tab === 'models' ?
-        <AvailableModels
-          fetchModels={api.fetchModels}
-          revision={modelsRevision}
-        />
-      : showSubscriptions ?
-        <SubscriptionsPage
-          refreshKey={revision}
-          fetchUsage={api.fetchSubscriptionUsage}
-        />
-      : failed ?
-        <p role="alert" className="text-red-600 dark:text-red-400">
-          {t('webConsole.usageError')}
-        </p>
-      : <TokenUsagePanel
-          usage={usage}
-          readOnly
-          readOnlyFetch={credential ? api.fetchRequestTraces : undefined}
-          t={t}
-        />
-      }
+      <main key={tab} className={contentClass}>
+        {tab === 'models' ?
+          <AvailableModels
+            fetchModels={api.fetchModels}
+            revision={modelsRevision}
+          />
+        : showClients ?
+          <WebClientConfigPage usageClient={api.clientConfig} />
+        : showSubscriptions ?
+          <SubscriptionsPage
+            refreshKey={revision}
+            fetchUsage={api.fetchSubscriptionUsage}
+          />
+        : failed ?
+          <p role="alert" className="text-red-600 dark:text-red-400">
+            {t('webConsole.usageError')}
+          </p>
+        : <TokenUsagePanel
+            usage={usage}
+            readOnly
+            readOnlyFetch={credential ? api.fetchRequestTraces : undefined}
+            t={t}
+          />
+        }
+      </main>
     </>
   )
 }

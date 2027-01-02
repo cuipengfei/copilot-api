@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 import { Hono } from "hono"
 import fs from "node:fs"
-import { createServer as createHttpServer } from "node:http"
 import os from "node:os"
 import path from "node:path"
 
@@ -13,11 +12,6 @@ import {
   GITHUB_TOKEN_ENV,
   readCodexCredentials,
 } from "@copilot-api/runtime/auth/credential-store"
-import {
-  CodexOAuthError,
-  loginCodex,
-  parseCodexAuthorizationInput,
-} from "@copilot-api/runtime/auth/oauth/codex"
 import { invalidateProviderOAuthRevision } from "@copilot-api/runtime/auth/provider-oauth-revision"
 import {
   getRawProviderConfig,
@@ -27,7 +21,10 @@ import {
 } from "@copilot-api/runtime/config"
 import { withConfigMutation } from "@copilot-api/runtime/config/config-mutation"
 import { readXaiCredentials } from "@copilot-api/runtime/auth/xai-token"
-import { configureProviderAuth } from "@copilot-api/runtime/config/provider-auth"
+import {
+  configureProviderAuth,
+  type ProviderAuthInput,
+} from "@copilot-api/runtime/config/provider-auth"
 import { HTTPError } from "@copilot-api/runtime/http/http-error"
 import { state } from "@copilot-api/runtime/state"
 import { PATHS } from "@copilot-api/runtime/storage/paths"
@@ -53,25 +50,6 @@ function writeConfig(config: Record<string, unknown>): void {
   invalidateConfigCache()
   reloadConfig()
 }
-
-async function occupyCallbackPort(): Promise<() => Promise<void>> {
-  const server = createHttpServer()
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject)
-    server.listen(1455, "127.0.0.1", resolve)
-  })
-  return () =>
-    new Promise<void>((resolve) => {
-      server.close(() => resolve())
-      server.closeAllConnections()
-    })
-}
-
-const fakeCodexAccessToken = `header.${Buffer.from(
-  JSON.stringify({
-    "https://api.openai.com/auth": { chatgpt_account_id: "acct_manual_1" },
-  }),
-).toString("base64url")}.sig`
 
 beforeEach(() => {
   tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "copilot-api-admin-auth-"))
@@ -108,6 +86,68 @@ afterEach(() => {
 })
 
 describe("shared provider-auth helper", () => {
+  test("restricts Azure auth to the Azure preset and replaces stored keys on Entra login", () => {
+    const input = {
+      provider: "custom",
+      name: "my-azure",
+      modelsDevProviderId: "azure",
+      type: "openai-responses",
+      baseUrl: "https://demo.openai.azure.com/openai",
+    } as const
+    let saved: ProviderConfig = {
+      apiKey: "old",
+      apiKeys: ["old", "old-2"],
+      apiKeyStrategy: "failover",
+      agentsModels: ["deployment"],
+    }
+    type CustomInput = Extract<ProviderAuthInput, { provider: "custom" }>
+    const save = (patch: Partial<CustomInput>) =>
+      configureProviderAuth(
+        { ...input, ...patch },
+        {
+          getEnabledProviders: () => [input.name],
+          getRawProviderConfig: () => saved,
+          setProviderConfig: (_name, config) => {
+            saved = config
+            return saved
+          },
+        },
+      )
+    save({ authType: "azure-entra", apiKey: "ignored" })
+    expect(saved).toMatchObject({
+      authType: "azure-entra",
+      baseUrl: input.baseUrl + "/v1",
+      agentsModels: ["deployment"],
+    })
+    for (const key of ["apiKey", "apiKeys", "apiKeyStrategy"])
+      expect(saved).not.toHaveProperty(key)
+    save({
+      baseUrl: "https://demo.services.ai.azure.com/openai/v1/",
+      type: "anthropic",
+    })
+    expect(saved.baseUrl).toBe(
+      "https://demo.services.ai.azure.com/anthropic/v1",
+    )
+    for (const baseUrl of [
+      "http://demo.openai.azure.com",
+      "https://demo.openai.azure.com.example.org",
+      "https://demo.openai.azure.com@other.test",
+      "https://demo.openai.azure.com/?q=key",
+    ]) {
+      expect(() => save({ baseUrl })).toThrow("Azure OpenAI URL")
+    }
+    expect(() => save({ type: "google" })).toThrow(
+      "Unsupported Azure provider type",
+    )
+    expect(() => save({ authType: "x-api-key", apiKey: "ignored" })).toThrow(
+      "Azure requires Microsoft Entra ID",
+    )
+    expect(() =>
+      save({ modelsDevProviderId: "openai", authType: "azure-entra" }),
+    ).toThrow("No provider auth type")
+    expect(saved.authType).toBe("azure-entra")
+  })
+
   test("configures quick and custom providers and validates bad inputs", () => {
     const written: Record<string, ProviderConfig> = {}
     const deps = {
@@ -205,179 +245,6 @@ describe("shared provider-auth helper", () => {
         deps,
       ),
     ).toThrow("apiKey must be a non-empty string")
-  })
-})
-
-describe("Codex manual callback racing", () => {
-  test("accepts manual callback immediately while port 1455 is listening and releases port 1455", async () => {
-    globalThis.fetch = Object.assign(
-      mock(() =>
-        Promise.resolve(
-          Response.json({
-            access_token: fakeCodexAccessToken,
-            refresh_token: "rt-1",
-            expires_in: 3600,
-          }),
-        ),
-      ),
-      { preconnect: () => {} },
-    )
-
-    const manual = Promise.withResolvers<string>()
-    let authUrl = ""
-    const loginPromise = loginCodex({
-      manualCode: manual.promise,
-      onAuth: (info) => {
-        authUrl = info.url
-        const stateParam = new URL(info.url).searchParams.get("state")!
-        manual.resolve(
-          `http://localhost:1455/auth/callback?code=manual-code&state=${stateParam}`,
-        )
-      },
-      onPrompt: () => Promise.resolve(""),
-    })
-
-    const credentials = await loginPromise
-    expect(authUrl).toContain("https://auth.openai.com/oauth/authorize")
-    expect(credentials.accountId).toBe("acct_manual_1")
-
-    // Port 1455 must be released right after manual completion.
-    const release = await occupyCallbackPort()
-    await release()
-  })
-
-  test("falls back to manual-only mode when port 1455 is occupied", async () => {
-    globalThis.fetch = Object.assign(
-      mock(() =>
-        Promise.resolve(
-          Response.json({
-            access_token: fakeCodexAccessToken,
-            refresh_token: "rt-2",
-            expires_in: 3600,
-          }),
-        ),
-      ),
-      { preconnect: () => {} },
-    )
-
-    const release = await occupyCallbackPort()
-    try {
-      const manual = Promise.withResolvers<string>()
-      const unavailable = mock(() => {
-        manual.resolve("manual-only-code")
-      })
-      const credentials = await loginCodex({
-        manualCode: manual.promise,
-        onAuth: () => {},
-        onPrompt: () => Promise.resolve(""),
-        onCallbackListenerUnavailable: unavailable,
-      })
-      expect(unavailable).toHaveBeenCalledTimes(1)
-      expect(credentials.accountId).toBe("acct_manual_1")
-    } finally {
-      await release()
-    }
-  })
-
-  test("local port 1455 callback wins while manualCode is still pending and manual timeout reports configured minutes", async () => {
-    globalThis.fetch = Object.assign(
-      mock(() =>
-        Promise.resolve(
-          Response.json({
-            access_token: fakeCodexAccessToken,
-            refresh_token: "rt-local",
-            expires_in: 3600,
-          }),
-        ),
-      ),
-      { preconnect: () => {} },
-    )
-
-    const neverManual = Promise.withResolvers<string>()
-    const urlPublished = Promise.withResolvers<string>()
-    const loginPromise = loginCodex({
-      manualCode: neverManual.promise,
-      onAuth: (info) => urlPublished.resolve(info.url),
-      onPrompt: () => Promise.resolve(""),
-    })
-
-    const authUrl = new URL(await urlPublished.promise)
-    const stateParam = authUrl.searchParams.get("state")!
-    let callbackResponse: Response | undefined
-    for (let attempt = 0; attempt < 50; attempt++) {
-      try {
-        callbackResponse = await originalFetch(
-          `http://127.0.0.1:1455/auth/callback?code=local-wins&state=${stateParam}`,
-        )
-        break
-      } catch {
-        await Bun.sleep(5)
-      }
-    }
-    expect(callbackResponse?.status).toBe(200)
-    expect((await loginPromise).accountId).toBe("acct_manual_1")
-
-    // Manual timeout error reflects 5-minute manual window.
-    expect(new CodexOAuthError("callback_timeout", 5).message).toContain(
-      "5 minutes",
-    )
-  })
-
-  test("rejects mismatched state, empty manual input, timeout, and abort", async () => {
-    expect(
-      parseCodexAuthorizationInput(
-        "http://localhost:1455/auth/callback?code=c&state=s",
-      ),
-    ).toEqual({ code: "c", state: "s" })
-
-    const release = await occupyCallbackPort()
-    try {
-      const badStateErr = await loginCodex({
-        manualCode: Promise.resolve(
-          "http://localhost:1455/auth/callback?code=c&state=wrong",
-        ),
-        onAuth: () => {},
-        onPrompt: () => Promise.resolve(""),
-      }).catch((error: unknown) => error)
-      expect(badStateErr).toBeInstanceOf(Error)
-      expect((badStateErr as Error).message).toContain(
-        "Codex OAuth state mismatch",
-      )
-
-      const emptyCodeErr = await loginCodex({
-        manualCode: Promise.resolve("   "),
-        onAuth: () => {},
-        onPrompt: () => Promise.resolve(""),
-      }).catch((error: unknown) => error)
-      expect(emptyCodeErr).toBeInstanceOf(Error)
-      expect((emptyCodeErr as Error).message).toContain(
-        "Missing Codex authorization code",
-      )
-
-      const never = Promise.withResolvers<string>()
-      const timeoutErr = await loginCodex({
-        manualCode: never.promise,
-        manualTimeoutMs: 25,
-        onAuth: () => {},
-        onPrompt: () => Promise.resolve(""),
-      }).catch((error: unknown) => error)
-      expect(timeoutErr).toBeInstanceOf(CodexOAuthError)
-
-      const controller = new AbortController()
-      const abortErr = await loginCodex({
-        manualCode: never.promise,
-        manualTimeoutMs: 60_000,
-        signal: controller.signal,
-        onAuth: () => {
-          setTimeout(() => controller.abort(new Error("Cancelled")), 10)
-        },
-        onPrompt: () => Promise.resolve(""),
-      }).catch((error: unknown) => error)
-      expect(abortErr).toBeInstanceOf(Error)
-      expect((abortErr as Error).message).toContain("Cancelled")
-    } finally {
-      await release()
-    }
   })
 })
 
@@ -548,6 +415,10 @@ describe("OAuth login session manager", () => {
     tokenGate.resolve("gho_secret_token")
     await Bun.sleep(10)
     expect(manager.get("copilot", started.id)?.status).toBe("saving")
+    expect(manager.cancelActive("copilot")).toMatchObject({
+      cancelled: false,
+      session: { id: started.id, status: "saving" },
+    })
     expect(manager.cancel("copilot", started.id).cancelled).toBe(false)
 
     // Finish saving -> succeeded + reload called, never exposes token.

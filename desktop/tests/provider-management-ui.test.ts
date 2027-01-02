@@ -7,6 +7,9 @@ import ProviderManagementModal from '../src/components/ProviderManagementModal'
 import ProviderManagementPanel from '../src/components/ProviderManagementPanel'
 import DashboardPage from '../src/pages/DashboardPage'
 import { LanguageProvider } from '../src/contexts/LanguageContext'
+import { getProviderLogo } from '../src/lib/provider-logo'
+import catalog from '../src/lib/provider-logos.json'
+import { subscriptionProviders } from '../src/lib/subscription-providers'
 import type {
   AppUpdateStatus,
   ProviderManagementConfig,
@@ -288,6 +291,66 @@ function leafDivTexts(): Array<string | null> {
 }
 
 describe('provider management UI', () => {
+  test('resolves offline catalog icons and shares subscription logos by name', () => {
+    for (const [id, svg] of Object.entries(catalog.logos)) {
+      expect(getProviderLogo(id)).toBe(
+        `data:image/svg+xml,${encodeURIComponent(svg)}`,
+      )
+    }
+    for (const [alias, id] of Object.entries(catalog.aliases)) {
+      expect(getProviderLogo(alias)).toBeDefined()
+      expect(getProviderLogo(alias)).toBe(getProviderLogo(id))
+    }
+    for (const [id, provider] of Object.entries(subscriptionProviders)) {
+      expect(getProviderLogo(id)).toBe(provider.logo)
+    }
+    expect(getProviderLogo('GitHub Copilot')).toBe(
+      subscriptionProviders['github-copilot'].logo,
+    )
+    expect(getProviderLogo('OpenAI')).toBe(subscriptionProviders.codex.logo)
+    expect(getProviderLogo('Grok')).toBe(subscriptionProviders.xai.logo)
+    expect(getProviderLogo('Kimi')).toBe(getProviderLogo('kimi-code-plan-cn'))
+    expect(getProviderLogo('DashScope')).toBe(getProviderLogo('alibaba-cn'))
+    expect(getProviderLogo('Open_Router')).toBe(getProviderLogo('openrouter'))
+    expect(getProviderLogo('Z.AI')).toBe(getProviderLogo('zhipuai'))
+    expect(getProviderLogo('constructor')).toBeUndefined()
+    expect(getProviderLogo('my-deepseek')).toBeUndefined()
+  })
+
+  for (const [language, theme, heading] of [
+    ['en', 'light', 'Your providers'],
+    ['zh', 'dark', '已配置的 Provider'],
+  ]) {
+    test(`shows provider logos and keeps custom initials in ${language} / ${theme}`, async () => {
+      win.localStorage.setItem('copilot-api-lang-pref', language)
+      win.document.documentElement.classList.add(theme)
+      getConfig.mockResolvedValue({
+        ...fixture,
+        providers: [
+          ...fixture.providers,
+          { name: 'my-proxy', type: 'anthropic', enabled: true },
+        ],
+      })
+      await render()
+      const list = container.querySelector('nav')!
+      expect(list.textContent).toContain(heading)
+      const logo = list.querySelector('button[aria-label="dashscope"] img')!
+      expect(logo.getAttribute('src') ?? undefined).toBe(
+        getProviderLogo('alibaba-cn'),
+      )
+      expect(logo.getAttribute('alt')).toBe('')
+      expect(logo.classList.contains('dark:invert')).toBe(true)
+      expect(
+        list
+          .querySelector('button[aria-label="codex"] img')
+          ?.getAttribute('src'),
+      ).toBe(subscriptionProviders.codex.logo)
+      const custom = list.querySelector('button[aria-label="my-proxy"]')!
+      expect(custom.querySelector('img')).toBeNull()
+      expect(custom.firstElementChild?.textContent).toBe('M')
+    })
+  }
+
   test('shows token-weighted cache hit rates in the model breakdown', async () => {
     const totals = {
       average_first_token_ms: null,
@@ -523,7 +586,7 @@ describe('provider management UI', () => {
       upstream.dispatchEvent(new Event('change', { bubbles: true }))
     })
     expect(fetchUsage).toHaveBeenLastCalledWith('today', 'team', selected)
-    expect(fetchDaily).toHaveBeenLastCalledWith('today', 'team', selected)
+    expect(fetchDaily).not.toHaveBeenCalled()
     expect(fetchEvents).toHaveBeenLastCalledWith(
       'today',
       1,
@@ -555,6 +618,14 @@ describe('provider management UI', () => {
       upstream.dispatchEvent(new Event('change', { bubbles: true }))
     })
     expect(fetchUsage).toHaveBeenLastCalledWith('today', 'team')
+    const summaryCalls = fetchUsage.mock.calls.length
+    await act(async () => {
+      period.value = 'last_7_days'
+      period.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    expect(fetchDaily).toHaveBeenLastCalledWith('last_7_days', 'team')
+    expect(fetchUsage).toHaveBeenCalledTimes(summaryCalls)
+    expect(upstream.options).toHaveLength(3)
   })
 
   test('falls back to a single cost metric when no costs are recorded', async () => {
@@ -810,6 +881,7 @@ describe('provider management UI', () => {
       getAuthStatus: () => Promise.resolve({ success: true, mode: 'copilot' }),
       getServerStatus: () => Promise.resolve({ running: true }),
       getServerAuthInfo: () => Promise.resolve({ enabled: false }),
+      getCopilotAccounts: () => Promise.resolve([]),
       fetchSubscriptionUsage: () =>
         Promise.resolve({
           provider: 'github-copilot',

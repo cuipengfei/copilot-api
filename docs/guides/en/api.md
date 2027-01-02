@@ -39,7 +39,7 @@ These endpoints mimic the OpenAI API structure.
 | --------------------------- | ------ | ---------------------------------------------------------------- |
 | `POST /v1/responses`        | `POST` | Generates model responses using the OpenAI Responses API format. Supports `Content-Encoding: zstd` request bodies and `provider/model` aliases for `openai-responses` providers. Zstd request decompression is limited to Responses routes, including provider-scoped aliases. For models served through GitHub Copilot's Responses API, a request whose input reaches the `responsesImageSoftLimit` threshold (default: 45 images), counting message and tool-output images, returns `context_length_exceeded` without being sent upstream (`response.failed` when streamed, HTTP `400` otherwise), unless the input ends with `compaction_trigger`. Some Copilot models reject requests with more than 50 images, counting earlier turns, so clients such as Codex compact first. |
 | `POST /v1/chat/completions` | `POST` | Creates a model response for the given chat conversation. Supports `provider/model` aliases for `openai-compatible` providers and can be used without Copilot when the target provider is configured. |
-| `GET /v1/models`            | `GET`  | Lists Copilot models plus enabled provider models using `provider/model-id` IDs. Requests from Codex clients (`User-Agent` beginning with `codex`) receive the merged Codex-format catalog, excluding image-only and decision models. |
+| `GET /v1/models`            | `GET`  | Lists Copilot models plus enabled provider models using `provider/model-id` IDs. Send `x-codex-client: codex` to receive the merged Codex catalog, which excludes image-only and decision models. This header takes precedence over `User-Agent`. The gateway removes it before forwarding requests upstream. Without this marker, the gateway still recognizes `User-Agent` values starting with `codex` (including `codex-copilot-remote/`) or the legacy `copilot-remote/` prefix. |
 | `POST /v1/embeddings`       | `POST` | Creates an embedding vector representing the input text.         |
 | `POST /v1/decisions`        | `POST` | Unified OpenAI Decisions endpoint (also available at `POST /decisions`) for non-streaming `predicate`, `choice`, and `score` probability evaluations. Models advertising `/v1/decisions` (such as `gpt-6-luna-decisions`) pass through natively, while models advertising `/v1/systemone` (such as `microsoft-decision-1-1`) are translated bidirectionally by the gateway (System One routes reject image inputs). Token usage is recorded under `endpoint: "decisions"`. |
 
@@ -142,7 +142,7 @@ Use lowerCamelCase for Gemini request fields such as `generationConfig` and `inl
 | `POST /v1beta/models/<model>:streamGenerateContent` | `POST` | Generates a streaming Gemini response as SSE (`?alt=sse`) or a JSON array. |
 | `POST /v1beta:<action>` | `POST` | Acknowledges Antigravity / GenAI telemetry pings with `{}`. |
 
-The Gemini catalog follows each provider's `agentsModels` selection. It can advertise a `my-gemini-` alias for a selected model that accepts both images and PDF files. Generation resolves that alias to the original model and applies any reasoning level selected in the ID.
+The Gemini catalog follows each provider's `agentsModels` selection. It can advertise a `my-gemini-` alias for a selected model that accepts images. PDF support depends on the model and upstream API. Generation resolves that alias to the original model and applies any reasoning level selected in the ID.
 
 ### Usage Monitoring Endpoints
 
@@ -169,11 +169,13 @@ These endpoints query request usage, costs, and performance saved by the gateway
 | Endpoint | Method | Description |
 | --- | --- | --- |
 | `/token-usage` | `GET` | Usage summary for the selected period. |
-| `/token-usage/daily` | `GET` | Daily usage summaries. |
+| `/token-usage/daily` | `GET` | The period summary plus daily breakdowns in `days`. |
 | `/token-usage/events` | `GET` | Paginated request events. |
 | `/token-usage/sessions` | `GET` | Paginated session summaries. |
 
 All four accept `period`: `today` (default), `this_week`, `last_7_days`, `this_month`, `last_30_days`, or `lifetime`. Legacy `day`, `week`, and `month` values remain accepted. Paginated endpoints also accept `page` (default `1`) and `page_size` (default `20`). These paths have no `/v1` prefix and use regular gateway API key authentication. See [usage monitoring](usage.md#request-timing) for metric definitions.
+
+Only the admin variants `/admin/token-usage` and `/admin/token-usage/daily` include the `upstreamCredentials` filter options.
 
 ### Admin / Configuration Endpoints
 

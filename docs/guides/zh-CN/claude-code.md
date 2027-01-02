@@ -60,7 +60,7 @@ npx @jeffreycao/copilot-api@latest start
 
 - `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "1"` 让 Claude Code 的 `/model` 菜单发现网关模型，参见[官方网关配置说明](https://code.claude.com/docs/en/llm-gateway-connect#add-gateway-models-to-the-model-picker)。当 User-Agent 包含 `claude`（不区分大小写）时，`/v1/models` 会给本身不含 `claude` 的模型名添加 `my-claude-`，保留 provider 前缀，并给所有模型 ID 追加 `[1m]`，不判断上下文大小。例如 `opencode-go/glm-5.3-flash` 返回为 `opencode-go/my-claude-glm-5.3-flash[1m]`，`claude-opus-4-8` 返回为 `claude-opus-4-8[1m]`。Messages 和 token 计数接口会在模型映射及 provider 路由前去掉这个兼容前缀和 `[1m]` 后缀；其他客户端的模型 ID 保持原有格式。
 - 桌面端 **Coding Agent 展示模型** 通过 `agentsModels` 控制 Codex、Claude Code、DeepSeek 和 OpenCode 的发现列表。填写上游原始模型 ID，不加 `my-claude-`、`[1m]` 或网关 provider 前缀。Claude、Codex 和 DeepSeek 始终排除仅输出图片的模型，显式选择也不会展示；OpenCode 可以展示选中的仅输出图片模型，支持图片输入的聊天模型仍可按各客户端的筛选规则展示。
-- 模型显示名包含 provider，例如 `GLM-5.3-Flash (opencode-go)`。已有显示名会作为基础，已有相同 provider 前缀或后缀时不重复添加；Copilot 模型标记为 `github-copilot`。
+- 模型显示名默认包含 provider，例如 `GLM-5.3-Flash (opencode-go)` 和 `Claude Sonnet 4.6 (github-copilot)`。已有显示名会作为基础，已有相同 provider 前缀或后缀时不重复添加。可在 [`config.json`](configuration.md#configuration-configjson) 中将 `showSingleProviderModelSuffix` 设为 `false`（或在桌面端 / Web Console 的**高级配置 → 模型规则**中关闭），当网关仅有一个有效 provider 时在聚合模型接口中省略该后缀；多 provider 网关和单 provider 专用端点 `/:provider/v1/models` 仍始终保留后缀。
 - 请根据需要替换 `ANTHROPIC_DEFAULT_FABLE_MODEL`、`ANTHROPIC_DEFAULT_OPUS_MODEL`、`ANTHROPIC_DEFAULT_SONNET_MODEL` 和 `ANTHROPIC_DEFAULT_HAIKU_MODEL`。插件可按需安装，见 [插件集成](integrations.md#plugin-integrations)。
 
 ### 自动审核与后台请求
@@ -80,6 +80,8 @@ npx @jeffreycao/copilot-api@latest start
 
 - 原生 Claude/OpenCode 会话 headers 用于识别主会话和子 agent。网关不再从消息正文解析历史 `__SUBAGENT_MARKER__` 标记，单独的 `metadata.user_id` 也不会启用 Claude Messages proxy 模式。
 - Messages 转为 Chat Completions 时，`prompt_cache_key` 使用根会话 ID；没有根会话时使用当前会话标识。Messages 转为 Responses 时，在原请求带工具的条件下使用同样的字段。原生 Messages 请求不会添加这个 body 字段。
+
+在桌面端或 Web Console 的客户端接入中可以调整**自动压缩窗口**，最小为 100,000 token，接入模板默认 `400000`。它只影响 Claude Code 何时压缩对话，不会提高上游模型的上下文上限。参见 [Claude Code 环境变量文档](https://code.claude.com/docs/en/env-vars)。
 
 - `CLAUDE_CODE_AUTO_COMPACT_WINDOW`：设置用于自动压缩计算的上下文容量（以 token 为单位）。默认使用模型自身的上下文窗口：标准模型为 200K，扩展上下文模型为 1M。使用 1M 上下文模型（如 `claude-opus-4-6[1m]`）时，可设置一个较低的值（如 `500000`）将窗口视为 500K 用于压缩计算。该值受限于模型的实际上下文窗口上限。`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` 会基于此值的百分比生效。设置此变量可将压缩阈值与状态栏的 `used_percentage` 解耦（后者始终使用模型的完整上下文窗口）。
 

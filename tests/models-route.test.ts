@@ -160,9 +160,6 @@ const bundledCodexModels = (bundledCodexCatalogJson as CodexModelsResponse)
 const bundledCodexSlugs = bundledCodexModels
   .toSorted((a, b) => a.priority - b.priority)
   .map((model) => model.slug)
-const bundledSlugsWithoutCodex = bundledCodexSlugs.filter(
-  (slug) => slug !== "gpt-6.3-astra",
-)
 const CODEX_CATALOG_ETAG = 'W/"catalog-1"'
 
 let codexCatalogModels: Array<Record<string, unknown>> =
@@ -410,6 +407,51 @@ afterEach(() => {
 })
 
 describe("model routes", () => {
+  test.each(["/models", "/v1/models", "/codex/v1/models"])(
+    "serves the native Codex directory for a branded client at %s without forwarding the marker",
+    async (endpoint) => {
+      enableCodexCatalog()
+      const userAgent = "T3Code/0.180.0"
+      const response = await createApp(false).request(
+        endpoint + "?client_version=0.180.0",
+        {
+          headers: {
+            "user-agent": userAgent,
+            "X-Codex-Client": "codex",
+            originator: "T3Code",
+          },
+        },
+      )
+      expect(response.status).toBe(200)
+      const body = (await response.json()) as CodexModelsResponse
+      expect(body.models.map((model) => model.slug)).toContain("gpt-native")
+      expect(body).not.toHaveProperty("data")
+      expect(body.models[0]).not.toHaveProperty("base_instructions")
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      const forwarded = new Headers(fetchMock.mock.calls[0]?.[1]?.headers)
+      expect(forwarded.get("user-agent")).toBe(userAgent)
+      expect(forwarded.get("originator")).toBe("T3Code")
+      expect(forwarded.has("x-codex-client")).toBe(false)
+    },
+  )
+
+  test.each([
+    [{ "user-agent": "copilot-remote/0.180.0" }, true],
+    [{ "user-agent": "opencode/1.0", "x-codex-client": "codex" }, true],
+    [{ "user-agent": "T3Code/1.0", "x-codex-client": "other" }, false],
+    [{ "user-agent": "T3Code/1.0" }, false],
+  ] satisfies Array<[Record<string, string>, boolean]>)(
+    "selects Codex catalog only from the marker or known legacy UA (%j)",
+    async (headers, codex) => {
+      enableCodexCatalog()
+      const response = await createApp(false).request("/v1/models", { headers })
+      expect(response.status).toBe(200)
+      const body: unknown = await response.json()
+      expect(body).toHaveProperty(codex ? "models" : "data")
+      expect(body).not.toHaveProperty(codex ? "data" : "models")
+    },
+  )
+
   test("filters Gemini discovery using Copilot's upstream and client model IDs", async () => {
     state.models = createCopilotModels([
       "claude-haiku-8.5",
@@ -2877,6 +2919,59 @@ describe("model routes", () => {
       }
     },
   )
+  test("advertises Fast and access programs only for their actual catalog targets", async () => {
+    enableCodexCatalog()
+    const paidCapabilities = {
+      default_service_tier: "priority",
+      service_tiers: [
+        { id: "priority", name: "Fast", description: "Priority" },
+      ],
+      additional_speed_tiers: ["fast"],
+      available_access_programs: {
+        cyber: ["standard"],
+        daybreak_availability: "unavailable_for_model",
+      },
+    }
+    Object.assign(codexCatalogModels[0], paidCapabilities)
+    // A native catalog slug can also be explicitly routed back to Codex.
+    codexCatalogModels.push({ ...codexCatalogModels[0], slug: "gpt-mapped" })
+    modelMappings["gpt-mapped"] = "codex/gpt-mapped"
+    const syntheticIds = ["gemini-4-neon", "grok-4.7", "mai-code-2"]
+    state.models = createCopilotModels(["gpt-native", ...syntheticIds])
+    for (const model of state.models.data)
+      model.supported_endpoints = ["/responses"]
+    modelMappings["via-codex"] = ["codex/gpt-native", "gpt-native"]
+    modelMappings["via-copilot"] = ["gpt-native", "codex/gpt-native"]
+    setRouteConfig({ listedModelMappings: ["via-codex", "via-copilot"] })
+
+    const app = createApp()
+    const headers = { "user-agent": "codex-cli/0.180.0" }
+    const getCatalog = async (route: string) => {
+      const response = await app.request(route, { headers })
+      expect(response.status).toBe(200)
+      return ((await response.json()) as CodexModelsResponse).models
+    }
+    const models = await getCatalog("/v1/models")
+    for (const slug of ["gpt-native", "via-copilot", ...syntheticIds]) {
+      const model = models.find((entry) => entry.slug === slug)
+      expect(model).toBeDefined()
+      expect(model).toMatchObject({
+        default_service_tier: null,
+        service_tiers: [],
+        additional_speed_tiers: [],
+      })
+      expect(model).not.toHaveProperty("available_access_programs")
+    }
+    for (const slug of ["codex/gpt-native", "via-codex", "gpt-mapped"]) {
+      expect(models.find((entry) => entry.slug === slug)).toMatchObject(
+        paidCapabilities,
+      )
+    }
+    expect((await getCatalog("/codex/v1/models"))[0]).toMatchObject(
+      paidCapabilities,
+    )
+  })
+
   test("omits default review and reserve aliases while retaining their bare catalog entries", async () => {
     enableCodexCatalog()
     codexCatalogModels = ["codex-auto-review", "gpt-reserve"].map((slug) => ({
@@ -2932,6 +3027,31 @@ describe("model routes", () => {
     })
     expect(((await empty.json()) as CodexModelsResponse).models).toEqual([])
   })
+  test("reads the Copilot model selection once per merged catalog request", async () => {
+    state.models = createCopilotModels(["gpt-first", "gpt-second"])
+    for (const model of state.models.data) {
+      model.supported_endpoints = ["/responses"]
+    }
+    let reads = 0
+    let selection = [" gpt-first ", "gpt-first"]
+    providerConfigs["github-copilot"] = {
+      ...createProviderConfig(
+        "github-copilot",
+        "https://api.githubcopilot.com",
+      ),
+      get agentsModels() {
+        reads++
+        return selection
+      },
+    }
+    const list = () => getDiscoveredModelIds("/v1/models", "codex-cli/1.0.0")
+    expect(await list()).toEqual(["gpt-first"])
+    expect(reads).toBe(1)
+    selection = []
+    expect(await list()).toEqual([])
+    expect(reads).toBe(2)
+  })
+
   test.each(["claude-sonnet-4.6", "claude-sonnet-4-6"])(
     "keeps the Copilot Claude model selected as %s",
     async (selectedId) => {
@@ -3254,7 +3374,6 @@ describe("model routes", () => {
     expect(response.headers.get("etag")).toBeNull()
     const body = (await response.json()) as CodexModelsResponse
     expect(body.models.map((model) => model.slug)).toEqual([
-      ...bundledSlugsWithoutCodex,
       "claude-sonnet-4-6",
     ])
   })
@@ -3593,6 +3712,7 @@ describe("model routes", () => {
   })
 
   test("forwards Codex clients to the fixed Codex models endpoint", async () => {
+    enabledProviders = ["codex"]
     providerConfigs = {
       codex: {
         apiKey: "codex-token",
@@ -3694,6 +3814,7 @@ describe("model routes", () => {
     copilotModels.data[0].supported_endpoints = ["/v1/messages"]
     copilotModels.data[0].capabilities.supports.tool_calls = true
     state.models = copilotModels
+    enabledProviders = ["codex"]
     providerConfigs = {
       codex: {
         apiKey: "codex-token",
@@ -3718,6 +3839,7 @@ describe("model routes", () => {
     }
     expect(body.models.map((model) => model.slug)).toEqual([
       "gpt-native",
+      "codex/gpt-native",
       "claude-sonnet-4-6",
     ])
     expect(
@@ -3803,7 +3925,6 @@ describe("model routes", () => {
       models: Array<Record<string, unknown> & { slug: string }>
     }
     expect(body.models.map((model) => model.slug)).toEqual([
-      ...bundledSlugsWithoutCodex,
       "gpt-responses-http",
       "gpt-responses-websocket",
     ])
@@ -3863,24 +3984,107 @@ describe("model routes", () => {
     })
   })
 
-  test("uses discovered Copilot capabilities for GPT-6.3 Astra without Codex", async () => {
+  test.each(
+    [
+      ["gpt-6.2-astra", "gpt-6.3-astra"],
+      ["gpt-6.2-astra"],
+      ["gpt-6.3-astra"],
+      [],
+    ].map((slugs) => ({ slugs })),
+  )(
+    "lists only eligible advertised Copilot models from the bundled catalog ($slugs)",
+    async ({ slugs }) => {
+      const copilot = createCopilotModels([...slugs, "gpt-5.5"])
+      for (const model of copilot.data) {
+        model.supported_endpoints = ["/responses"]
+        model.capabilities.supports.tool_calls = model.id !== "gpt-5.5"
+        model.capabilities.limits.max_prompt_tokens = 120_000
+      }
+      state.models = copilot
+
+      const response = await createApp().request(
+        "/v1/models?client_version=0.180.0",
+        { headers: { "x-codex-client": "codex" } },
+      )
+      expect(response.status).toBe(200)
+      const body = (await response.json()) as CodexModelsResponse
+      expect(body.models.map((model) => model.slug)).toEqual(
+        bundledCodexSlugs.filter((slug) => slugs.includes(slug)),
+      )
+      for (const slug of slugs) {
+        const bundled = bundledCodexModels.find((model) => model.slug === slug)
+        const model = body.models.find((entry) => entry.slug === slug)
+        expect(bundled).toBeDefined()
+        expect(model).toBeDefined()
+        expect(model?.context_window).toBe(bundled?.context_window)
+        expect(model?.supported_reasoning_levels).toEqual(
+          bundled?.supported_reasoning_levels,
+        )
+        expect(
+          model?.model_messages.instructions_template
+            === bundled?.model_messages.instructions_template,
+        ).toBe(true)
+        expect(model?.service_tiers).toEqual([])
+      }
+      expect(fetchMock).not.toHaveBeenCalled()
+    },
+  )
+
+  test("returns an empty catalog without discovery data or configured providers", async () => {
+    state.models = undefined
+    const response = await createApp().request(
+      "/models?client_version=0.180.0",
+      { headers: { "x-codex-client": "codex" } },
+    )
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({ models: [] })
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  test("does not advertise stale Copilot models when Copilot is disabled", async () => {
+    setRouteConfig({ providers: { "github-copilot": { enabled: false } } })
     const copilot = createCopilotModels(["gpt-6.3-astra"])
     copilot.data[0].supported_endpoints = ["/responses"]
     copilot.data[0].capabilities.supports.tool_calls = true
-    copilot.data[0].capabilities.limits.max_prompt_tokens = 120_000
     state.models = copilot
 
-    const response = await createApp().request("/v1/models", {
-      headers: { "user-agent": "codex-cli/0.177.3" },
-    })
-    const body = (await response.json()) as CodexModelsResponse
-    expect(
-      body.models.find((model) => model.slug === "gpt-6.3-astra"),
-    ).toMatchObject({
-      context_window: 120_000,
-      service_tiers: [],
-    })
+    const response = await createApp().request(
+      "/v1/models?client_version=0.180.0",
+      { headers: { "x-codex-client": "codex" } },
+    )
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({ models: [] })
   })
+
+  test.each([true, false])(
+    "honors Copilot Agents Models for both bundled Astra versions (disabled Codex config: %s)",
+    async (disabledCodexConfig) => {
+      if (disabledCodexConfig) {
+        providerConfigs.codex = {
+          ...createProviderConfig("codex", "https://unused.example"),
+          enabled: false,
+        }
+      }
+      providerConfigs["github-copilot"] = {
+        ...createProviderConfig("github-copilot", "https://unused.example"),
+        agentsModels: ["gpt-6.2-astra", "gpt-6.2-sol"],
+      }
+      const copilot = createCopilotModels(["gpt-6.2-astra", "gpt-6.3-astra"])
+      for (const model of copilot.data) {
+        model.supported_endpoints = ["/responses"]
+        model.capabilities.supports.tool_calls = true
+      }
+      state.models = copilot
+
+      const response = await createApp().request(
+        "/models?client_version=0.180.0",
+        { headers: { "x-codex-client": "codex" } },
+      )
+      expect(response.status).toBe(200)
+      const body = (await response.json()) as CodexModelsResponse
+      expect(body.models.map((model) => model.slug)).toEqual(["gpt-6.2-astra"])
+    },
+  )
 
   test("uses model names for Copilot model descriptions", async () => {
     const copilotModels = createCopilotModels([
@@ -3911,88 +4115,78 @@ describe("model routes", () => {
     ).toBe("gemini-3-pro")
   })
 
-  test("uses the bundled Codex catalog when the Codex provider is missing", async () => {
-    const copilotModels = createCopilotModels(["claude-sonnet-4.6"])
-    copilotModels.data[0].supported_endpoints = ["/v1/messages"]
-    copilotModels.data[0].capabilities.supports.tool_calls = true
-    state.models = copilotModels
-    enabledProviders = ["claude"]
-    providerConfigs = {
-      claude: createProviderConfig("claude", "https://claude.example"),
+  test("uses the bundled catalog only as metadata when another provider is active", async () => {
+    enabledProviders = ["custom"]
+    providerConfigs.custom = {
+      ...createProviderConfig("custom", "https://custom.example"),
+      type: "openai-responses",
+      models: { "gpt-6.3-astra": {} },
     }
+    modelMappings = {
+      "my-astra": "custom/gpt-6.3-astra",
+      "gpt-6.2-astra": "custom/gpt-6.3-astra",
+      "missing-bundled-alias": "gpt-6.2-sol",
+      "missing-codex-alias": "codex/gpt-6.3-astra",
+    }
+    setRouteConfig({ listedModelMappings: Object.keys(modelMappings) })
+    fetchMock.mockImplementationOnce(() =>
+      Promise.resolve(Response.json({ data: [{ id: "gpt-6.3-astra" }] })),
+    )
 
     const response = await createApp().request("/v1/models?client=codex", {
       headers: { "user-agent": "codex-cli/1.0.0" },
     })
-
     expect(response.status).toBe(200)
     const body = (await response.json()) as CodexModelsResponse
-    const synthetic = body.models.find(
-      (model) => model.slug === "claude-sonnet-4-6",
+    expect(body.models.map((model) => model.slug)).toEqual([
+      "custom/gpt-6.3-astra",
+      "my-astra",
+      "gpt-6.2-astra",
+    ])
+    const catalogEntry = bundledCodexModels.find(
+      (model) => model.slug === "gpt-6.3-astra",
     )
+    if (!catalogEntry) throw new Error("Bundled catalog entry missing")
+    for (const model of body.models) {
+      expect(
+        model.model_messages.instructions_template
+          === catalogEntry.model_messages.instructions_template,
+      ).toBe(true)
+      expect(model.context_window).toBe(catalogEntry.context_window)
+    }
+  })
+
+  test("uses the bundled Sol template for synthetic models without advertising Sol", async () => {
+    const copilotModels = createCopilotModels(["claude-sonnet-4.6"])
+    copilotModels.data[0].supported_endpoints = ["/v1/messages"]
+    copilotModels.data[0].capabilities.supports.tool_calls = true
+    state.models = copilotModels
+
+    const response = await createApp().request("/v1/models?client=codex", {
+      headers: { "user-agent": "codex-cli/1.0.0" },
+    })
+    expect(response.status).toBe(200)
+    const body = (await response.json()) as CodexModelsResponse
+    expect(body.models.map((model) => model.slug)).toEqual([
+      "claude-sonnet-4-6",
+    ])
+    const [synthetic] = body.models
     const template = bundledCodexModels.find(
       (model) => model.slug === "gpt-6.2-sol",
     )
-    if (!template) {
-      throw new Error("Bundled Codex catalog has no visible API model")
-    }
-    expect(body.models).toContainEqual(template)
-    expect(body.models.some((model) => model.slug === "gpt-6.3-astra")).toBe(
-      false,
-    )
-    const gpt62Models = body.models.slice(0, 2)
-    expect(gpt62Models.map((model) => model.slug)).toEqual([
-      "gpt-6.2-sol",
-      "gpt-6.2-astra",
-    ])
-    expect(gpt62Models.map((model) => model.context_window)).toEqual([
-      500_000, 272_000,
-    ])
-    for (const model of gpt62Models) {
-      expect(model.max_context_window).toBe(872_000)
-      expect(
-        model.supported_reasoning_levels.map((level) => level.effort),
-      ).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"])
-    }
-    const gpt61Sol = body.models.find((model) => model.slug === "gpt-6.1-sol")
-    expect(gpt61Sol).toMatchObject({
-      context_window: 500_000,
-      default_reasoning_level: "low",
-      input_modalities: ["text", "image"],
-      max_context_window: 872_000,
-      multi_agent_reasoning_effort: "xhigh",
-      supported_in_api: true,
-      visibility: "list",
-    })
-    expect(
-      gpt61Sol?.supported_reasoning_levels.map((level) => level.effort),
-    ).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"])
-    const gpt61Terra = body.models.find(
-      (model) => model.slug === "gpt-6.1-terra",
-    )
-    expect(gpt61Terra).toMatchObject({
-      context_window: 500_000,
-      default_reasoning_level: "low",
-      input_modalities: ["text", "image"],
-      max_context_window: 872_000,
-      multi_agent_reasoning_effort: "xhigh",
-      supported_in_api: true,
-      visibility: "list",
-    })
-    expect(
-      gpt61Terra?.supported_reasoning_levels.map((level) => level.effort),
-    ).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"])
+    expect(template).toBeDefined()
     expect(synthetic).toMatchObject({
       display_name: "claude-sonnet-4.6",
       shell_type: template?.shell_type,
       available_in_plans: template?.available_in_plans,
     })
-    expect(synthetic?.model_messages.instructions_template).toBe(
-      template?.model_messages?.instructions_template,
-    )
+    expect(
+      synthetic.model_messages.instructions_template
+        === template?.model_messages.instructions_template,
+    ).toBe(true)
   })
 
-  test("keeps Codex's persistent level for Copilot models whose catalog entry offers it", async () => {
+  test("keeps the bundled Persistent level in the fallback catalog", async () => {
     const copilotModels = createCopilotModels(["gpt-6.3-astra", "gpt-test"])
     for (const model of copilotModels.data) {
       model.supported_endpoints = ["/responses"]
@@ -4028,7 +4222,7 @@ describe("model routes", () => {
     expect(
       astra?.supported_reasoning_levels.map((level) => level.effort),
     ).toEqual(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"])
-    expect(astra?.context_window).toBe(1_050_000)
+    expect(astra?.context_window).toBe(catalogEntry.context_window)
     expect(astra?.model_messages.persistent_instructions).toBe(
       catalogEntry.model_messages.persistent_instructions,
     )
@@ -4043,39 +4237,123 @@ describe("model routes", () => {
     expect(other?.model_messages.persistent_turn_budget).toBeUndefined()
   })
 
-  test("keeps Copilot Persistent when the live Codex catalog omits the model", async () => {
+  test.each(["0.159.0", "0.180.0"])(
+    "uses matching bundled instructions and keeps Copilot Persistent when the live Codex catalog omits a model (%s)",
+    async (version) => {
+      enableCodexCatalog()
+      const copilotModels = createCopilotModels([
+        "gpt-6.3-astra",
+        "gpt-6-sol",
+        "gpt-test",
+      ])
+      for (const model of copilotModels.data) {
+        model.supported_endpoints = ["/responses"]
+        model.capabilities.supports.tool_calls = true
+        model.capabilities.limits.max_prompt_tokens = 120_000
+        model.capabilities.limits.max_output_tokens = 32_000
+      }
+      copilotModels.data[0].capabilities.supports.reasoning_effort = [
+        "low",
+        "high",
+        "max",
+      ]
+      state.models = copilotModels
+
+      const response = await createApp().request(
+        `/v1/models?client_version=${version}`,
+        { headers: { "user-agent": `codex-cli/${version}` } },
+      )
+      expect(response.status).toBe(200)
+      const body = (await response.json()) as CodexModelsResponse
+      expect(body.models.map((entry) => entry.slug)).toEqual([
+        "gpt-native",
+        "codex/gpt-native",
+        "gpt-6.3-astra",
+        "gpt-6-sol",
+        "gpt-test",
+      ])
+      for (const slug of ["gpt-6.3-astra", "gpt-6-sol"]) {
+        const bundled = bundledCodexModels.find((entry) => entry.slug === slug)
+        const model = body.models.find((entry) => entry.slug === slug)
+        if (!bundled || !model) throw new Error("Missing expected model")
+        expect(
+          model.model_messages.instructions_template
+            === bundled.model_messages.instructions_template,
+        ).toBe(true)
+        expect(model.model_messages.instructions_variables).toEqual(
+          bundled.model_messages.instructions_variables,
+        )
+        if (version === "0.159.0") {
+          expect(
+            model.base_instructions
+              === bundled.model_messages.instructions_template,
+          ).toBe(true)
+        } else {
+          expect(model).not.toHaveProperty("base_instructions")
+        }
+        expect(model.context_window).toBe(120_000)
+        expect(model.max_context_window).toBe(120_000)
+        expect(model.max_output_tokens).toBe(32_000)
+        expect(model.input_modalities).toEqual(["text"])
+      }
+
+      const astra = body.models.find((entry) => entry.slug === "gpt-6.3-astra")
+      const bundled = bundledCodexModels.find(
+        (entry) => entry.slug === "gpt-6.3-astra",
+      )
+      expect(
+        astra?.supported_reasoning_levels.map((level) => level.effort),
+      ).toEqual(["low", "high", "max", "ultra", "persistent"])
+      expect(astra?.model_messages.persistent_instructions).toBe(
+        bundled?.model_messages.persistent_instructions,
+      )
+      expect(astra?.model_messages.persistent_turn_budget).toEqual(
+        bundled?.model_messages.persistent_turn_budget,
+      )
+      const sol = body.models.find((entry) => entry.slug === "gpt-6-sol")
+      expect(
+        sol?.supported_reasoning_levels.map((level) => level.effort),
+      ).not.toContain("persistent")
+      expect(sol?.model_messages.persistent_turn_budget).toBeUndefined()
+      const generic = body.models.find((entry) => entry.slug === "gpt-test")
+      expect(
+        version === "0.159.0" ?
+          generic?.base_instructions
+        : generic?.model_messages.instructions_template,
+      ).toBe("Native instructions")
+    },
+  )
+
+  test("prefers matching live Codex instructions to bundled instructions", async () => {
     enableCodexCatalog()
-    const copilotModels = createCopilotModels(["gpt-6.3-astra"])
-    const [model] = copilotModels.data
-    model.supported_endpoints = ["/responses"]
-    model.capabilities.supports.reasoning_effort = ["low", "high", "max"]
-    model.capabilities.supports.tool_calls = true
-    state.models = copilotModels
+    codexCatalogModels = [
+      { ...createDefaultCodexCatalogModels()[0], slug: "gpt-6-sol" },
+    ]
+    const copilot = createCopilotModels(["gpt-6-sol"])
+    copilot.data[0].supported_endpoints = ["/responses"]
+    copilot.data[0].capabilities.supports.tool_calls = true
+    state.models = copilot
 
-    const response = await createApp().request("/v1/models?client=codex", {
-      headers: { "user-agent": "codex-cli/1.0.0" },
-    })
-
+    const response = await createApp().request(
+      "/v1/models?client_version=0.180.0",
+      { headers: { "x-codex-client": "codex" } },
+    )
     expect(response.status).toBe(200)
     const body = (await response.json()) as CodexModelsResponse
-    expect(body.models.some((entry) => entry.slug === "gpt-native")).toBe(true)
-    const astra = body.models.find((entry) => entry.slug === "gpt-6.3-astra")
-    const bundled = bundledCodexModels.find(
-      (entry) => entry.slug === "gpt-6.3-astra",
-    )
-    expect(
-      astra?.supported_reasoning_levels.map((level) => level.effort),
-    ).toEqual(["low", "high", "max", "ultra", "persistent"])
-    expect(astra?.model_messages.persistent_instructions).toBe(
-      bundled?.model_messages.persistent_instructions,
-    )
-    expect(astra?.model_messages.persistent_turn_budget).toEqual(
-      bundled?.model_messages.persistent_turn_budget,
-    )
+    expect(body.models.map((entry) => entry.slug)).toEqual([
+      "gpt-6-sol",
+      "codex/gpt-6-sol",
+    ])
+    for (const model of body.models) {
+      expect(model.model_messages.instructions_template).toBe(
+        "Native instructions",
+      )
+    }
   })
 
   test("does not add the persistent level to other providers' models with the same ID", async () => {
-    enabledProviders = ["custom"]
+    enableCodexCatalog()
+    enabledProviders.push("custom")
     providerConfigs.custom = createProviderConfig(
       "custom",
       "https://custom.example",
@@ -4498,7 +4776,7 @@ describe("model routes", () => {
       max_context_window: 872_000,
       minimal_client_version: "0.177.0",
       input_modalities: ["text", "image", "audio"],
-      additional_speed_tiers: ["fast"],
+      additional_speed_tiers: [],
     })
     expect(
       astra?.supported_reasoning_levels.map((level) => level.effort),
@@ -5473,6 +5751,462 @@ describe("model routes", () => {
       ...base,
       { id: "multi-target", label: "multi-target", tokens: 128_000 },
     ])
+  })
+
+  test("omits single-provider Copilot suffixes across client endpoints only when showSingleProviderModelSuffix is false", async () => {
+    state.githubToken = "test-github-token"
+    state.copilotToken = "test-copilot-token"
+    state.models = {
+      object: "list",
+      data: [
+        {
+          capabilities: {
+            family: "claude",
+            limits: {
+              max_context_window_tokens: 200_000,
+              max_output_tokens: 32_000,
+              max_prompt_tokens: 180_000,
+            },
+            object: "model_capabilities",
+            supports: {
+              reasoning_effort: ["low", "high"],
+              vision: true,
+            },
+            tokenizer: "o200k_base",
+            type: "chat",
+          },
+          id: "claude-sonnet-4.6",
+          model_picker_enabled: true,
+          name: "Claude Sonnet 4.6",
+          object: "model",
+          preview: false,
+          vendor: "anthropic",
+          version: "test",
+        },
+        {
+          ...createCopilotModels(["gpt-5.4"]).data[0],
+          name: "GPT-5.4",
+        },
+      ],
+    }
+    modelMappings = { "team-sonnet": "claude-sonnet-4.6" }
+
+    const googleApp = new Hono().route("/v1beta/models", googleRoutes)
+    const inspectAllClients = async () => {
+      const app = createApp()
+      const defaultBody = (await (
+        await app.request("/v1/models", {
+          headers: { "user-agent": "curl/8.0" },
+        })
+      ).json()) as { data: Array<Record<string, unknown>> }
+      const claudeBody = (await (
+        await app.request("/v1/models", {
+          headers: { "user-agent": "claude-cli/2.1.258 (external, cli)" },
+        })
+      ).json()) as { data: Array<Record<string, unknown>> }
+      const opencodeBody = (await (
+        await app.request("/v1/models", {
+          headers: { "user-agent": "opencode/2.0" },
+        })
+      ).json()) as { data: Array<OpencodeModel> }
+      const deepseekBody = (await (
+        await app.request("/v1/models", {
+          headers: { "user-agent": "DeepSeek-CLI/1.0" },
+        })
+      ).json()) as { data: Array<Record<string, unknown>> }
+      const googleBody = (await (
+        await googleApp.request("/v1beta/models")
+      ).json()) as { models: Array<{ name: string; displayName: string }> }
+      return {
+        defaultBody,
+        claudeBody,
+        opencodeBody,
+        deepseekBody,
+        googleBody,
+      }
+    }
+
+    // Default (omitted / true) preserves existing provider suffixes.
+    setRouteConfig({ listedModelMappings: ["team-sonnet"] })
+    const defaultResult = await inspectAllClients()
+    expect(
+      defaultResult.defaultBody.data.find(
+        (model) => model.id === "claude-sonnet-4-6",
+      )?.display_name,
+    ).toBe("Claude Sonnet 4.6 (github-copilot)")
+    expect(
+      defaultResult.defaultBody.data.find(
+        (model) => model.id === "github-copilot/gpt-image-2.5-flare",
+      )?.display_name,
+    ).toBe("GPT Image 2.5 Flare (github-copilot)")
+    expect(
+      defaultResult.defaultBody.data.find(
+        (model) => model.id === "team-sonnet",
+      ),
+    ).toMatchObject({
+      display_name: "team-sonnet",
+      name: "team-sonnet",
+    })
+    expect(
+      defaultResult.claudeBody.data.find(
+        (model) => model.id === "claude-sonnet-4-6[1m]",
+      )?.display_name,
+    ).toBe("Claude Sonnet 4.6 (github-copilot)")
+    expect(
+      defaultResult.opencodeBody.data.find(
+        (model) => model.id === "claude-sonnet-4-6",
+      )?.name,
+    ).toBe("Claude Sonnet 4.6 (github-copilot)")
+    expect(
+      defaultResult.opencodeBody.data.find(
+        (model) => model.id === "github-copilot/gpt-image-2.5-flare",
+      )?.name,
+    ).toBe("GPT Image 2.5 Flare (github-copilot)")
+    expect(
+      defaultResult.deepseekBody.data.find(
+        (model) => model.id === "claude-sonnet-4-6",
+      )?.display_name,
+    ).toBe("Claude Sonnet 4.6 (github-copilot)")
+    expect(
+      defaultResult.googleBody.models.find(
+        (model) => model.name === "models/my-gemini-claude-sonnet-4-6-high",
+      )?.displayName,
+    ).toBe("Claude Sonnet 4.6 (github-copilot) (High)")
+
+    // Disabling showSingleProviderModelSuffix omits suffixes on a single-provider gateway.
+    setRouteConfig({
+      listedModelMappings: ["team-sonnet"],
+      showSingleProviderModelSuffix: false,
+    })
+    const singleResult = await inspectAllClients()
+    expect(
+      singleResult.defaultBody.data.find(
+        (model) => model.id === "claude-sonnet-4-6",
+      ),
+    ).toMatchObject({
+      id: "claude-sonnet-4-6",
+      display_name: "Claude Sonnet 4.6",
+    })
+    expect(
+      singleResult.defaultBody.data.find((model) => model.id === "gpt-5.4")
+        ?.display_name,
+    ).toBe("GPT-5.4")
+    expect(
+      singleResult.defaultBody.data.find(
+        (model) => model.id === "github-copilot/gpt-image-2.5-flare",
+      ),
+    ).toMatchObject({
+      id: "github-copilot/gpt-image-2.5-flare",
+      display_name: "GPT Image 2.5 Flare",
+    })
+    expect(
+      singleResult.defaultBody.data.find((model) => model.id === "team-sonnet"),
+    ).toMatchObject({
+      display_name: "team-sonnet",
+      name: "team-sonnet",
+    })
+    expect(
+      singleResult.claudeBody.data.find(
+        (model) => model.id === "claude-sonnet-4-6[1m]",
+      )?.display_name,
+    ).toBe("Claude Sonnet 4.6")
+    expect(
+      singleResult.claudeBody.data.find(
+        (model) => model.id === "my-claude-team-sonnet[1m]",
+      ),
+    ).toMatchObject({
+      display_name: "team-sonnet",
+      name: "team-sonnet",
+    })
+    expect(
+      singleResult.opencodeBody.data.find(
+        (model) => model.id === "claude-sonnet-4-6",
+      )?.name,
+    ).toBe("Claude Sonnet 4.6")
+    expect(
+      singleResult.opencodeBody.data.find(
+        (model) => model.id === "github-copilot/gpt-image-2.5-flare",
+      )?.name,
+    ).toBe("GPT Image 2.5 Flare")
+    expect(
+      singleResult.opencodeBody.data.find((model) => model.id === "team-sonnet")
+        ?.name,
+    ).toBe("team-sonnet")
+    expect(
+      singleResult.deepseekBody.data.find(
+        (model) => model.id === "claude-sonnet-4-6",
+      )?.display_name,
+    ).toBe("Claude Sonnet 4.6")
+    expect(
+      singleResult.googleBody.models.find(
+        (model) => model.name === "models/my-gemini-claude-sonnet-4-6-high",
+      )?.displayName,
+    ).toBe("Claude Sonnet 4.6 (High)")
+    expect(
+      singleResult.googleBody.models.find(
+        (model) => model.name === "models/my-gemini-team-sonnet-high",
+      )?.displayName,
+    ).toBe("team-sonnet (High)")
+  })
+
+  test("omits suffix on aggregated single-provider custom gateway while keeping provider-scoped /:provider/v1/models unchanged", async () => {
+    enabledProviders = ["custom"]
+    providerConfigs.custom = createProviderConfig(
+      "custom",
+      "https://kimi.example",
+    )
+    setRouteConfig({ showSingleProviderModelSuffix: false })
+
+    const app = createApp()
+    const aggregated = (await (
+      await app.request("/v1/models", { headers: { "user-agent": "curl/8.0" } })
+    ).json()) as { data: Array<Record<string, unknown>> }
+    expect(aggregated.data).toHaveLength(1)
+    expect(aggregated.data[0]).toMatchObject({
+      id: "custom/kimi-k2.5",
+      display_name: "Kimi K2.5",
+      name: "Kimi K2.5",
+    })
+
+    const claude = (await (
+      await app.request("/v1/models", {
+        headers: { "user-agent": "claude-cli/2.1" },
+      })
+    ).json()) as { data: Array<Record<string, unknown>> }
+    expect(claude.data).toHaveLength(1)
+    expect(claude.data[0]).toMatchObject({
+      id: "custom/my-claude-kimi-k2.5[1m]",
+      display_name: "Kimi K2.5",
+    })
+
+    const opencode = (await (
+      await app.request("/v1/models", {
+        headers: { "user-agent": "opencode/2.0" },
+      })
+    ).json()) as { data: Array<OpencodeModel> }
+    expect(opencode.data[0]).toMatchObject({
+      id: "custom/kimi-k2.5",
+      name: "Kimi K2.5",
+    })
+
+    const scoped = (await (
+      await app.request("/custom/v1/models", {
+        headers: { "user-agent": "curl/8.0" },
+      })
+    ).json()) as { data: Array<Record<string, unknown>> }
+    expect(scoped.data).toHaveLength(1)
+    expect(scoped.data[0]).toMatchObject({
+      id: "kimi-k2.5",
+      display_name: "Kimi K2.5 (custom)",
+    })
+
+    // Disabling Copilot excludes it from active providers even if tokens/models linger in state.
+    state.githubToken = "test-github-token"
+    state.copilotToken = "test-copilot-token"
+    state.models = createCopilotModels(["gpt-5.4"])
+    setRouteConfig({
+      showSingleProviderModelSuffix: false,
+      providers: { "github-copilot": { enabled: false } },
+    })
+    const disabledCopilot = (await (
+      await app.request("/v1/models", { headers: { "user-agent": "curl/8.0" } })
+    ).json()) as { data: Array<Record<string, unknown>> }
+    expect(disabledCopilot.data).toHaveLength(1)
+    expect(disabledCopilot.data[0]).toMatchObject({
+      id: "custom/kimi-k2.5",
+      display_name: "Kimi K2.5",
+      name: "Kimi K2.5",
+    })
+  })
+
+  test("counts active providers at the gateway level regardless of unauthenticated OAuth, agentsModels, or upstream model-list failures", async () => {
+    state.githubToken = "test-github-token"
+    state.copilotToken = "test-copilot-token"
+    state.models = {
+      object: "list",
+      data: [
+        {
+          ...createCopilotModels(["claude-sonnet-4.6"]).data[0],
+          name: "Claude Sonnet 4.6",
+        },
+      ],
+    }
+    setRouteConfig({ showSingleProviderModelSuffix: false })
+    const app = createApp()
+    const googleApp = new Hono().route("/v1beta/models", googleRoutes)
+
+    // Unauthenticated Codex does not count as an active provider.
+    enabledProviders = ["codex"]
+    providerConfigs.codex = {
+      name: "codex",
+      type: "openai-responses",
+      baseUrl: "https://chatgpt.com/backend-api",
+      apiKey: "codex-token",
+      authType: "oauth2",
+    }
+    codexSetupError = new Error(
+      "Codex credentials not found. Run `copilot-api auth login --provider codex` first.",
+    )
+    const unauthCodex = (await (
+      await app.request("/v1/models", { headers: { "user-agent": "curl/8.0" } })
+    ).json()) as { data: Array<Record<string, unknown>> }
+    expect(
+      unauthCodex.data.find((model) => model.id === "claude-sonnet-4-6")
+        ?.display_name,
+    ).toBe("Claude Sonnet 4.6")
+
+    // An active second provider with agentsModels: [] still counts at the gateway level.
+    codexSetupError = null
+    enabledProviders = ["custom"]
+    providerConfigs = {
+      custom: {
+        ...createProviderConfig("custom", "https://kimi.example"),
+        agentsModels: [],
+      },
+    }
+    for (const userAgent of [
+      "claude-cli/2.1",
+      "opencode/2.0",
+      "DeepSeek-CLI/1.0",
+    ]) {
+      const body = (await (
+        await app.request("/v1/models", {
+          headers: { "user-agent": userAgent },
+        })
+      ).json()) as { data: Array<Record<string, unknown>> }
+      const field = userAgent.startsWith("opencode") ? "name" : "display_name"
+      expect(
+        body.data.some((model) => String(model.id).startsWith("custom/")),
+      ).toBe(false)
+      const sonnet = body.data.find((model) =>
+        String(model.id).startsWith("claude-sonnet-4-6"),
+      )
+      expect(sonnet?.[field]).toBe("Claude Sonnet 4.6 (github-copilot)")
+    }
+    const hiddenGoogle = (await (
+      await googleApp.request("/v1beta/models")
+    ).json()) as { models: Array<{ name: string; displayName: string }> }
+    expect(hiddenGoogle.models).toHaveLength(1)
+    expect(hiddenGoogle.models[0]).toMatchObject({
+      name: "models/claude-sonnet-4-6",
+      displayName: "Claude Sonnet 4.6 (github-copilot)",
+    })
+
+    // Upstream /v1/models failures or empty lists must not flip display names.
+    for (const baseUrl of [
+      "https://bad.example",
+      "https://reject.example",
+      "https://invalid.example",
+    ]) {
+      providerConfigs = {
+        custom: createProviderConfig("custom", baseUrl),
+      }
+      const failedBody = (await (
+        await app.request("/v1/models", {
+          headers: { "user-agent": "curl/8.0" },
+        })
+      ).json()) as { data: Array<Record<string, unknown>> }
+      expect(
+        failedBody.data.find((model) => model.id === "claude-sonnet-4-6")
+          ?.display_name,
+      ).toBe("Claude Sonnet 4.6 (github-copilot)")
+    }
+
+    fetchMock.mockImplementationOnce(() =>
+      Promise.resolve(Response.json({ object: "list", data: [] })),
+    )
+    providerConfigs = {
+      custom: createProviderConfig("custom", "https://empty.example"),
+    }
+    const emptyListBody = (await (
+      await app.request("/v1/models", { headers: { "user-agent": "curl/8.0" } })
+    ).json()) as { data: Array<Record<string, unknown>> }
+    expect(
+      emptyListBody.data.find((model) => model.id === "claude-sonnet-4-6")
+        ?.display_name,
+    ).toBe("Claude Sonnet 4.6 (github-copilot)")
+
+    // Authenticated Copilot with empty state.models still counts alongside a custom provider.
+    state.models = undefined
+    providerConfigs = {
+      custom: createProviderConfig("custom", "https://kimi.example"),
+    }
+    const emptyCopilotBody = (await (
+      await app.request("/v1/models", { headers: { "user-agent": "curl/8.0" } })
+    ).json()) as { data: Array<Record<string, unknown>> }
+    expect(
+      emptyCopilotBody.data.find((model) => model.id === "custom/kimi-k2.5")
+        ?.display_name,
+    ).toBe("Kimi K2.5 (custom)")
+
+    // Two active custom providers without Copilot both keep their suffixes.
+    state.githubToken = undefined
+    state.copilotToken = undefined
+    enabledProviders = ["first", "second"]
+    providerConfigs = {
+      first: createProviderConfig("first", "https://first.example"),
+      second: createProviderConfig("second", "https://second.example"),
+    }
+    const twoCustomBody = (await (
+      await app.request("/v1/models", { headers: { "user-agent": "curl/8.0" } })
+    ).json()) as { data: Array<Record<string, unknown>> }
+    expect(
+      twoCustomBody.data.find((model) => model.id === "first/first-model")
+        ?.display_name,
+    ).toBe("first-model (first)")
+    expect(
+      twoCustomBody.data.find((model) => model.id === "second/second-model")
+        ?.display_name,
+    ).toBe("second-model (second)")
+  })
+
+  test("keeps Codex /v1/models display names unchanged when showSingleProviderModelSuffix is false", async () => {
+    enableCodexCatalog()
+    state.githubToken = "test-github-token"
+    state.copilotToken = "test-copilot-token"
+    state.models = {
+      object: "list",
+      data: [
+        {
+          ...createCopilotModels(["claude-sonnet-4.6"]).data[0],
+          name: "Claude Sonnet 4.6",
+          supported_endpoints: ["/v1/messages"],
+        },
+      ],
+    }
+
+    const fetchCodexCatalog = async () =>
+      (await (
+        await createApp(false).request("/v1/models?client_version=0.166.0", {
+          headers: { "user-agent": "codex-tui/0.166.0" },
+        })
+      ).json()) as CodexModelsResponse
+
+    setRouteConfig({ showSingleProviderModelSuffix: true })
+    const baseline = await fetchCodexCatalog()
+    setRouteConfig({ showSingleProviderModelSuffix: false })
+    const disabled = await fetchCodexCatalog()
+
+    expect(disabled.models).toEqual(baseline.models)
+    expect(
+      disabled.models.find((model) => model.slug === "gpt-native")
+        ?.display_name,
+    ).toBe("GPT Native")
+    expect(
+      disabled.models.find((model) => model.slug === "claude-sonnet-4-6")
+        ?.display_name,
+    ).toBe("Claude Sonnet 4.6")
+
+    // Single-provider Copilot under Codex UA is also unaffected.
+    enabledProviders = []
+    providerConfigs = {}
+    state.codexAccessToken = undefined
+    state.codexAccountId = undefined
+    setRouteConfig({ showSingleProviderModelSuffix: true })
+    const copilotBaseline = await fetchCodexCatalog()
+    setRouteConfig({ showSingleProviderModelSuffix: false })
+    const copilotDisabled = await fetchCodexCatalog()
+    expect(copilotDisabled.models).toEqual(copilotBaseline.models)
   })
 })
 

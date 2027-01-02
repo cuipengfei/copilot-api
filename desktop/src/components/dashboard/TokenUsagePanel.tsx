@@ -20,6 +20,7 @@ import {
 } from './TokenUsageRows'
 import { TraceDrawer, TraceList } from './RequestTraces'
 import { TokenUsageSummaryMetrics } from './TokenUsageSummaryMetrics'
+import { UsageShareButton } from './UsageShareButton'
 import { TokenUsageTrendChart } from './TokenUsageTrendChart'
 import { CompactSelect } from '../ui/FormControls'
 import { InlineLoading, TableSkeleton } from '../ui/LoadingState'
@@ -158,6 +159,13 @@ export function TokenUsagePanel({
               t={t}
             />
           )}
+          <UsageShareButton
+            key={JSON.stringify([period, apiKeyId, upstreamCredential])}
+            summary={
+              !loading && tokenUsage?.period === period ? tokenUsage : null
+            }
+            t={t}
+          />
         </div>
       </div>
 
@@ -551,6 +559,7 @@ export function TokenUsagePanel({
                     <TokenUsageEventRow
                       key={event.id}
                       event={event}
+                      readOnly={readOnly}
                       t={t}
                       onTrace={canViewTraces ? setTraceId : undefined}
                     />

@@ -11,6 +11,7 @@ import {
   getModelMappings,
   getRawProviderConfig,
   listEnabledProviders,
+  shouldShowSingleProviderModelSuffix,
   type ProviderConfig,
   type ResolvedProviderConfig,
 } from "@copilot-api/runtime/config"
@@ -20,6 +21,7 @@ import {
   isGitHubCopilotEnabled,
 } from "@copilot-api/runtime/providers/github-copilot-provider"
 import { createHandlerLogger } from "~/lib/logger"
+import { isRecord } from "~/lib/type-guards"
 import { isDecisionModel } from "~/lib/catalog/decision-models"
 import { withModelDisplayName } from "~/lib/catalog/model-display-name"
 import { toClientModelId } from "~/lib/catalog/models"
@@ -57,10 +59,6 @@ export function getModelSourceId(
     return sourceId
   }
   return getStringField(model, "id")
-}
-
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
 export function firstPositiveInteger(
@@ -128,15 +126,19 @@ function buildLimits(model: Model): Record<string, unknown> {
   return limits
 }
 
-export function normalizeCopilotModel(model: Model): ClientModel {
+export function normalizeCopilotModel(
+  model: Model,
+  options?: { includeProviderSuffix?: boolean },
+): ClientModel {
   const clientId = toClientModelId(model.id)
   const contextWindow =
     model.capabilities?.limits?.max_context_window_tokens ?? 0
+  const includeProviderSuffix = options?.includeProviderSuffix ?? true
   return {
     claude_model_id: contextWindow >= 1_000_000 ? `${clientId}[1m]` : clientId,
     ...withModelDisplayName(
       normalizeModelCapabilities(model),
-      GITHUB_COPILOT_PROVIDER,
+      includeProviderSuffix ? GITHUB_COPILOT_PROVIDER : undefined,
     ),
     id: clientId,
     object: "model",
@@ -237,6 +239,7 @@ function normalizeProviderModel(
   config?: ProviderConfig | null,
   includeImageModels = false,
   includeDecisionModels = false,
+  includeProviderSuffix = true,
 ): ClientModel | null {
   if (!isRecord(model)) {
     return null
@@ -259,7 +262,10 @@ function normalizeProviderModel(
     ?? provider
 
   return {
-    ...withModelDisplayName(model, provider),
+    ...withModelDisplayName(
+      model,
+      includeProviderSuffix ? provider : undefined,
+    ),
     id,
     object: getStringField(model, "object") ?? "model",
     type: getStringField(model, "type") ?? "model",
@@ -275,6 +281,7 @@ function normalizeProviderModels(
   config?: ProviderConfig | null,
   includeImageModels = false,
   includeDecisionModels = false,
+  includeProviderSuffix = true,
 ): Array<ClientModel> {
   return models
     .map((model) =>
@@ -284,6 +291,7 @@ function normalizeProviderModels(
         config,
         includeImageModels,
         includeDecisionModels,
+        includeProviderSuffix,
       ),
     )
     .filter((model): model is ClientModel => model !== null)
@@ -386,19 +394,67 @@ function withProviderImageModels(
   ]
 }
 
-async function getProviderModels(
+type ResolvedEnabledProvider =
+  | { provider: string; status: "resolved"; config: ResolvedProviderConfig }
+  | { provider: string; status: "unavailable" }
+  | { provider: string; status: "error"; error: unknown }
+
+async function resolveEnabledProvider(
   provider: string,
+): Promise<ResolvedEnabledProvider> {
+  try {
+    const config = await resolveProviderConfig(provider, undefined, {
+      skipOAuthSession: true,
+    })
+    return config ?
+        { provider, status: "resolved", config }
+      : { provider, status: "unavailable" }
+  } catch (error) {
+    return { provider, status: "error", error }
+  }
+}
+
+async function getProviderModels(
+  entry: ResolvedEnabledProvider,
   requestHeaders: Headers,
   selectModels?: ProviderModelSelector,
   includeImageModels = false,
   includeDecisionModels = false,
+  includeProviderSuffix = true,
 ): Promise<Array<ClientModel>> {
-  try {
-    const providerConfig = await resolveProviderConfig(provider, undefined, {
-      skipOAuthSession: true,
-    })
-    if (!providerConfig) return []
+  if (entry.status === "unavailable") return []
 
+  const fallbackFromError = (error: unknown): Array<ClientModel> => {
+    if (entry.provider === "codex") {
+      logger.warn("models.provider.skip_error", {
+        provider: entry.provider,
+        error,
+      })
+      return []
+    }
+
+    const fallbackModels = getFallbackProviderModelRecords(
+      entry.provider,
+      "error",
+      { error },
+    )
+    const providerConfig = getRawProviderConfig(entry.provider)
+    return normalizeProviderModels(
+      entry.provider,
+      selectModels?.(providerConfig, fallbackModels) ?? fallbackModels,
+      providerConfig,
+      includeImageModels,
+      includeDecisionModels,
+      includeProviderSuffix,
+    )
+  }
+
+  if (entry.status === "error") {
+    return fallbackFromError(entry.error)
+  }
+
+  try {
+    const { config: providerConfig } = entry
     const upstreamModels =
       providerConfig.name === "codex" ?
         getCodexModels().data.map(normalizeModelCapabilities)
@@ -413,30 +469,18 @@ async function getProviderModels(
       providerConfig,
       includeImageModels,
       includeDecisionModels,
+      includeProviderSuffix,
     )
   } catch (error) {
-    if (provider === "codex") {
-      logger.warn("models.provider.skip_error", { provider, error })
-      return []
-    }
-
-    const fallbackModels = getFallbackProviderModelRecords(provider, "error", {
-      error,
-    })
-    const providerConfig = getRawProviderConfig(provider)
-    return normalizeProviderModels(
-      provider,
-      selectModels?.(providerConfig, fallbackModels) ?? fallbackModels,
-      providerConfig,
-      includeImageModels,
-      includeDecisionModels,
-    )
+    return fallbackFromError(error)
   }
 }
 
 type ModelMappingValue = string | ReadonlyArray<string>
 
-function resolvePrimaryMappedTarget(target: unknown): string | undefined {
+export function resolvePrimaryMappedTarget(
+  target: unknown,
+): string | undefined {
   if (typeof target === "string") {
     const trimmed = target.trim()
     return trimmed || undefined
@@ -557,6 +601,14 @@ export async function getAggregatedModels(
     shared ? Boolean(sharedRuntime?.copilotToken) : isGitHubCopilotAvailable()
   const rawCopilotModels =
     shared ? (sharedRuntime?.models?.data ?? []) : getCopilotModelRecords()
+  const resolvedProviders = await Promise.all(
+    listEnabledProviders().map(resolveEnabledProvider),
+  )
+  const activeProviderCount =
+    (hasCopilot || rawCopilotModels.length > 0 ? 1 : 0)
+    + resolvedProviders.filter((entry) => entry.status !== "unavailable").length
+  const includeProviderSuffix =
+    shouldShowSingleProviderModelSuffix() || activeProviderCount > 1
   const copilotConfig = getRawProviderConfig(GITHUB_COPILOT_PROVIDER)
   const isCopilotImage = (model: Model) =>
     isImageOnlyModel(GITHUB_COPILOT_PROVIDER, model.id, model, copilotConfig)
@@ -568,7 +620,7 @@ export async function getAggregatedModels(
         !isCopilotImage(model)
         && (selectors.includeDecisionModels || !isDecisionModel(model)),
     )
-    .map(normalizeCopilotModel)
+    .map((model) => normalizeCopilotModel(model, { includeProviderSuffix }))
   const rawCopilotImages =
     selectors.includeImageModels && hasCopilot ?
       withProviderImageModels(
@@ -595,16 +647,19 @@ export async function getAggregatedModels(
         ),
         copilotConfig,
         true,
+        false,
+        includeProviderSuffix,
       )
     : []
   const providerModelsByProvider = await Promise.all(
-    enabledProviders.map((provider) =>
+    resolvedProviders.map((entry) =>
       getProviderModels(
-        provider,
+        entry,
         requestHeaders,
         selectors.selectProviderModels,
         selectors.includeImageModels,
         selectors.includeDecisionModels,
+        includeProviderSuffix,
       ),
     ),
   )

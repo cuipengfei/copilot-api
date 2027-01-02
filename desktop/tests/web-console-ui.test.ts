@@ -98,6 +98,8 @@ describe('read-only Console', () => {
   let allowAnonymous = false
   let hasQuota = true
   let models: unknown
+  let clientModels: unknown
+  let events: unknown[]
 
   beforeEach(() => {
     calls.length = 0
@@ -105,6 +107,10 @@ describe('read-only Console', () => {
     offline = false
     allowAnonymous = false
     hasQuota = true
+    events = []
+    clientModels = [
+      { id: 'team-model', name: 'Team model', reasoningEfforts: ['high'] },
+    ]
     models = [
       {
         id: 'alpha-1',
@@ -135,6 +141,11 @@ describe('read-only Console', () => {
           response.headers.set('x-api-key-usage-isolated', String(isolated))
           return response
         }
+        if (path.startsWith('/clients/models?')) {
+          const response = jsonResponse(clientModels)
+          response.headers.set('x-api-key-usage-isolated', String(isolated))
+          return response
+        }
         if (path.startsWith('/usage/')) {
           return hasQuota && path === '/usage/codex' ?
               jsonResponse({
@@ -159,7 +170,7 @@ describe('read-only Console', () => {
             })),
           },
           byModel: [],
-          items: [],
+          items: path.startsWith('/token-usage/events?') ? events : [],
           days: [],
           page: 1,
           total: 11,
@@ -211,6 +222,52 @@ describe('read-only Console', () => {
     await act(async () => button.click())
     await flush()
   }
+
+  test('shows the logo and client portal badge without a console link', async () => {
+    await openReport()
+    const header = container.querySelector('header')!
+    expect(header.querySelector('a')).toBeNull()
+    expect(header.textContent).toContain('CA')
+    expect(header.textContent).toContain('Copilot API')
+    expect(header.textContent).not.toContain('Web Console')
+    expect(header.textContent).toContain('Client Portal')
+    expect(header.textContent).not.toContain('View usage only')
+
+    const wasDark = document.documentElement.classList.contains('dark')
+    await act(async () => {
+      header.querySelector('button')!.click()
+      setSelectValue(findLanguageSelect()!, 'zh')
+    })
+    expect(document.documentElement.classList.contains('dark')).toBe(!wasDark)
+    expect(header.textContent).toContain('用户中心')
+  })
+
+  test('hides Copilot logins in event rows and tooltips from older gateways', async () => {
+    allowAnonymous = true
+    const event = {
+      created_at_ms: Date.now(),
+      model: 'test-model',
+      total_tokens: 1,
+    }
+    events = [
+      {
+        ...event,
+        id: 1,
+        source: 'copilot',
+        user_id: 'private-login',
+        upstream_credential: 'github:private-login',
+      },
+      { ...event, id: 2, source: 'provider', user_id: 'anthropic' },
+    ]
+    await openReport()
+    expect(container.querySelector('td[title="GitHub"]')?.textContent).toBe(
+      'GitHub',
+    )
+    expect(container.innerHTML).not.toContain('private-login')
+    expect(container.querySelector('td[title="anthropic"]')?.textContent).toBe(
+      'anthropic',
+    )
+  })
 
   test('keeps ordinary credentials separate and scopes isolated links to usage', async () => {
     isolated = true
@@ -279,6 +336,25 @@ describe('read-only Console', () => {
     expect(win.location.href).not.toContain('regular')
   })
 
+  test('keeps the portal header and tab controls above the scrolling content', async () => {
+    allowAnonymous = true
+    await openReport()
+    const content = container.querySelector('main')!
+    expect(content.parentElement?.classList.contains('h-dvh')).toBe(true)
+    expect(content.classList.contains('relative')).toBe(true)
+    expect(content.classList.contains('overflow-auto')).toBe(true)
+    expect(content.textContent).toContain('Event details')
+    expect(content.querySelector('header')).toBeNull()
+    const toolbar = content.previousElementSibling!
+    expect(toolbar.textContent).toContain('Token usage')
+    expect(toolbar.textContent).toContain('Refresh')
+    await click('Available models')
+    expect(container.querySelector('main')).not.toBe(content)
+    expect(container.querySelector('main')?.previousElementSibling).toBe(
+      toolbar,
+    )
+  })
+
   test('opens a bookmarked quota tab, refreshes and returns to token usage', async () => {
     win.sessionStorage.setItem('copilot-api.console.usage-key', 'regular')
     await openReport('/?period=month&tab=subscriptions')
@@ -340,6 +416,17 @@ describe('read-only Console', () => {
       expect(container.textContent).toContain('1 of 3 models')
       expect(container.textContent).not.toContain('beta-2')
     }
+    await click('View details')
+    const dialog = container.querySelector<HTMLDialogElement>('dialog[open]')!
+    expect(dialog.textContent).toContain('1 of 3 models')
+    const modalSearch =
+      dialog.querySelector<HTMLInputElement>('input[type=search]')!
+    await act(async () => setInputValue(modalSearch, 'beta'))
+    expect(dialog.textContent).toContain('beta-2')
+    await act(async () => dialog.click())
+    expect(dialog.open).toBe(false)
+    expect(search.value).toBe('acME')
+    expect(calls.map(({ path }) => path)).toEqual(['/models', '/models'])
     await click('Copy')
     expect(writeText).toHaveBeenCalledWith('alpha-1')
     await click('View JSON')
@@ -370,6 +457,7 @@ describe('read-only Console', () => {
     models = []
     await click('Refresh')
     expect(container.textContent).toContain('No models available')
+    expect(container.textContent).not.toContain('View details')
     models = [{ id: 'new-model' }]
     await click('Refresh')
     expect(container.textContent).toContain('new-model')
@@ -379,6 +467,94 @@ describe('read-only Console', () => {
     ).toHaveLength(2)
     expect(container.textContent).toContain(
       'Showing usage for this API key only',
+    )
+  })
+
+  test('includes the current isolated key by default and lets users replace it with a placeholder', async () => {
+    isolated = true
+    await openReport('?tab=clients&period=week')
+    await submitKey('Authorization: Bearer regular')
+    expect(win.location.search).toBe('?period=last_7_days&tab=clients')
+    expect(container.textContent).not.toContain('Subscriptions')
+    expect(calls.at(-1)?.path).toBe(
+      '/clients/models?client=codex&client_version=0.166.0',
+    )
+    expect(calls.at(-1)?.headers.get('authorization')).toBe('Bearer regular')
+    const config = () =>
+      [...container.querySelectorAll('code')]
+        .map((node) => node.textContent)
+        .join('\n')
+    expect(config()).toContain('team-model')
+    expect(config()).toContain('http://127.0.0.1:4141')
+    const includeKey = container.querySelector<HTMLInputElement>(
+      'input[aria-label^="Include the current API key"]',
+    )!
+    expect(includeKey.checked).toBe(true)
+    expect(config()).toContain('regular')
+    expect(config()).not.toContain('YOUR_API_KEY')
+    await act(async () => includeKey.click())
+    expect(config()).toContain('YOUR_API_KEY')
+    expect(config()).not.toContain('regular')
+    await click('Claude Code')
+    expect(calls.at(-1)?.path).toBe('/clients/models?client=claude')
+    expect(config()).toContain('"ANTHROPIC_AUTH_TOKEN": "YOUR_API_KEY"')
+    await act(async () => includeKey.click())
+    expect(config()).toContain('"ANTHROPIC_AUTH_TOKEN": "regular"')
+    expect(config()).not.toContain('Bearer')
+    expect(container.textContent).not.toContain('admin-fixture')
+    expect(calls.some(({ path }) => path.startsWith('/admin'))).toBe(false)
+    await act(async () => includeKey.click())
+    await click('Token usage')
+    await click('Client integrations')
+    expect(config()).toContain('"ANTHROPIC_AUTH_TOKEN": "regular"')
+    await click('Switch API key')
+    expect(config()).toBe('')
+    expect(getStoredAdminKey()).toBe('admin-fixture')
+  })
+
+  test('blocks unavailable client models and signs out if the key expires', async () => {
+    await openReport()
+    await submitKey('x-api-key: regular')
+    clientModels = []
+    await click('Client integrations')
+    expect(container.textContent).toContain(
+      'No models are available for this API key',
+    )
+    expect(container.querySelector('code')).toBeNull()
+    clientModels = {}
+    await click('Refresh')
+    expect(container.textContent).toContain('Could not load the models')
+    expect(container.querySelector('code')).toBeNull()
+    clientModels = [{ id: 'new-model', name: 'New model' }]
+    await click('Refresh')
+    expect(container.textContent).toContain('new-model')
+    expect(calls.at(-1)?.headers.get('x-api-key')).toBe('regular')
+    globalThis.fetch = mock(async () =>
+      jsonResponse({}, 401),
+    ) as unknown as typeof fetch
+    await click('Refresh')
+    expect(container.textContent).toContain('valid regular')
+    expect(
+      win.sessionStorage.getItem('copilot-api.console.usage-key'),
+    ).toBeNull()
+  })
+
+  test('offers anonymous client setup in Chinese dark mode without admin requests', async () => {
+    allowAnonymous = true
+    win.localStorage.setItem('copilot-api-lang-pref', 'zh')
+    win.localStorage.setItem('copilot-api-theme-pref', 'dark')
+    win.localStorage.setItem('copilot-api-web-client-agent', 'opencode')
+    await openReport('?tab=clients')
+    expect(win.document.documentElement.classList.contains('dark')).toBe(true)
+    expect(container.textContent).toContain('客户端接入')
+    expect(container.textContent).toContain('未启用鉴权')
+    expect(
+      [...container.querySelectorAll('pre')].some((block) =>
+        block.textContent?.includes('dummy'),
+      ),
+    ).toBe(true)
+    expect(calls.every(({ path }) => path.startsWith('/token-usage'))).toBe(
+      true,
     )
   })
 

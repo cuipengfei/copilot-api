@@ -130,13 +130,20 @@ export function TokenUsageSessionRow({
 
 export function TokenUsageEventRow({
   event,
+  readOnly = false,
   t,
   onTrace,
 }: {
   onTrace?: (id: string) => void
   event: TokenUsageEventRecord
+  readOnly?: boolean
   t: DashboardTranslateFn
 }) {
+  const user =
+    readOnly && event.source === 'copilot' ?
+      'GitHub'
+    : formatCellText(event.user_id)
+  const credential = readOnly ? undefined : event.upstream_credential
   const total = event.duration_ms
   const review = event.safeguard_duration_ms ?? 0
   const hasReview = total !== null && review > 0 && review <= total
@@ -150,12 +157,7 @@ export function TokenUsageEventRow({
       })
     : undefined
   return (
-    <tr
-      className={`border-b border-line-soft last:border-b-0 ${event.request_id && onTrace ? 'cursor-pointer hover:bg-sunken' : ''}`}
-      onClick={() => {
-        if (event.request_id) onTrace?.(event.request_id)
-      }}
-    >
+    <tr className="border-b border-line-soft last:border-b-0">
       <td
         className="whitespace-nowrap px-2.5 py-1.5 text-ink-soft"
         title={event.created_at_utc}
@@ -164,14 +166,12 @@ export function TokenUsageEventRow({
       </td>
       <td
         className="max-w-[140px] truncate px-2.5 py-1.5 text-ink"
-        title={[formatCellText(event.user_id), event.upstream_credential]
-          .filter(Boolean)
-          .join('\n')}
+        title={[user, credential].filter(Boolean).join('\n')}
       >
-        {formatCellText(event.user_id)}
-        {event.upstream_credential && (
+        {user}
+        {credential && (
           <div className="truncate text-[11px] text-ink-faint">
-            {event.upstream_credential}
+            {credential}
           </div>
         )}
       </td>
@@ -193,9 +193,17 @@ export function TokenUsageEventRow({
       >
         {event.request_id && onTrace ?
           <button
-            className="truncate max-w-full underline decoration-dotted underline-offset-2"
+            className="max-w-full cursor-pointer truncate select-text underline decoration-dotted underline-offset-2"
             title={t('dashboard.traceDetails')}
             type="button"
+            onClick={(click) => {
+              if (
+                click.detail > 0
+                && window.getSelection()?.isCollapsed === false
+              )
+                return
+              if (event.request_id) onTrace(event.request_id)
+            }}
           >
             {event.trace_id}
           </button>

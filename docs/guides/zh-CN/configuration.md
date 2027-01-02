@@ -24,6 +24,7 @@
       "codex": "gpt-6-luna",
       "copilot": "gpt-6-luna"
     },
+    "showSingleProviderModelSuffix": true,
     "contextManagement": {
       "messages": true,
       "responses": false
@@ -82,7 +83,8 @@
   - `apiKey`：模型服务的 API Key。普通 provider 需要填写（除非 `apiKeys` 已提供至少一个有效 Key）；使用 `azure-entra`，或通过 OAuth 登录的内置 `codex`、`xai` provider 不需要填写。支持明文 Key 或 `env:VAR_NAME` 引用进程环境变量（格式无效或环境变量未设置/为空时会记录警告并跳过）。
   - 普通 API Key provider 可用 `apiKeys` 按顺序列出多个上游 Key，同样支持 `env:VAR_NAME` 引用。同时配置 `apiKey` 和 `apiKeys` 时，按 `apiKey` 在前、`apiKeys` 依次在后的顺序合并，自动跳过空值并对解析后的重复 Key 去重。Azure Entra 和 OAuth provider 使用各自的访问令牌。遇到可重试上游错误（`429`/`402`、`401`/`403`、`5xx`、响应头超时或网络故障）时，网关会将失效 Key 放入冷却、切换到下一把健康 Key（单次请求最多尝试 3 次），并将活跃会话固定到最近成功的 Key（有效期 5 分钟）。
   - 可选的 `apiKeyStrategy` 默认为 `"failover"`，按配置顺序选择 Key。设为 `"session-balanced"` 会按会话 ID 的哈希把不同会话分配给健康 Key。同一个根会话优先复用同一把 Key，无会话 ID 时按配置顺序选 Key。冷却和重试规则相同。
-  - `authType`：可选，控制上游认证方式。普通 provider 支持 `x-api-key`、`x-goog-api-key`、`authorization` 和 `azure-entra`。Google provider 默认 `x-goog-api-key`；Anthropic provider 默认 `x-api-key`；OpenAI 兼容和 OpenAI Responses provider 默认 `authorization`。`authorization` 会发送 `Authorization: Bearer <apiKey>`。`azure-entra` 使用 Azure Identity 的 `DefaultAzureCredential` 和 `https://cognitiveservices.azure.com/.default` scope 获取并发送 Bearer token，不需要配置 `apiKey`。Azure OpenAI v1 endpoint 可配置为 `{ "type": "openai-compatible", "baseUrl": "https://<resource-name>.openai.azure.com/openai", "authType": "azure-entra" }`。本地可先执行 `az login`，在 Azure 中可使用托管身份，也可设置标准的 `AZURE_TENANT_ID`、`AZURE_CLIENT_ID` 和 `AZURE_CLIENT_SECRET` 环境变量。`oauth2` 仅用于内置 `codex` 和 `xai` provider，分别由 `auth login --provider codex` 和 `auth login --provider xai` 自动配置。
+  - `authType`：可选，控制上游认证方式。普通 provider 支持 `x-api-key`、`x-goog-api-key`、`authorization` 和 `azure-entra`。Google provider 默认 `x-goog-api-key`；Anthropic provider 默认 `x-api-key`；OpenAI 兼容和 OpenAI Responses provider 默认 `authorization`。`authorization` 会发送 `Authorization: Bearer <apiKey>`。未绑定 Azure 目录时，`azure-entra` 使用 Azure Identity 的 `DefaultAzureCredential` 和 `https://cognitiveservices.azure.com/.default` scope 获取并发送 Bearer token，不需要配置 `apiKey`。Azure OpenAI v1 endpoint 可配置为 `{ "type": "openai-compatible", "baseUrl": "https://<resource-name>.openai.azure.com/openai", "authType": "azure-entra" }`。本地可先执行 `az login`，在 Azure 中可使用托管身份，也可设置标准的 `AZURE_TENANT_ID`、`AZURE_CLIENT_ID` 和 `AZURE_CLIENT_SECRET` 环境变量。`oauth2` 仅用于内置 `codex` 和 `xai` provider，分别由 `auth login --provider codex` 和 `auth login --provider xai` 自动配置。
+  - **通过 models.dev 添加 Azure**。选择“自定义 Provider → Azure”，填写资源地址，例如 `https://my-resource.openai.azure.com/openai`。预设会设置 `modelsDevProviderId: "azure"`，使用网关所在机器的 Microsoft Entra 身份，令牌作用域为 `https://ai.azure.com/.default`。模型 ID 请填写 Azure 部署名。协议优先使用模型单独配置的类型，其次使用目录标注的协议。部署名无法识别时使用 Provider 默认协议。
   - `accountId`：用于内置 `codex` 和 `xai` provider，记录当前选中的账号。CLI 或桌面端切换账号时自动更新。
   - `accountStrategy`：用于 `providers.github-copilot`、`providers.codex` 和 `providers.xai` 下保存的 OAuth 账号。默认值 `"default"` 使用手动选中的账号。登录后，可在相应 provider 配置中加入 `"accountStrategy": "session-balanced"`。网关优先按根会话 ID 分配账号，其次使用会话亲和 ID。两者都没有时，继续使用手动选中的账号。GitHub Copilot 的启动参数和环境变量令牌仍优先。
   - `accountStrategy` 和 `apiKeyStrategy` 都支持 `"client-key-balanced"`。使用同一个网关 API Key 的不同会话优先走同一个上游 OAuth 账号或 API Key。没有网关 Key 时按会话分配。
@@ -95,7 +97,7 @@
     - `topK`：可选，当请求未指定时使用的默认 `top_k`。
     - `extraBody`：给发往模型服务的请求补充参数；客户端已经传入的同名参数优先。OpenAI 兼容 provider 可用它配置 `enable_thinking`、`preserve_thinking`、`reasoning_effort` 等字段。`thinking_budget` 是 OpenAI 兼容 provider 的特殊覆盖项：配置在 `extraBody` 后，会在 Anthropic `thinking.budget_tokens` 翻译之后强制写入，并覆盖请求派生出的预算值。对于 provider name 为 `dashscope` 或 `baseUrl` 包含 `aliyuncs.com` 的 provider，请求派生的 `thinking_budget`（来自 Anthropic `thinking.budget_tokens`）会转发给上游；其他 OpenAI 兼容 provider 会移除请求派生的 `thinking_budget`，但 `extraBody` 中的 `thinking_budget` 仍然生效。对于 DashScope provider，当 `preserve_thinking` 未在 `extraBody` 或请求体中显式设置时，默认为 `true`。
     - `pricing`：模型的 Token 单价，用于估算费用。币种由 `pricingCurrency` 指定，单位为每 100 万 Token。支持 `input`、`output`、`cachedInput`（隐式缓存读）、`explicitCachedInput`（显式缓存读）和 `cacheCreationInput`。如需按输入 token 总量分档，可用带 `maxInputTokens` 的 `tiers`。分时计费可配置 `offPeak` 声明闲时单价，并用 `peakWindows` 声明忙时时段：每项包含 UTC 当日分钟数 `startMinuteUtc`（含）、`endMinuteUtc`（不含），可选 `weekdays` 为 ISO 星期号（1 表示周一，7 表示周日）。未配置 `peakWindows` 时不使用闲时价格。未配置单价时使用匹配目录的 models.dev 价格。
-    - `contextCache`：可选，provider name 为 `dashscope` 或 `baseUrl` 包含 `aliyuncs.com` 时默认 `true`，其他 OpenAI 兼容 provider 默认 `false`。仅对名称包含 `qwen`（不区分大小写）且不含 `/` 的模型启用阿里云百炼/DashScope 显式缓存，注入 `cache_control: { "type": "ephemeral" }`。标记前两条可缓存的 system 消息和最后一条可缓存的非 system 消息；消息须使用支持的角色，且 content 为非空字符串或非空数组。标记字符串 content 时会把 `system` / `user` / `assistant` / `tool` 消息转换为 text content part 数组；已有数组 content 则标记最后一个 part。如果模型本身已经支持隐式缓存，或上游不支持该显式缓存扩展字段，可在模型配置中设为 `false`。支持相同显式缓存扩展的非 DashScope provider 可设为 `true`。同时适用于 `/v1/messages` 和 `/v1/chat/completions` 路由。
+    - `contextCache`（可选）控制阿里云百炼（DashScope）的显式上下文缓存。provider 名称为 `dashscope` 或 `baseUrl` 包含 `aliyuncs.com` 时默认 `true`，其他 OpenAI 兼容 provider 默认 `false`。开启后，仅当发往上游的模型名包含 `qwen`（不区分大小写）且不含 `/` 时，网关才会添加 `cache_control: { "type": "ephemeral" }`。只有角色受支持且 `content` 为非空字符串或非空数组的消息才可标记。网关选取前 2 条符合条件的 `system` 消息，以及 `user`、`assistant` 和 `tool` 角色中最后 1 条符合条件的非 system 消息，合计最多标记 3 个内容块。对于选中的消息，字符串 `content` 会转换为 text part 数组；无论是转换后的数组还是已有数组，都只标记最后一个 part。如果模型已支持隐式缓存或上游不接受该显式缓存扩展字段，可设为 `false`。支持相同扩展的非 DashScope provider 可设为 `true`。此设置同时适用于 `/v1/messages` 和 `/v1/chat/completions` 路由。
     - `supportPdf`：可选，覆盖 OpenCode 模型发现和 Messages 到 Chat Completions 转换时的 PDF/document 支持能力。未配置时，识别匹配的 models.dev 模型 `modalities.input` 中的 `pdf`（遵循 `modelsDevProviderId`）、Copilot 实时模型的 `application/pdf` 媒体类型，以及 `codex` provider 的默认支持；其余情况为 `false`。设为 `true` 时发送 file part，设为 `false` 时即使目录支持 PDF 也会转成提示文本。
     - `toolContentSupportType`：可选，配置该模型的 tool result content 支持能力，值为 `array`、`image`、`pdf` 的数组。provider 侧未配置时默认只发送 string tool content。PDF 支持已启用但这里不包含 `pdf` 时，tool result 里的 file part 会被转成 user role 消息。Copilot 主链路同样默认只发送 string tool content，因为部分 Copilot 模型也不支持数组或图片形式的 tool content。
     - `type`：可选，按模型覆盖 provider 的协议类型。支持 `anthropic`、`openai-compatible`、`openai-responses` 和 `google`。设置后，provider 的 `/v1/messages` 路由会使用该模型的 type 替代 provider 级别的 type 进行请求路由、认证头解析和上游端点选择。适用于 OpenCode Go 等上游对不同模型同时支持 OpenAI 兼容和 Anthropic Messages API 的 provider。只有未显式配置 `authType`，且服务未使用 Azure Entra 或 OAuth 认证时，才采用覆盖后协议的默认认证头（Anthropic 为 `x-api-key`，Google 为 `x-goog-api-key`，OpenAI 兼容/Responses 为 `authorization`）。显式配置的 `authType`、Entra bearer 凭据和 OAuth 认证方式保持不变。
@@ -149,6 +151,8 @@
 
 - **compactUseSmallModel：** 默认 `true`。Copilot Messages 流程中识别到的压缩请求使用 `smallModels.copilot`，该值为空时回退到 `gpt-6-luna`。设为 `false` 可让压缩请求保留原模型；此开关不影响标题请求切换或预热处理。
 
+- **showSingleProviderModelSuffix：** 默认为 `true`，保持聚合模型显示名中的 `(<provider>)` 后缀。设为 `false`（或在桌面端 / Web Console **高级配置 → 模型规则**中关闭**单服务商显示模型后缀**）后，当网关仅有一个有效生效的 provider 时会省略该后缀。有效 provider 在网关级计数，不依赖客户端 `agentsModels` 筛选或 API Key `allowedModels` 过滤，因此各客户端显示名保持一致，也不会因上游模型列表请求失败而跳变。多 provider 网关、模型 ID、路由、模型映射别名、单 provider 专用端点 `/:provider/v1/models` 及 Codex 目录行为均不受影响。
+
 - **claudeAutoModel：** Claude Code 后台自动审核使用的模型，作用于 `/v1/messages` 和 provider 的 Messages 路由。
 
   网关只处理符合以下全部条件的 security-monitor 请求：没有工具，`stop_sequences` 为 `["</block>"]`，且 system 文本块以 `You are a security monitor for autonomous AI coding agents.` 开头。
@@ -187,7 +191,7 @@
 
 - **useMessagesApi：** 当为 `true` 时，声明了 Copilot 原生 `/v1/messages` 端点的模型会使用 Messages API。如果所选模型未声明 Messages 端点或关闭了该配置，网关会在模型声明了 Responses 端点时使用 Responses，否则在模型支持时回退到 Chat Completions。设为 `false` 可跳过原生 Messages 路由。默认值为 `true`。
 
-- **`useCopilotChatImageUploads`** 默认为 `false`。在桌面端 **高级配置 → 请求设置** 中打开 **Copilot 图片附件上传** 后，不论请求大小，GitHub Copilot Chat Completions 都会尝试将最后一条用户消息中受支持的 Base64 图片（单图解码后不超过 15 MiB）上传到 GitHub，成功后以附件链接发送。支持 GitHub.com Copilot 节点（含 OpenCode OAuth 模式）及专用 `.ghe.com` 租户（`uploads.<tenant>.ghe.com`），需使用 GitHub OAuth token（`gho_*`）；旧版 GitHub App token（`ghu_*`）在重新登录前会自动回退内联图片，自定义上游和非 `.ghe.com` 自建企业域名仍使用内联图片。
+- **`useCopilotChatImageUploads`** 默认为 `false`。在桌面端 **高级配置 → 请求设置** 中打开 **Copilot 图片附件上传** 后，不论请求大小，GitHub Copilot Chat Completions 都会尝试将最近一轮用户消息（最后一条 `assistant` 消息之后的全部 `user` 消息，含并行工具结果中转为 `user` 消息的图片）中受支持的 Base64 图片（单图解码后不超过 15 MiB）上传到 GitHub，成功后以附件链接发送；更早轮次的图片会在后续轮次中复用同账号的缓存附件链接，未命中缓存则保持内联。支持 GitHub.com Copilot 节点（含 OpenCode OAuth 模式）及专用 `.ghe.com` 租户（`uploads.<tenant>.ghe.com`），需使用 GitHub OAuth token（`gho_*`）；旧版 GitHub App token（`ghu_*`）在重新登录前会自动回退内联图片，自定义上游和非 `.ghe.com` 自建企业域名仍使用内联图片。
 
 - **`useCopilotResponsesImageUploads`** 默认为 `false`。在桌面端 **高级配置 → 请求设置** 中打开 **Copilot Responses 图片附件上传** 后，GitHub Copilot Responses 只会上传最近一轮用户消息及其后续工具结果中受支持的 Base64 图片（单图解码后不超过 15 MiB）。已上传的工具图片作为 `user` 消息发送，工具结果保留。更早的图片在后续轮次或 WebSocket 重连时复用缓存链接，未命中缓存则保持内联。与 `useCopilotChatImageUploads` 共用相同的 GitHub OAuth token（`gho_*`）、节点支持、附件缓存与内联回退规则。附件缓存默认存入 SQLite，启用 [PostgreSQL 用量存储](cluster.md#migration)后通过 PostgreSQL 共享。
 

@@ -1,11 +1,16 @@
 ---
-import { ArrowUpRight, ChevronDown, Container, Download, Languages, Sun, Moon, Terminal, Copy, Plus, Menu } from "@lucide/astro"
+import { ArrowUpRight, Check, ChevronDown, CirclePlay, Container, Download, Languages, Smartphone, Sun, Moon, Terminal, Copy, Plus, Menu } from "@lucide/astro"
 import github from "@lobehub/icons-static-svg/icons/github.svg?url"
 import logo from "../../../desktop/assets/tray-icon-colored.svg?url"
 import keys from "../../../docs/screenshots/desktop-api-keys.png"
 import clients from "../../../docs/screenshots/desktop-client-integrations.png"
 import providers from "../../../docs/screenshots/provider-management.png"
 import usage from "../../../docs/screenshots/desktop-token-usage.png"
+import trace from "../../../docs/screenshots/read-only-usage-trace.png"
+import mappings from "../../../docs/screenshots/website-model-mappings.png"
+import advanced from "../../../docs/screenshots/website-advanced-settings.png"
+import remoteDemo from "../media/copilot-remote-mobile-en.mp4?url"
+import remotePoster from "../media/copilot-remote-poster.webp"
 import { resolveDesktop } from "../desktop"
 import { repository, commands, copy } from "../content"
 import Gateway from "./Gateway.astro"
@@ -19,8 +24,9 @@ const base = import.meta.env.BASE_URL
 const english = new URL(base, Astro.site)
 const chinese = new URL("zh/", english)
 const docs = `${repository}/blob/dev/docs/guides/${lang}/`
-const nav = ["features", "start", "faq"]
-const screenshots = [keys, providers, clients, usage]
+const nav = ["features", "start", "remote", "faq"]
+const remoteGuide = `${repository}/blob/dev/packages/remote/README${lang === "en" ? "" : ".zh-CN"}.md#tailscale-quick-start`
+const screenshots = [keys, providers, clients, usage, trace, mappings, advanced]
 const { version, installers } = resolveDesktop(process.env.DESKTOP_RELEASES)
 const release = `${repository}/releases`
 ---
@@ -89,6 +95,7 @@ const release = `${repository}/releases`
           </div>
           <a href={docs + "docker.md"}><Container size={20} />Docker</a>
         </div>
+        <a class="scenario-link" href={base + (lang === "en" ? "" : "zh/") + "guides/codex-copilot/"}>{t.scenario}<ArrowUpRight size={15}/></a>
         <Gateway lang={lang} docs={docs} />
       </div>
       <section id="features" class="section">
@@ -103,7 +110,9 @@ const release = `${repository}/releases`
             {t.tabs.map(([, title, text], i) => (
               <figure>
                 <figcaption><h3>{title}</h3><p>{text}</p></figcaption>
-                <a href={screenshots[i].src} aria-label={title}><img {...screenshots[i]} alt={title} loading="lazy" /></a>
+                <a href={screenshots[i].src} aria-label={title}>
+                  <img {...screenshots[i]} alt={title} loading="lazy" fetchpriority={i === 0 ? "auto" : "low"} />
+                </a>
               </figure>
             ))}
           </fieldset>
@@ -134,6 +143,33 @@ const release = `${repository}/releases`
           </ol>
         </div>
       </section>
+      <section id="remote" class="section" aria-labelledby="remote-heading">
+        <div class="wrap grid items-center gap-10 md:grid-cols-[3fr_2fr]">
+          <div>
+            <p class="eyebrow flex items-center gap-2"><Smartphone size={19}/>Copilot Remote</p>
+            <h2 id="remote-heading">{t.remote.heading}</h2>
+            <p class="mt-5 text-lg">{t.remote.intro}</p>
+            <ul class="my-7 grid gap-3">
+              {t.remote.features.map(feature =>
+                <li class="flex items-start gap-3"><Check size={18} aria-hidden="true"/>{feature}</li>
+              )}
+            </ul>
+            <div class="remote-actions flex flex-wrap gap-3">
+              <a href={remoteGuide}>{t.remote.start}<ArrowUpRight size={17}/></a>
+              <a href="#remote-demo"><CirclePlay size={19}/>{t.remote.watch}</a>
+            </div>
+            <p class="remote-official">{t.remote.official}<a href="https://learn.chatgpt.com/docs/mobile">{t.remote.link}</a>{t.remote.suffix}</p>
+          </div>
+          <div class="remote-preview">
+            <video id="remote-demo" controls playsinline preload="none" poster={remotePoster.src}
+              width="1080" height="1920" aria-label={t.remote.demo}>
+              <source src="https://github.com/user-attachments/assets/8c1a8851-c362-42cf-a008-91a5a9d98f57" type="video/mp4"/>
+              <source src={remoteDemo} type="video/mp4"/>
+            </video>
+            <p>{t.remote.demo}</p>
+          </div>
+        </div>
+      </section>
       <section id="faq" class="section">
         <div class="wrap">
           <h2>{t.questions}</h2>
@@ -151,6 +187,7 @@ const release = `${repository}/releases`
         <a class="brand mr-auto" href="#top"><img src={logo} width="28" height="28" alt="" />Copilot API</a>
         <a href={docs + "usage.md"}>{t.usageGuide}</a>
         <a href={docs + "README.md"}>{t.docs}</a>
+        <a href={base + (lang === "en" ? "" : "zh/") + "privacy/"}>{t.privacy}</a>
         <a href={repository}>GitHub</a>
         <a href={repository + "/blob/dev/LICENSE"}>MIT</a>
       </div>

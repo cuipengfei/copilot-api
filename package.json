@@ -1,8 +1,8 @@
 {
   "$schema": "https://json.schemastore.org/package.json",
   "name": "@jeffreycao/copilot-api",
-  "version": "2.11.6",
-  "description": "Universal local AI gateway & desktop app for Claude Code, Codex, OpenCode, and Antigravity (AGY) — unify GitHub Copilot, Codex, xAI, Gemini & third-party providers via OpenAI, Anthropic, and Gemini APIs.",
+  "version": "2.11.15",
+  "description": "Universal local AI gateway & desktop app for Claude Code, Codex, OpenCode, and Antigravity. Unify GitHub Copilot, Codex, xAI, Gemini & third-party providers. Continue local Codex sessions from your phone with Copilot Remote.",
   "keywords": [
     "ai-gateway",
     "desktop-app",
@@ -11,9 +11,7 @@
     "codex",
     "opencode",
     "antigravity",
-    "openai-responses",
-    "anthropic-compatible",
-    "gemini-api"
+    "codex-remote"
   ],
   "homepage": "https://github.com/caozhiyuan/copilot-api",
   "bugs": "https://github.com/caozhiyuan/copilot-api/issues",
@@ -65,6 +63,7 @@
     "build:native:windows:medium": "bun -e \"if (process.platform !== 'win32') throw new Error('Windows only')\" && bun run build:native && icacls.exe ./dist-native/copilot-api-native.exe /setintegritylevel M /L",
     "build:web": "bun run --cwd desktop build:web",
     "build:website": "bun run --cwd website build",
+    "build:remote": "bun run --cwd packages/remote build",
     "check:all": "bun run lint:all --fix && bun run build && bun run build:desktop && bun run test:full && bun run typecheck:all && bun run lint:all",
     "dev": "NODE_USE_SYSTEM_CA=1 bun run --watch ./src/main.ts",
     "dev:website": "bun run --cwd website dev",
@@ -75,17 +74,20 @@
     "lint:desktop": "bun run --cwd desktop lint",
     "prepack": "bun run build",
     "prepare": "simple-git-hooks",
+    "remote": "bun run build:remote && bun ./packages/remote/dist/cli.js",
     "release": "bumpp && bun publish --access public",
     "start": "NODE_USE_SYSTEM_CA=1 NODE_ENV=production bun run ./src/main.ts",
     "start:web": "bun run build:web && bun run start start",
     "test": "NO_COLOR=1 bun run test:isolated-env test --isolate",
     "test:changed": "NO_COLOR=1 bun tests/run-changed-tests.ts",
-    "test:full": "NO_COLOR=1 bun run test:isolated-env test --isolate --parallel=4 --path-ignore-patterns= tests packages/core/tests packages/cluster/tests packages/runtime/tests desktop/tests plugin website/tests",
+    "test:full": "NO_COLOR=1 bun run test:isolated-env test --isolate --parallel=4 --path-ignore-patterns= tests packages/core/tests packages/cluster/tests packages/runtime/tests packages/remote/tests desktop/tests plugin website/tests",
     "test:isolated-env": "isolated_env() ( unset COPILOT_API_POSTGRES_URL COPILOT_API_REDIS_URL COPILOT_API_CONFIG_ENCRYPTION_KEY COPILOT_API_SHARED_OAUTH && dir=$(mktemp -d /tmp/copilot-api-isolated.XXXXXX) && trap 'rm -rf -- \"$dir\"' EXIT && mkdir -p \"$dir/home\" \"$dir/cache\" && HOME=\"$dir/home\" XDG_CACHE_HOME=\"$dir/cache\" COPILOT_API_TEST_HOME=\"$dir/home\" COPILOT_API_SQLITE_DB_PATH=:memory: COPILOT_API_HOME=\"$dir/home\" COPILOT_API_LOG_DIR=\"$dir/log\" bun \"$@\" ); isolated_env",
     "test:packages": "bun run test packages/core/tests packages/cluster/tests packages/runtime/tests",
+    "test:remote": "bun run --cwd packages/remote test",
     "typecheck": "tsc",
-    "typecheck:all": "bun run typecheck && bun run typecheck:packages && bun run --cwd desktop typecheck && bun run --cwd website typecheck",
+    "typecheck:all": "bun run typecheck && bun run typecheck:packages && bun run --cwd desktop typecheck && bun run --cwd website typecheck && bun run typecheck:remote",
     "typecheck:packages": "bun run --cwd packages/core typecheck && bun run --cwd packages/cluster typecheck && bun run --cwd packages/runtime typecheck",
+    "typecheck:remote": "bun run --cwd packages/remote typecheck",
     "typecheck:desktop": "bun run --cwd desktop typecheck"
   },
   "simple-git-hooks": {
@@ -98,8 +100,12 @@
   },
   "overrides": {
     "@hono/node-server": "^2.1.13",
+    "css-select": "^7.0.0",
+    "domutils": "^4.1.2",
+    "js-yaml": "^4.3.3",
     "node-gyp": "^13.2.0",
-    "tar": "^8.1.9"
+    "tar": "^8.1.9",
+    "ws": "^8.23.4"
   },
   "dependencies": {
     "@azure/identity": "^4.14.1",

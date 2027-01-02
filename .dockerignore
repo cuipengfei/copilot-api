@@ -39,9 +39,13 @@ desktop/electron/
 desktop/tests/
 desktop/build/
 desktop/assets/
+!desktop/assets/tray-icon-colored.svg
 desktop/scripts/
 website/*
 !website/package.json
+# Remote is shipped independently; only its workspace manifest is needed by Bun.
+packages/remote/*
+!packages/remote/package.json
 
 # OS/editor files
 .DS_Store

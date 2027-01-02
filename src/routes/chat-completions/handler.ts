@@ -15,6 +15,7 @@ import {
 } from "~/lib/http/chat-completions-stream"
 import { requestContext } from "~/lib/http/request-context"
 import type { State } from "@copilot-api/runtime/state"
+import { isRecord } from "~/lib/type-guards"
 import { recordChatCompletionFirstToken } from "~/lib/http/first-token"
 import {
   colorizeModel,
@@ -505,8 +506,4 @@ const normalizeToolParameters = (tool: Tool): Tool => {
       parameters: normalizeToolSchema(value.function.parameters),
     },
   }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
 }

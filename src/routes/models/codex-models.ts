@@ -11,10 +11,9 @@ import {
   resolveCodexCatalogCompatibility,
   serializeCodexModelCatalog,
 } from "~/lib/catalog/codex-model-catalog"
-import {
-  getProviderAgentModels,
-  isProviderAgentModelVisible,
-} from "@copilot-api/runtime/config/provider-management"
+import { parseProviderModelAlias } from "~/lib/catalog/provider-model"
+import { isRecord } from "~/lib/type-guards"
+import { getVisibleProviderAgentModels } from "@copilot-api/runtime/config/provider-management"
 import { createHandlerLogger } from "~/lib/logger"
 import { stripInternalRequestHeaders } from "~/lib/http/internal-headers"
 import { resolveProviderConfig } from "~/lib/providers/provider-resolver"
@@ -33,7 +32,7 @@ import type {
 import {
   appendMappedModels,
   isImageOnlyModel,
-  isRecord,
+  resolvePrimaryMappedTarget,
 } from "~/routes/models/model-discovery"
 import fallbackCodexCatalogJson from "~/routes/models/models.json"
 import { forwardCodexModels } from "~/services/codex/get-models"
@@ -82,11 +81,6 @@ const FALLBACK_BASE_INSTRUCTIONS =
   )?.model_messages.instructions_template
   ?? ""
 
-interface MergedCodexModelsOptions {
-  includeCodexProviderAliases?: boolean
-  codexProviderName?: string
-}
-
 interface CodexCatalogResult {
   catalog: CodexModelsResponse
   cacheFor?: { accountId: string; version: string }
@@ -134,6 +128,7 @@ export async function handleCodexModelsProxy(
   }
   const { catalog } = upstream
   const providerConfig = getRawProviderConfig("codex")
+  const selection = getVisibleProviderAgentModels(providerConfig)
   return createCodexCatalogResponse(
     c,
     {
@@ -141,10 +136,10 @@ export async function handleCodexModelsProxy(
       models: catalog.models.filter(
         (model) =>
           !isImageOnlyModel("codex", model.slug, model, providerConfig)
-          && isProviderAgentModelVisible(providerConfig, model.slug),
+          && (selection === undefined || selection.has(model.slug)),
       ),
     },
-    new Set(getProviderAgentModels(providerConfig)),
+    selection ?? new Set(),
     FALLBACK_CODEX_MODELS[0].model_messages,
     upstream,
   )
@@ -152,19 +147,13 @@ export async function handleCodexModelsProxy(
 
 export async function handleCodexModels(c: Context): Promise<Response> {
   const enabledProviders = listEnabledProviders()
-  const codexProviderName = enabledProviders.find(
-    (provider) => provider === "codex",
-  )
   return await handleMergedCodexModels(
     c,
     getSyntheticCodexModels(
       stripInternalRequestHeaders(c.req.raw.headers),
       enabledProviders,
     ),
-    {
-      includeCodexProviderAliases: codexProviderName !== undefined,
-      codexProviderName,
-    },
+    enabledProviders,
   )
 }
 
@@ -173,10 +162,11 @@ export async function handleMergedCodexModels(
   candidatesRequest:
     | Array<SyntheticCodexModelCandidate>
     | Promise<Array<SyntheticCodexModelCandidate>>,
-  options: MergedCodexModelsOptions = {},
+  enabledProviders: Array<string> = [],
 ): Promise<Response> {
+  const hasCodex = enabledProviders.includes("codex")
   const [upstreamCatalogResult, candidates] = await Promise.all([
-    tryGetCodexCatalog(c),
+    hasCodex ? tryGetCodexCatalog(c) : null,
     Promise.resolve(candidatesRequest).catch((error: unknown) => {
       logger.warn("models.codex.candidates_error", { error })
       return []
@@ -186,59 +176,65 @@ export async function handleMergedCodexModels(
   const codexConfig = getRawProviderConfig("codex")
   const catalogModels = upstreamCatalog?.models ?? FALLBACK_CODEX_MODELS
   const upstreamModels = catalogModels.filter(
-    (model) =>
-      // A bundled Codex entry is not evidence of Copilot availability.
-      (upstreamCatalog !== undefined
-        || options.includeCodexProviderAliases
-        || model.slug !== "gpt-6.3-astra")
-      && !isImageOnlyModel("codex", model.slug, model, codexConfig),
+    (model) => !isImageOnlyModel("codex", model.slug, model, codexConfig),
   )
   const template = selectTemplate(upstreamModels)
   const catalogModelsBySlug = new Map(
     upstreamModels.map((model) => [model.slug, model]),
   )
-  const copilotConfig = getRawProviderConfig("github-copilot")
-  const visibleUpstreamModels = upstreamModels.filter(
-    (model) =>
-      isProviderAgentModelVisible(codexConfig, model.slug)
-      && (upstreamCatalog !== undefined
-        || codexConfig !== null
-        || isProviderAgentModelVisible(copilotConfig, model.slug)),
+  const codexSelection = getVisibleProviderAgentModels(codexConfig)
+  const copilotSelection = getVisibleProviderAgentModels(
+    getRawProviderConfig("github-copilot"),
   )
+  const selections = new Map([
+    ["codex", codexSelection],
+    ["github-copilot", copilotSelection],
+  ])
   const explicitSlugs = new Set<string>()
-  const codexSelection = getProviderAgentModels(codexConfig)
-  for (const model of visibleUpstreamModels) {
-    if (codexSelection?.includes(model.slug)) {
-      explicitSlugs.add(model.slug)
-      explicitSlugs.add(`codex/${model.slug}`)
-    }
-  }
   const visibleCandidates = candidates.filter((candidate) => {
     const providerName = candidate.providerName ?? "github-copilot"
+    if (!selections.has(providerName)) {
+      selections.set(
+        providerName,
+        getVisibleProviderAgentModels(getRawProviderConfig(providerName)),
+      )
+    }
+    const selectedModels = selections.get(providerName)
+    if (selectedModels === undefined) return true
     const modelId =
       candidate.catalogSlug
       ?? (candidate.providerName ?
         candidate.slug.slice(providerName.length + 1)
       : candidate.slug)
-    const config = getRawProviderConfig(providerName)
-    const selectedModels = getProviderAgentModels(config)
-    const selectionId =
-      (
-        providerName === "github-copilot"
-        && selectedModels?.includes(candidate.slug)
-      ) ?
-        candidate.slug
-      : modelId
-    if (!isProviderAgentModelVisible(config, selectionId)) return false
-    if (selectedModels?.includes(selectionId)) {
-      explicitSlugs.add(candidate.slug)
-    }
-    return true
+    const selected =
+      selectedModels.has(modelId)
+      || (providerName === "github-copilot"
+        && selectedModels.has(candidate.slug))
+    if (selected) explicitSlugs.add(candidate.slug)
+    return selected
   })
+  // Without Codex, the bundled catalog supplies metadata, not availability.
+  // Only eligible, selected Copilot candidates may expose its unscoped models.
+  const copilotSlugs = new Set(
+    visibleCandidates
+      .filter((candidate) => !candidate.providerName)
+      .map((candidate) => candidate.slug),
+  )
+  const visibleUpstreamModels = upstreamModels.filter((model) =>
+    hasCodex ?
+      codexSelection === undefined || codexSelection.has(model.slug)
+    : copilotSlugs.has(model.slug),
+  )
+  for (const model of visibleUpstreamModels) {
+    if (hasCodex && codexSelection?.has(model.slug)) {
+      explicitSlugs.add(model.slug)
+      explicitSlugs.add(`codex/${model.slug}`)
+    }
+  }
   const seenSlugs = new Set(visibleUpstreamModels.map((model) => model.slug))
   const modelMappings = getModelMappings()
   const codexProviderAliases =
-    options.includeCodexProviderAliases ?
+    hasCodex ?
       visibleUpstreamModels.flatMap((model, index) => {
         const slug = `codex/${model.slug}`
         const mapped = modelMappings[model.slug]
@@ -252,7 +248,7 @@ export async function handleMergedCodexModels(
         seenSlugs.add(slug)
         return [
           {
-            ...createCatalogAlias(model, slug, options.codexProviderName),
+            ...createCatalogAlias(model, slug, "codex"),
             priority: CODEX_ALIAS_PRIORITY_BASE + index,
           },
         ]
@@ -281,7 +277,7 @@ export async function handleMergedCodexModels(
       if (candidate.catalogMatchRequired) return []
 
       return [
-        addCopilotPersistentMode(
+        applyCopilotCatalogMetadata(
           createSyntheticCodexModel(candidate, template, priorityBase + index),
           candidate,
           catalogModels,
@@ -292,7 +288,7 @@ export async function handleMergedCodexModels(
   const visibleUpstreamBySlug = new Map(
     visibleUpstreamModels.map((model) => [model.slug, model]),
   )
-  const codexPrefix = `${options.codexProviderName ?? "codex"}/`
+  const codexPrefix = "codex/"
   const baseModels = [
     ...visibleUpstreamModels,
     ...codexProviderAliases,
@@ -304,10 +300,7 @@ export async function handleMergedCodexModels(
       getId: (model) => model.slug,
       modelMappings,
       resolveTarget: (targetId) =>
-        (
-          options.includeCodexProviderAliases
-          && targetId.startsWith(codexPrefix)
-        ) ?
+        hasCodex && targetId.startsWith(codexPrefix) ?
           visibleUpstreamBySlug.get(targetId.slice(codexPrefix.length))
         : undefined,
       cloneModel: (target, alias, index): CodexModel => ({
@@ -323,9 +316,30 @@ export async function handleMergedCodexModels(
     explicitSlugs.add(slug)
   }
 
-  const models = [...mergedModels].sort(
-    (a, b) => getModelPriority(a) - getModelPriority(b),
-  )
+  const models = mergedModels
+    .map((model) => {
+      const target =
+        resolvePrimaryMappedTarget(modelMappings[model.slug]) ?? model.slug
+      const provider = parseProviderModelAlias(target)?.provider
+      if (provider === "codex" && hasCodex) return model
+
+      // Access programs belong to the Codex account, not to the catalog template.
+      const result: CodexModel = { ...model }
+      delete result.available_access_programs
+      if (
+        !provider
+        || !enabledProviders.includes(provider)
+        || provider === "github-copilot"
+      ) {
+        // The GitHub Copilot Responses transport does not forward service_tier.
+        if (result.default_service_tier) result.default_service_tier = null
+        if (result.service_tiers?.length) result.service_tiers = []
+        if (result.additional_speed_tiers?.length)
+          result.additional_speed_tiers = []
+      }
+      return result
+    })
+    .sort((a, b) => getModelPriority(a) - getModelPriority(b))
 
   const response: CodexModelsResponse = {
     ...(upstreamCatalog ?? {}),
@@ -408,23 +422,39 @@ function createCatalogAlias(
   }
 }
 
-// Codex sends its Persistent level as the "disabled" reasoning effort. GitHub
-// Copilot accepts that effort without advertising it, so a Copilot model keeps
-// Persistent when the model's own Codex catalog entry offers it, even if that
-// entry is not listed.
-function addCopilotPersistentMode(
+function applyCopilotCatalogMetadata(
   model: CodexModel,
   candidate: SyntheticCodexModelCandidate,
   catalogModels: Array<CodexModel>,
 ): CodexModel {
-  if (candidate.providerName || candidate.reasoningEfforts.length === 0) {
-    return model
-  }
+  if (candidate.providerName) return model
   const catalogModel =
     catalogModels.find((entry) => entry.slug === candidate.catalogSlug)
     ?? FALLBACK_CODEX_MODELS.find(
       (entry) => entry.slug === candidate.catalogSlug,
     )
+  // A live catalog may omit a Copilot model. Reuse that model's bundled
+  // instructions without replacing the capabilities of the synthesized entry.
+  const messages = catalogModel?.model_messages
+  const instructions =
+    messages?.instructions_template || catalogModel?.base_instructions
+  if (instructions) {
+    model = {
+      ...model,
+      base_instructions: catalogModel?.base_instructions || instructions,
+      model_messages: {
+        ...(model.model_messages ?? FALLBACK_CODEX_MODELS[0].model_messages),
+        instructions_template: instructions,
+        instructions_variables: messages?.instructions_variables,
+      },
+    }
+  }
+
+  // Codex sends its Persistent level as the "disabled" reasoning effort. GitHub
+  // Copilot accepts that effort without advertising it, so a Copilot model keeps
+  // Persistent when the model's own Codex catalog entry offers it, even if that
+  // entry is not listed.
+  if (candidate.reasoningEfforts.length === 0) return model
   const persistentLevel = catalogModel?.supported_reasoning_levels.find(
     (level) => level.effort === "persistent",
   )

@@ -126,11 +126,19 @@ const COPILOT_REJECTED_INPUT_ITEM_HINT =
 // These items exist only as Copilot ciphertext.
 const COPILOT_CIPHERTEXT_INPUT_ITEM_TYPES = new Set(["reasoning", "compaction"])
 
+// Codex trims history during compaction only for context_length_exceeded.
+// Other invalid_request_body errors must not cause history to be discarded.
+const isContextOverflow = (code: unknown, message: string) =>
+  code === "invalid_request_body"
+  && /^Your input exceeds the context window of this model\b/iu.test(message)
+
 const normalizeCopilotErrorCode = (
   code: string | null,
   message: string,
-): string | null =>
-  COPILOT_IMAGE_LIMIT_ERROR.test(message) ? "invalid_prompt" : code
+): string | null => {
+  if (isContextOverflow(code, message)) return "context_length_exceeded"
+  return COPILOT_IMAGE_LIMIT_ERROR.test(message) ? "invalid_prompt" : code
+}
 
 interface ResponsesRequestOptions {
   vision: boolean
@@ -447,51 +455,51 @@ const isRejectedInputItemChunk = (chunk: ResponsesStreamChunk): boolean => {
   }
 }
 
-interface RejectedInputItemBody {
+interface CopilotBadRequestBody {
   [key: string]: unknown
-  error: { [key: string]: unknown; message: string }
+  error: { [key: string]: unknown; message: string; code?: unknown }
 }
 
-const readRejectedInputItemBody = async (
+const readBadRequestBody = async (
   response: Response,
-): Promise<RejectedInputItemBody | undefined> => {
+): Promise<CopilotBadRequestBody | undefined> => {
   if (response.status !== 400 && response.status !== 401) return undefined
   try {
     const body = (await response.clone().json()) as {
       error?: { message?: unknown }
     } | null
-    return isRejectedInputItemMessage(body?.error?.message) ?
-        (body as RejectedInputItemBody)
+    return typeof body?.error?.message === "string" ?
+        (body as CopilotBadRequestBody)
       : undefined
   } catch {
     return undefined
   }
 }
 
-const isRejectedInputItemResponse = async (
+const normalizeBadRequest = async (
   response: Response,
-): Promise<boolean> => (await readRejectedInputItemBody(response)) !== undefined
-
-const hintRejectedInputItemResponse = async (
-  response: Response,
+  body: CopilotBadRequestBody | undefined,
+  hintRejectedItems: boolean,
 ): Promise<Response> => {
-  const body = await readRejectedInputItemBody(response)
   if (!body) return response
+  const { code, message } = body.error
+  if (response.status === 400 && isContextOverflow(code, message)) {
+    body.error.code = "context_length_exceeded"
+  } else if (hintRejectedItems && isRejectedInputItemMessage(message)) {
+    body.error.message = withRejectedInputItemHint(message)
+  } else {
+    return response
+  }
 
   await response.body?.cancel().catch(() => {})
   const headers = new Headers(response.headers)
   headers.delete("content-encoding")
   headers.delete("content-length")
-  return new Response(
-    JSON.stringify({
-      ...body,
-      error: {
-        ...body.error,
-        message: withRejectedInputItemHint(body.error.message),
-      },
-    }),
-    { headers, status: response.status, statusText: response.statusText },
-  )
+  return new Response(JSON.stringify(body), {
+    headers,
+    status: response.status,
+    statusText: response.statusText,
+  })
 }
 
 const addRejectedInputItemHint = (
@@ -700,7 +708,7 @@ const createResponsesHttpStream = async function* (
   telemetry: CopilotResponseSuccessTelemetry,
 ) {
   try {
-    for await (const chunk of createResponsesHttpEventStream(response)) {
+    for await (const chunk of createCopilotHttpEventStream(response)) {
       captureStreamResponseModel({
         context: telemetry.telemetryContext,
         chunk,
@@ -800,11 +808,12 @@ const createHttpResponses = async (
         )
       }
     }
+    const badRequest = await readBadRequestBody(response)
     const retryPayload =
       (
         options.retryOnRejectedInput
         && !clientSignal?.aborted
-        && (await isRejectedInputItemResponse(response))
+        && isRejectedInputItemMessage(badRequest?.error.message)
       ) ?
         omitCopilotInputItemState(payload)
       : undefined
@@ -835,9 +844,11 @@ const createHttpResponses = async (
     recordResponsesError(response, errorTelemetry)
     throw new HTTPError(
       "Failed to create responses",
-      options.hintRejectedInputItems ?
-        await hintRejectedInputItemResponse(response)
-      : response,
+      await normalizeBadRequest(
+        response,
+        badRequest,
+        options.hintRejectedInputItems === true,
+      ),
     )
   }
 
@@ -934,7 +945,7 @@ const streamOversizedCompactionOverHttp = async function* (
   )
   onSentPayload?.(payload)
   if (response.ok) {
-    yield* createResponsesHttpEventStream(response)
+    yield* createCopilotHttpEventStream(response)
     return
   }
 
@@ -952,13 +963,16 @@ const streamOversizedCompactionOverHttp = async function* (
     || `Copilot Responses compaction failed (HTTP ${response.status}).`
   // HTTP 413 always indicates an oversized request; normalize unknown upstream
   // codes (such as request_too_large) so clients do not retry the same body.
+  const upstreamCode =
+    (typeof error?.code === "string" && error.code.trim()) || null
   const code =
-    response.status === 413 ?
+    (
+      response.status === 413
+      || (response.status === 400 && isContextOverflow(upstreamCode, message))
+    ) ?
       "context_length_exceeded"
-    : normalizeCopilotErrorCode(
-        (typeof error?.code === "string" && error.code.trim()) || null,
-        message,
-      )
+    : COPILOT_IMAGE_LIMIT_ERROR.test(message) ? "invalid_prompt"
+    : upstreamCode
   consola.warn(
     `Copilot Responses compaction HTTP fallback failed (status=${response.status}, code=${code ?? "none"})`,
   )
@@ -1181,7 +1195,9 @@ const normalizeCopilotWebSocketEvent = (
   if (event.type === "response.completed") {
     logCopilotQuotaSnapshots(event.copilot_quota_snapshots)
   }
-  if (event.type !== "error" || !event.error) return false
+  if (event.type !== "error" || !event.error) {
+    return normalizeContextOverflow(event)
+  }
 
   consola.warn("Copilot responses websocket stream error:", event.error)
   event.error.code = normalizeCopilotErrorCode(
@@ -1191,4 +1207,36 @@ const normalizeCopilotWebSocketEvent = (
   event.code = event.error.code
   event.message = event.error.message
   return true
+}
+
+const normalizeContextOverflow = (event: ResponseStreamEvent): boolean => {
+  const error =
+    event.type === "response.failed" ? event.response?.error
+    : event.type === "error" ? (event.error ?? event)
+    : null
+  if (!error || !isContextOverflow(error.code, error.message)) return false
+  error.code = "context_length_exceeded"
+  if (event.type === "error") event.code = error.code
+  return true
+}
+
+const createCopilotHttpEventStream = async function* (
+  response: Response,
+): ResponsesStream {
+  for await (const chunk of createResponsesHttpEventStream(response)) {
+    // Keep ordinary SSE chunks intact, including data-only events.
+    if (chunk.data?.includes("invalid_request_body")) {
+      const event = readResponsesStreamEvent(chunk)
+      if (event && normalizeContextOverflow(event)) {
+        const normalizedChunk: ResponsesStreamChunk = {
+          ...chunk,
+          data: JSON.stringify(event),
+          [decodedResponsesEvent]: event,
+        }
+        yield normalizedChunk
+        continue
+      }
+    }
+    yield chunk
+  }
 }

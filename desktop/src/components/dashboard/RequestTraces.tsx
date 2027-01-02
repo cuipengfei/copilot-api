@@ -162,7 +162,7 @@ export function TraceList({
                   t('dashboard.tokenUsageTime'),
                   'Trace ID',
                   ...(readOnlyFetch ?
-                    []
+                    [t('dashboard.tokenUsageModel')]
                   : [
                       t('dashboard.traceRequested'),
                       t('dashboard.traceActual'),
@@ -181,26 +181,30 @@ export function TraceList({
             </thead>
             <tbody>
               {result.items.map((row) => (
-                <tr
-                  key={row.request_id}
-                  onClick={() => onSelect(row.request_id)}
-                  className="cursor-pointer border-t border-line-soft hover:bg-sunken"
-                >
+                <tr key={row.request_id} className="border-t border-line-soft">
                   <td className="px-2.5 py-2">
                     {formatEventTime(row.created_at_ms)}
                   </td>
                   <td className="px-2.5">
                     <button
                       type="button"
-                      className="max-w-40 truncate font-mono underline decoration-dotted"
+                      className="max-w-40 cursor-pointer truncate font-mono select-text underline decoration-dotted"
                       title={row.trace_id}
+                      onClick={(click) => {
+                        if (
+                          click.detail > 0
+                          && window.getSelection()?.isCollapsed === false
+                        )
+                          return
+                        onSelect(row.request_id)
+                      }}
                     >
                       {row.trace_id}
                     </button>
                   </td>
                   {[
                     ...(readOnlyFetch ?
-                      []
+                      [row.usage_models?.join(' / ')]
                     : [
                         row.requested_model,
                         row.actual_model,
@@ -293,8 +297,16 @@ function TraceBody({
           </div>
         ))}
       </div>
-      {!readOnly && (
-        <div className="space-y-2 break-all trace-tall:space-y-3">
+      {readOnly ?
+        <div className="break-all">
+          {t('dashboard.tokenUsageModel')} ·{' '}
+          <strong>
+            {[...new Set(trace.usage.map((u) => u.model).filter(Boolean))].join(
+              ' / ',
+            ) || '—'}
+          </strong>
+        </div>
+      : <div className="space-y-2 break-all trace-tall:space-y-3">
           <div>
             {t('dashboard.traceRequested')} ·{' '}
             <strong>{trace.requested_model ?? '—'}</strong>
@@ -317,7 +329,7 @@ function TraceBody({
             </strong>
           </div>
         </div>
-      )}
+      }
       <section className="space-y-3 trace-tall:space-y-4">
         <h3 className="font-semibold text-ink">
           {t('dashboard.traceTimeline')}
@@ -427,9 +439,7 @@ function TraceBody({
             key={i}
             className="grid grid-cols-2 gap-2 rounded-lg bg-sunken p-3 trace-tall:items-start trace-tall:gap-x-3 trace-tall:gap-y-[clamp(0.5rem,1.4dvh,1.75rem)] trace-tall:p-5"
           >
-            <strong className="break-all">
-              {readOnly ? `#${i + 1}` : u.model}
-            </strong>
+            <strong className="break-all">{u.model || `#${i + 1}`}</strong>
             <span className="trace-tall:text-right">
               {formatOutputSpeed(u.output_tokens_per_second)}
             </span>

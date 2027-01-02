@@ -215,6 +215,34 @@ test("prepareMessageProxyHeaders rebuilds proxy headers with GitHub auth and fre
   expect(headers["copilot-integration-id"]).toBeUndefined()
 })
 
+test("WebSocket headers read the input once and keep the first case-insensitive match", () => {
+  let scans = 0
+  const input = new Proxy(
+    {
+      "X-Request-ID": "first",
+      "x-request-id": "second",
+      "VSCODE-MachineID": "machine",
+      "Editor-Version": "",
+      "editor-version": "ignored",
+    },
+    {
+      ownKeys(target) {
+        scans++
+        return Reflect.ownKeys(target)
+      },
+    },
+  )
+  const headers = copilotWebSocketHeaders(input)
+  expect(scans).toBe(1)
+  expect(headers).toMatchObject({
+    "X-Request-Id": "first",
+    "X-Interaction-Id": "first",
+    "VScode-MachineId": "machine",
+    "Editor-Version": "",
+  })
+  expect(headers["Copilot-Vision-Request"]).toBeUndefined()
+})
+
 test("prepareMessageProxyHeaders strips trailing timestamp when agentHostSessionId is unset", () => {
   const headers: Record<string, string> = {
     ...copilotHeaders({ ...proxyState, agentHostSessionId: undefined }),

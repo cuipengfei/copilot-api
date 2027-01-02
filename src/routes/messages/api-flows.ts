@@ -37,6 +37,7 @@ import {
   writeStreamLog,
 } from "~/lib/logger"
 import { getReasoningReplayIdentity } from "~/lib/reasoning-replay"
+import { readResponsesStreamEvent } from "~/lib/http/responses-stream-event"
 import { writeSSEIfConnected } from "~/lib/http/sse"
 import { resolveResponsesToolSearchName } from "~/lib/cli/tool-search"
 import {
@@ -85,7 +86,7 @@ import {
   applyCopilotContextCache,
   isCopilotGeminiModel,
 } from "~/services/copilot/context-cache"
-import { isCodexUserAgent } from "~/lib/cli/user-agent"
+import { isCodexClient } from "~/lib/cli/user-agent"
 import { createChatCompletions as createCopilotChatCompletions } from "~/services/copilot/create-chat-completions"
 import {
   createMessages as createCopilotMessages,
@@ -670,7 +671,7 @@ export const handleWithChatCompletions = async (
       compactType,
       applyResponsesBodyLimit:
         options.usageEndpoint === "responses"
-        && isCodexUserAgent(c.req.header("user-agent")),
+        && isCodexClient(c.req.raw.headers),
     },
   )
   const sourceHeaders = getAttachedResponseHeaders(response)
@@ -695,11 +696,11 @@ export const handleWithChatCompletions = async (
 }
 
 const parseResponsesStreamEvent = (
-  data: string,
+  chunk: CopilotResponsesStreamChunk,
   logger: ConsolaInstance,
 ): ResponseStreamEvent | null => {
   try {
-    return JSON.parse(data) as ResponseStreamEvent
+    return readResponsesStreamEvent(chunk)
   } catch (error) {
     logger.warn(
       "Responses stream event is not valid JSON; stopping translation",
@@ -767,7 +768,7 @@ const processMessagesResponsesChunk = async (
   const data = chunk.data
   if (!data || data === "[DONE]") return false
   debugLazy(session.logger, () => ["Responses raw stream event:", data])
-  const responseEvent = parseResponsesStreamEvent(data, session.logger)
+  const responseEvent = parseResponsesStreamEvent(chunk, session.logger)
   if (!responseEvent) return true
   recordResponsesFirstToken(responseEvent)
   updateResponsesStreamUsage(session, responseEvent)

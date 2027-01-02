@@ -1,11 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 
 import {
+  CLAUDE_AUTO_COMPACT_WINDOW_DEFAULT,
+  CLAUDE_AUTO_COMPACT_WINDOW_MIN,
+  CODEX_APPROVAL_POLICIES,
   CODEX_APPROVAL_REVIEWERS,
   CODEX_CLIENT_DEFAULTS,
   CODEX_REASONING_EFFORTS,
   CODEX_SANDBOX_MODES,
   CODEX_WEB_SEARCH_MODES,
+  parseContextWindow,
   type ClientModelOption,
   type ClientPlugin,
 } from '../../shared/client-integrations'
@@ -88,8 +92,13 @@ function readInitialAgent(): WebClientAgent {
 
 export default function WebClientConfigPage({
   initialBaseUrl = '',
+  usageClient,
 }: {
   initialBaseUrl?: string
+  usageClient?: {
+    apiKey: string
+    getClientModels: (agent: 'codex' | 'claude') => Promise<ClientModelReply>
+  }
 }) {
   const { t } = useLanguage()
   const [input, setInput] = useState<WebClientConfigInput>(() => ({
@@ -97,6 +106,7 @@ export default function WebClientConfigPage({
     agent: readInitialAgent(),
   }))
   const [customApiKey, setCustomApiKey] = useState('')
+  const [includeKey, setIncludeKey] = useState(true)
   const [modelResult, setModelResult] = useState<{
     scope: string
     reply: ClientModelReply
@@ -121,9 +131,10 @@ export default function WebClientConfigPage({
     refreshTick,
     refreshKeys,
     keySelectProps,
-  } = useClientKey(customApiKey)
+  } = useClientKey(customApiKey, !usageClient)
   const selectedKeyId = selectedKey?.id
-  const keyRestrictsModels = selectedKey?.allowedModels !== undefined
+  const keyRestrictsModels =
+    Boolean(usageClient) || selectedKey?.allowedModels !== undefined
   const currentAgent = input.agent
   const modelClient = currentAgent === 'codex' || currentAgent === 'claude'
   const modelScope = `${currentAgent}:${selectedKeyId ?? ''}:${refreshTick}`
@@ -135,7 +146,7 @@ export default function WebClientConfigPage({
     modelClient && (keysLoading || (!keyError && catalog === null))
   const noModelsForKey =
     modelClient
-    && Boolean(selectedKeyId)
+    && Boolean(usageClient || selectedKeyId)
     && catalog !== null
     && !modelError
     && models.length === 0
@@ -152,8 +163,11 @@ export default function WebClientConfigPage({
     }
 
     let active = true
-    void window.electronAPI
-      .getClientModels(currentAgent, selectedKeyId)
+    const request =
+      usageClient ?
+        usageClient.getClientModels(currentAgent)
+      : window.electronAPI.getClientModels(currentAgent, selectedKeyId)
+    void request
       .then((reply) => {
         if (!active) return
         setModelResult({ scope: modelScope, reply })
@@ -219,17 +233,65 @@ export default function WebClientConfigPage({
     keysLoading,
     modelScope,
     selectedKeyId,
+    usageClient,
   ])
 
   const effectiveApiKey =
-    usingCustomKey ? customApiKey : (selectedKey?.key ?? 'dummy')
+    usageClient ?
+      usageClient.apiKey && !includeKey ?
+        'YOUR_API_KEY'
+      : usageClient.apiKey
+    : usingCustomKey ? customApiKey
+    : (selectedKey?.key ?? 'dummy')
+
+  const [contextWindow, setContextWindow] = useState(
+    String(CODEX_CLIENT_DEFAULTS.modelContextWindow),
+  )
+  const [autoCompactWindow, setAutoCompactWindow] = useState(
+    String(CLAUDE_AUTO_COMPACT_WINDOW_DEFAULT),
+  )
+  const contextWindowValue = parseContextWindow(contextWindow)
+  const autoCompactWindowValue = parseContextWindow(
+    autoCompactWindow,
+    CLAUDE_AUTO_COMPACT_WINDOW_MIN,
+  )
+  const contextWindowInvalid =
+    input.agent === 'codex' && contextWindowValue === undefined
+  const autoCompactWindowInvalid =
+    input.agent === 'claude' && autoCompactWindowValue === undefined
 
   const generated = useMemo(
     () =>
-      keysLoading || keyError || modelSelectionUnavailable ?
+      (
+        keysLoading
+        || keyError
+        || modelSelectionUnavailable
+        || contextWindowInvalid
+        || autoCompactWindowInvalid
+      ) ?
         null
-      : generateWebClientConfig({ ...input, apiKey: effectiveApiKey }),
-    [effectiveApiKey, input, keyError, keysLoading, modelSelectionUnavailable],
+      : generateWebClientConfig({
+          ...input,
+          apiKey: effectiveApiKey,
+          codex: {
+            ...input.codex,
+            modelContextWindow:
+              contextWindowValue ?? CODEX_CLIENT_DEFAULTS.modelContextWindow,
+          },
+          claudeAutoCompactWindow:
+            autoCompactWindowValue ?? CLAUDE_AUTO_COMPACT_WINDOW_DEFAULT,
+        }),
+    [
+      effectiveApiKey,
+      input,
+      keyError,
+      keysLoading,
+      modelSelectionUnavailable,
+      contextWindowInvalid,
+      autoCompactWindowInvalid,
+      contextWindowValue,
+      autoCompactWindowValue,
+    ],
   )
 
   const selectAgent = (next: WebClientAgent) => {
@@ -296,7 +358,13 @@ export default function WebClientConfigPage({
     : t('clients.web.agyDescription')
 
   return (
-    <div className="w-full space-y-5 px-5 pb-6 pt-3 sm:px-6">
+    <div
+      className={
+        usageClient ? 'w-full space-y-5' : (
+          'w-full space-y-5 px-5 pb-6 pt-3 sm:px-6'
+        )
+      }
+    >
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <h2 className="text-lg font-semibold text-ink">
@@ -371,10 +439,27 @@ export default function WebClientConfigPage({
           </label>
 
           <div className="space-y-2">
-            <div className="text-xs text-ink-soft">
-              {t('clients.apiKey')}
-              <ClientKeySelect {...keySelectProps} />
-            </div>
+            {usageClient ?
+              usageClient.apiKey ?
+                <label className="block cursor-pointer space-y-2 text-xs text-ink-soft">
+                  <span className="flex items-start justify-between gap-3">
+                    {t('clients.web.includeKey')}
+                    <CheckboxSwitch
+                      ariaLabel={t('clients.web.includeKey')}
+                      checked={includeKey}
+                      onChange={setIncludeKey}
+                    />
+                  </span>
+                  <span className="block leading-5 text-ink-faint">
+                    {t('clients.web.includeKeyHint')}
+                  </span>
+                </label>
+              : <p className="text-xs text-ink-soft">{t('clients.noAuth')}</p>
+            : <div className="text-xs text-ink-soft">
+                {t('clients.apiKey')}
+                <ClientKeySelect {...keySelectProps} />
+              </div>
+            }
             {keyError && (
               <p
                 role="alert"
@@ -510,9 +595,22 @@ export default function WebClientConfigPage({
                       </option>
                     ))}
                   </select>
-                  <span className="mt-1 block text-[11px] text-ink-faint">
-                    {t('clients.reasoningEffortHint')}
-                  </span>
+                </label>
+                <label className="block text-xs text-ink-soft">
+                  {t('clients.modelContextWindow')}
+                  <input
+                    aria-label={t('clients.modelContextWindow')}
+                    aria-invalid={contextWindowInvalid}
+                    inputMode="numeric"
+                    className={fieldClass}
+                    value={contextWindow}
+                    onChange={(event) => setContextWindow(event.target.value)}
+                  />
+                  {contextWindowInvalid && (
+                    <span role="alert" className="mt-1 block text-red-500">
+                      {t('clients.modelContextWindowInvalid')}
+                    </span>
+                  )}
                 </label>
               </fieldset>
 
@@ -540,6 +638,31 @@ export default function WebClientConfigPage({
                     {CODEX_SANDBOX_MODES.map((mode) => (
                       <option key={mode} value={mode}>
                         {t(`clients.sandboxModes.${mode}`)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="block text-xs text-ink-soft">
+                  {t('clients.approvalPolicy')}
+                  <select
+                    aria-label={t('clients.approvalPolicy')}
+                    className={fieldClass}
+                    value={input.codex.approvalPolicy}
+                    onChange={(event) =>
+                      setInput((current) => ({
+                        ...current,
+                        codex: {
+                          ...current.codex,
+                          approvalPolicy: event.target
+                            .value as WebClientConfigInput['codex']['approvalPolicy'],
+                        },
+                      }))
+                    }
+                  >
+                    {CODEX_APPROVAL_POLICIES.map((policy) => (
+                      <option key={policy} value={policy}>
+                        {t(`clients.approvalPolicies.${policy}`)}
                       </option>
                     ))}
                   </select>
@@ -642,6 +765,19 @@ export default function WebClientConfigPage({
                     }
                   />
                 </label>
+                <label className="flex cursor-pointer items-center justify-between gap-3 text-xs text-ink">
+                  <span>{t('clients.showTurnDetails')}</span>
+                  <CheckboxSwitch
+                    ariaLabel={t('clients.showTurnDetails')}
+                    checked={input.codex.showTurnDetails}
+                    onChange={(checked) =>
+                      setInput((current) => ({
+                        ...current,
+                        codex: { ...current.codex, showTurnDetails: checked },
+                      }))
+                    }
+                  />
+                </label>
               </fieldset>
             </div>
           )}
@@ -729,6 +865,24 @@ export default function WebClientConfigPage({
                     </label>
                   )
                 })}
+                <label className="block text-xs text-ink-soft">
+                  {t('clients.autoCompactWindow')}
+                  <input
+                    aria-label={t('clients.autoCompactWindow')}
+                    aria-invalid={autoCompactWindowInvalid}
+                    inputMode="numeric"
+                    className={fieldClass}
+                    value={autoCompactWindow}
+                    onChange={(event) =>
+                      setAutoCompactWindow(event.target.value)
+                    }
+                  />
+                  {autoCompactWindowInvalid && (
+                    <span role="alert" className="mt-1 block text-red-500">
+                      {t('clients.autoCompactWindowInvalid')}
+                    </span>
+                  )}
+                </label>
               </fieldset>
 
               <fieldset className={groupClass}>

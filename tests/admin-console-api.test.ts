@@ -157,6 +157,11 @@ describe("admin console APIs", () => {
         .mockResolvedValueOnce([])
         .mockResolvedValueOnce([])
       const app = createServer()
+      const rotation = await app.request("/admin/api-keys/admin-key-rotation", {
+        headers: { "x-api-key": "admin-key" },
+      })
+      expect(rotation.status).toBe(204)
+      expect(rotation.headers.get("cache-control")).toBe("no-store")
       const settings = await app.request("/admin/api-keys/server-keys", {
         headers: { "x-api-key": "admin-key" },
       })
@@ -419,7 +424,11 @@ describe("admin console APIs", () => {
     }
 
     const rotation = "/admin/api-keys/admin-key-rotation"
-    expect((await app.request(rotation, { headers })).status).toBe(404)
+    expect((await app.request(rotation)).status).toBe(401)
+    const probe = await app.request(rotation, { headers })
+    expect(probe.status).toBe(200)
+    expect(await probe.json()).toEqual({ supported: false })
+    expect(probe.headers.get("cache-control")).toBe("no-store")
     const sharedOnly = await app.request(rotation, {
       method: "POST",
       headers: { ...headers, Origin: "http://localhost" },
@@ -500,7 +509,7 @@ describe("admin console APIs", () => {
       headers,
       body: JSON.stringify({
         isolateApiKeyUsage: true,
-        apiKeys: ["sk-team-a", "sk-team-b"],
+        apiKeys: [" sk-team-a ", "sk-team-b", "sk-team-a"],
         adminApiKey: "admin-secret-2",
         exchangeRates: { CNY: 7.2, GBP: 0.79 },
       }),
@@ -517,6 +526,14 @@ describe("admin console APIs", () => {
       "x-api-key": "admin-secret-2",
       "content-type": "application/json",
     }
+    const retained = await app.request("/admin/api-keys/item/team-a", {
+      headers: nextHeaders,
+    })
+    expect(await retained.json()).toMatchObject({
+      key: "sk-team-a",
+      name: "Team A",
+      quota: { period: "month", amount: 25 },
+    })
 
     const badRateRes = await app.request("/admin/api-keys/server-keys", {
       method: "PUT",

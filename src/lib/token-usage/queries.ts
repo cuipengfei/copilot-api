@@ -202,34 +202,6 @@ export function usageEventFromRow(row: UsageQueryRow): TokenUsageEventRecord {
   }
 }
 
-async function getTotalsRow(
-  reader: UsageQueryReader,
-  range: UsageTimeRange,
-): Promise<UsageQueryRow | null | undefined> {
-  const db = reader.scope(range)
-  const [row] = await db.all(
-    `
-    SELECT
-      COUNT(*) AS request_count,
-      COALESCE(SUM(input_tokens), 0) AS input_tokens,
-      COALESCE(SUM(output_tokens), 0) AS output_tokens,
-      COALESCE(SUM(cache_read_input_tokens), 0) AS cache_read_input_tokens,
-      COALESCE(SUM(cache_creation_input_tokens), 0) AS cache_creation_input_tokens,
-      SUM(total_nano_aiu) AS total_nano_aiu,
-      SUM(nano_cost_input) AS nano_cost_input,
-      SUM(nano_cost_cache_read) AS nano_cost_cache_read,
-      SUM(nano_cost_cache_write) AS nano_cost_cache_write,
-      SUM(nano_cost_output) AS nano_cost_output,
-      COALESCE(SUM(total_tokens), 0) AS total_tokens
-    FROM ${db.table()}
-    WHERE created_at_ms >= ? AND created_at_ms < ?
-  `,
-    range.startMs,
-    range.endMs,
-  )
-  return row
-}
-
 async function getModelRows(
   reader: UsageQueryReader,
   range: UsageTimeRange,
@@ -260,35 +232,6 @@ async function getModelRows(
     range.startMs,
     range.endMs,
   )
-}
-
-async function getCostRows(
-  reader: UsageQueryReader,
-  range: UsageTimeRange,
-): Promise<Array<TokenUsageCost>> {
-  const db = reader.scope(range)
-  const rows = await db.all(
-    `
-    SELECT
-      cost_currency,
-      COALESCE(SUM(total_cost_nanos), 0) AS total_cost_nanos
-    FROM ${db.table()}
-    WHERE
-      created_at_ms >= ?
-      AND created_at_ms < ?
-      AND cost_currency IS NOT NULL
-      AND total_cost_nanos IS NOT NULL
-    GROUP BY cost_currency
-    ORDER BY cost_currency ASC
-  `,
-    range.startMs,
-    range.endMs,
-  )
-
-  return rows.flatMap((row) => {
-    const cost = costFromRow(row)
-    return cost ? [cost] : []
-  })
 }
 
 async function getModelCostMap(
@@ -579,21 +522,26 @@ async function getDailyModelSummaries(
   return summariesByDate
 }
 
-function createDailyBucket(
-  interval: { date: string; endMs: number; startMs: number },
+function sumModelTotals(
   byModel: Array<TokenUsageModelSummary>,
-): TokenUsageDailyBucket {
+): TokenUsageTotals {
   const totals = createEmptyTotals()
   for (const model of byModel) {
     addTotals(totals, model)
   }
+  return totals
+}
 
+function createDailyBucket(
+  interval: { date: string; endMs: number; startMs: number },
+  byModel: Array<TokenUsageModelSummary>,
+): TokenUsageDailyBucket {
   return {
     byModel,
     date: interval.date,
     end_ms: interval.endMs,
     start_ms: interval.startMs,
-    totals,
+    totals: sumModelTotals(byModel),
   }
 }
 
@@ -628,19 +576,29 @@ async function readPeriodRange(
 export async function queryTokenUsageSummary(
   period: TokenUsagePeriod,
   nowMs: number,
-  query: TokenUsageQuery = {},
+  query?: TokenUsageQuery,
   db?: SqliteDatabase | UsageQueryReader,
 ): Promise<TokenUsageSummary> {
   const reader = await resolveQueryReader(db)
+  const { summary } = await readPeriodSummary(reader, period, nowMs, query)
+  return summary
+}
+
+async function readPeriodSummary(
+  reader: UsageQueryReader,
+  period: TokenUsagePeriod,
+  nowMs: number,
+  query: TokenUsageQuery = {},
+) {
   const now = new Date(nowMs)
   const range = await readPeriodRange(reader, period, now, query)
-  const totalsRow = await getTotalsRow(reader, range)
+  const byModel = await getModelSummaries(reader, range)
 
-  return {
-    byModel: await getModelSummaries(reader, range),
+  const summary: TokenUsageSummary = {
+    byModel,
     period,
     range: rangePayload(range),
-    totals: totalsFromRow(totalsRow, await getCostRows(reader, range)),
+    totals: sumModelTotals(byModel),
     ...(query.includeUpstreamCredentials ?
       {
         upstreamCredentials: await listUpstreamCredentials(
@@ -654,6 +612,7 @@ export async function queryTokenUsageSummary(
       }
     : {}),
   }
+  return { range, summary }
 }
 
 async function listUpstreamCredentials(
@@ -686,20 +645,19 @@ export async function queryTokenUsageDailySummary(
   db?: SqliteDatabase | UsageQueryReader,
 ): Promise<TokenUsageDailySummary> {
   const reader = await resolveQueryReader(db)
-  const range = await readPeriodRange(reader, period, new Date(nowMs), query)
+  const { range, summary } = await readPeriodSummary(
+    reader,
+    period,
+    nowMs,
+    query,
+  )
   const intervals = createDailyIntervals(range)
   const dailySummaries = await getDailyModelSummaries(reader, intervals)
 
   return {
-    byModel: await getModelSummaries(reader, range),
+    ...summary,
     days: intervals.map((interval) =>
       createDailyBucket(interval, dailySummaries.get(interval.date) ?? []),
-    ),
-    period,
-    range: rangePayload(range),
-    totals: totalsFromRow(
-      await getTotalsRow(reader, range),
-      await getCostRows(reader, range),
     ),
   }
 }
@@ -740,8 +698,11 @@ export async function queryTokenUsageEventsPage(
       trace_id,
       root_session_id,
       session_id,
-      user_id,
-      ${input.includeUpstreamCredentials === false ? "" : "upstream_credential,"}
+      ${
+        input.includeUpstreamCredentials === false ?
+          "CASE WHEN source = 'copilot' THEN 'GitHub' ELSE user_id END AS user_id"
+        : "user_id, upstream_credential"
+      },
       api_key_id,
       api_key_name,
       source,

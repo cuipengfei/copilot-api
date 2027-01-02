@@ -17,6 +17,7 @@ export default createEslintConfig({
   tsconfigRootDir: configDir,
   prettierPlugins: ["prettier-plugin-packagejson"],
   disableTypeCheckedFiles: [".agents/skills/**/*.mjs", "eslint.base.mjs"],
+  testFiles: ["packages/remote/tests/**/*.test.ts"],
   extraConfigs: [
     {
       files: ["packages/core/tests/**/*.ts"],

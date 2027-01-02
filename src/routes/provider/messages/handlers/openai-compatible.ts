@@ -67,7 +67,11 @@ import {
 } from "../local-behavior"
 
 import { logger } from "./log"
-import { createProviderMessagesUsageRecorder } from "./usage"
+import {
+  createProviderMessagesUsageRecorder,
+  createUsageRecorderFromOptions,
+  type ProviderMessagesUsageOptions,
+} from "./usage"
 
 export const getRequestThinkingBudget = (
   payload: AnthropicMessagesPayload,
@@ -648,37 +652,13 @@ export const parseOpenAICompatibleStreamChunk = (
 
 export const respondOpenAICompatibleProviderMessagesJson = (
   _c: Context,
-  options: {
-    baseUrl?: string
+  options: ProviderMessagesUsageOptions & {
     body: ChatCompletionResponse | ChatCompletionErrorResponse
-    modelConfig: ModelConfig | undefined
-    modelsDevProviderId?: string
-    payload: AnthropicMessagesPayload
-    pricingCurrency: string | undefined
-    provider: string
     sourceHeaders?: Headers | null
-    usageEndpoint?: TokenUsageEndpoint
   },
 ): Response => {
-  const {
-    baseUrl,
-    body,
-    modelConfig,
-    modelsDevProviderId,
-    payload,
-    pricingCurrency,
-    provider,
-    sourceHeaders,
-    usageEndpoint,
-  } = options
-  const recordUsage = createProviderMessagesUsageRecorder(
-    payload,
-    provider,
-    modelConfig,
-    pricingCurrency,
-    usageEndpoint,
-    { baseUrl, modelsDevProviderId },
-  )
+  const { body, provider, sourceHeaders } = options
+  const recordUsage = createUsageRecorderFromOptions(options)
   recordUsage(
     normalizeOpenAIUsage(body.usage),
     copilotUsageToTokens(body.copilot_usage),

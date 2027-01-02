@@ -518,11 +518,12 @@ describe('client setup and restore', () => {
       'model_providers.copilot_api',
       'features',
       'desktop',
+      'tui',
       'analytics',
     ])
       expect(rendered).toContain(`[${section}]\n`)
     expect(rendered).not.toMatch(
-      /^(model_providers|features|desktop|analytics)\./m,
+      /^(model_providers|features|desktop|tui|analytics)\./m,
     )
     expect(rendered).toContain(
       'enabled-reasoning-efforts = ["low", "medium", "high", "xhigh", "ultra", "max"]',
@@ -534,6 +535,7 @@ describe('client setup and restore', () => {
       plan_mode_reasoning_effort: 'max',
       model_context_window: 400000,
       sandbox_mode: 'danger-full-access',
+      approval_policy: 'on-request',
       approvals_reviewer: 'auto_review',
       suppress_unstable_features_warning: true,
       web_search: 'live',
@@ -547,6 +549,7 @@ describe('client setup and restore', () => {
           env_key: 'GITHUB_COPILOT_API_KEY',
           requires_openai_auth: true,
           wire_api: 'responses',
+          http_headers: { 'x-codex-client': 'codex' },
           supports_websockets: false,
           supports_standalone_web_search: true,
           request_max_retries: 3,
@@ -562,11 +565,12 @@ describe('client setup and restore', () => {
         api_key_model_discovery: true,
         default_mode_request_user_input: true,
         standalone_web_search: true,
-        daemon_auto_start: false,
+        daemon_auto_start: true,
         prevent_idle_sleep: true,
         defer_mailbox_preemption: true,
       },
       analytics: { enabled: false },
+      tui: { collapse_turn_details: false },
       desktop: {
         'enabled-reasoning-efforts': [
           'low',
@@ -588,10 +592,113 @@ describe('client setup and restore', () => {
     expect(read('.bashrc')).toBe('# shell settings\n')
     expect(fs.existsSync(path.join(directory, '.profile'))).toBe(false)
   })
+  test.each([
+    {
+      source:
+        '[model_providers.copilot_api]\nhttp_headers = { "User-Agent" = "custom/1", "X-Codex-Client" = "old" } # keep\n',
+      marker: 'X-Codex-Client',
+    },
+    {
+      source:
+        '[model_providers.copilot_api.http_headers]\n"User-Agent" = "custom/1" # keep\n',
+      marker: 'x-codex-client',
+    },
+    {
+      source:
+        'model_providers = { copilot_api = { http_headers = { "User-Agent" = "custom/1", "X-CODEX-CLIENT" = "old" } } } # keep\n',
+      marker: 'X-CODEX-CLIENT',
+    },
+    {
+      source:
+        'model_providers.copilot_api.http_headers."User-Agent" = "custom/1" # keep\n',
+      marker: 'x-codex-client',
+    },
+  ])(
+    'merges the Codex client marker without replacing existing headers: $marker',
+    async ({ source, marker }) => {
+      persist('.codex/config.toml', source)
+      const manager = fixture()
+      await manager.setup(await input(manager, 'codex'))
+      const rendered = read('.codex/config.toml')
+      expect(rendered).toContain('# keep')
+      expect(readTomlConfig(rendered)).toMatchObject({
+        model_providers: {
+          copilot_api: {
+            http_headers: { 'User-Agent': 'custom/1', [marker]: 'codex' },
+          },
+        },
+      })
+      const parsed = readTomlConfig(rendered) as {
+        model_providers: {
+          copilot_api: { http_headers: Record<string, string> }
+        }
+      }
+      expect(
+        Object.keys(parsed.model_providers.copilot_api.http_headers),
+      ).toHaveLength(2)
+      await manager.setup(await input(manager, 'codex'))
+      expect(read('.codex/config.toml')).toBe(rendered)
+      await manager.restore('codex', (await manager.status('codex')).revision)
+      expect(read('.codex/config.toml')).toBe(source)
+    },
+  )
+  test('updates independent Codex and Claude windows and preserves untouched client values', async () => {
+    const manager = fixture()
+    persist('.codex/config.toml', 'model_context_window = 620000\n')
+    persist(
+      '.claude/settings.json',
+      JSON.stringify({
+        env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '200k', OTHER: 'keep' },
+      }),
+    )
+    expect((await manager.status('codex')).codex?.modelContextWindow).toBe(
+      620000,
+    )
+    expect((await manager.status('claude')).claudeAutoCompactWindow).toBe(
+      '200k',
+    )
+    await manager.setup(await input(manager, 'claude'))
+    expect(readJsonConfig(read('.claude/settings.json')).env).toMatchObject({
+      CLAUDE_CODE_AUTO_COMPACT_WINDOW: '200k',
+      OTHER: 'keep',
+    })
+    for (const invalid of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      await expect(
+        manager.setup(
+          await input(manager, 'codex', {
+            codex: { modelContextWindow: invalid },
+          }),
+        ),
+      ).rejects.toThrow()
+    }
+    for (const invalid of [99999, 100000.5, Number.MAX_SAFE_INTEGER + 1]) {
+      await expect(
+        manager.setup(
+          await input(manager, 'claude', { claudeAutoCompactWindow: invalid }),
+        ),
+      ).rejects.toThrow()
+    }
+    await manager.setup(
+      await input(manager, 'codex', { codex: { modelContextWindow: 700000 } }),
+    )
+    await manager.setup(
+      await input(manager, 'claude', { claudeAutoCompactWindow: 100000 }),
+    )
+    expect(
+      readTomlConfig(read('.codex/config.toml')).model_context_window,
+    ).toBe(700000)
+    expect(readJsonConfig(read('.claude/settings.json')).env).toMatchObject({
+      CLAUDE_CODE_AUTO_COMPACT_WINDOW: '100000',
+      OTHER: 'keep',
+    })
+  })
   test('fills empty Codex defaults and retains nonempty custom values, false and zero', async () => {
     const source =
-      'model_reasoning_effort = "high"\nmodel_reasoning_summary = ""\nmodel_context_window = ""\nservice_tier = " "\nsandbox_mode = "read-only"\nsuppress_unstable_features_warning = false\n[features]\nremote_compaction_v2 = false\napi_key_model_discovery = false\ninstant_interrupt = true\nunified_image_budget = true\ndaemon_auto_start = true\n[desktop]\nenabled-reasoning-efforts = []\n[analytics]\nenabled = true\n[model_providers.copilot_api]\nrequest_max_retries = 0\nstream_max_retries = 8\nstream_idle_timeout_ms = 12345\nsupports_standalone_web_search = false\n'
-    persist('.codex/config.toml', source)
+      'model_reasoning_effort = "high"\nmodel_reasoning_summary = ""\nmodel_context_window = ""\nservice_tier = " "\nsandbox_mode = "read-only"\nsuppress_unstable_features_warning = false\n[features]\nremote_compaction_v2 = false\napi_key_model_discovery = false\ninstant_interrupt = true\nunified_image_budget = true\ndaemon_auto_start = false\n[desktop]\nenabled-reasoning-efforts = []\n[analytics]\nenabled = true\n[model_providers.copilot_api]\nrequest_max_retries = 0\nstream_max_retries = 8\nstream_idle_timeout_ms = 12345\nsupports_standalone_web_search = false\n'
+    persist(
+      '.codex/config.toml',
+      source + '[tui]\ncollapse_turn_details = true\n',
+    )
     const manager = fixture()
     await manager.setup(await input(manager, 'codex'))
     const updated = read('.codex/config.toml')
@@ -607,9 +714,10 @@ describe('client setup and restore', () => {
         api_key_model_discovery: false,
         instant_interrupt: true,
         unified_image_budget: true,
-        daemon_auto_start: true,
+        daemon_auto_start: false,
       },
       analytics: { enabled: true },
+      tui: { collapse_turn_details: true },
       desktop: {
         'enabled-reasoning-efforts': [
           'low',
@@ -632,6 +740,38 @@ describe('client setup and restore', () => {
     await manager.setup(await input(manager, 'codex'))
     expect(read('.codex/config.toml')).toBe(updated)
   })
+  test.each([true, false])(
+    'loads and explicitly changes existing turn detail visibility (collapse=%s)',
+    async (collapse) => {
+      const source = `[tui]\ncollapse_turn_details = ${collapse} # keep comment\nkeep = true\n`
+      persist('.codex/config.toml', source)
+      const manager = fixture()
+      expect((await manager.status('codex')).codex?.showTurnDetails).toBe(
+        !collapse,
+      )
+      await manager.setup(await input(manager, 'codex'))
+      expect(readTomlConfig(read('.codex/config.toml')).tui).toEqual({
+        collapse_turn_details: collapse,
+        keep: true,
+      })
+      const configured = await manager.setup(
+        await input(manager, 'codex', { codex: { showTurnDetails: collapse } }),
+      )
+      expect(configured.status.codex?.showTurnDetails).toBe(collapse)
+      const updated = read('.codex/config.toml')
+      expect(updated).toContain('# keep comment')
+      expect(readTomlConfig(updated).tui).toEqual({
+        collapse_turn_details: !collapse,
+        keep: true,
+      })
+      const restored = await manager.restore(
+        'codex',
+        configured.status.revision,
+      )
+      expect(restored.codex?.showTurnDetails).toBe(!collapse)
+      expect(read('.codex/config.toml')).toBe(source)
+    },
+  )
   test('reports Codex option defaults without creating configuration files', async () => {
     const manager = fixture()
     expect((await manager.status('codex')).codex).toEqual({
@@ -644,12 +784,15 @@ describe('client setup and restore', () => {
     { ...CODEX_CLIENT_DEFAULTS },
     {
       sandboxMode: 'read-only',
+      approvalPolicy: 'never',
       approvalsReviewer: 'user',
       webSearch: 'disabled',
       reasoningEffort: 'none',
+      modelContextWindow: 320000,
       daemonAutoStart: true,
       defaultModeRequestUserInput: false,
       preventIdleSleep: false,
+      showTurnDetails: false,
     },
     {
       ...CODEX_CLIENT_DEFAULTS,
@@ -666,17 +809,19 @@ describe('client setup and restore', () => {
     'saves selected Codex options and feature switches and restores their original values: $webSearch',
     async (codex) => {
       const source =
-        '# original options\r\nmodel_reasoning_effort = "low" # keep effort comment\r\nsandbox_mode = "read-only"\r\napprovals_reviewer = "user"\r\nweb_search = "cached"\r\n[features]\r\ndaemon_auto_start = true\r\ndefault_mode_request_user_input = false\r\nprevent_idle_sleep = false\r\nkeep = true\r\n'
+        '# original options\r\nmodel_reasoning_effort = "low" # keep effort comment\r\nsandbox_mode = "read-only"\r\napproval_policy = "never"\r\napprovals_reviewer = "user"\r\nweb_search = "cached"\r\n[features]\r\ndaemon_auto_start = true\r\ndefault_mode_request_user_input = false\r\nprevent_idle_sleep = false\r\nkeep = true\r\n'
       persist('.codex/config.toml', source)
       const manager = fixture()
       expect((await manager.status('codex')).codex).toMatchObject({
         sandboxMode: 'read-only',
+        approvalPolicy: 'never',
         approvalsReviewer: 'user',
         webSearch: 'cached',
         reasoningEffort: 'low',
         daemonAutoStart: true,
         defaultModeRequestUserInput: false,
         preventIdleSleep: false,
+        showTurnDetails: true,
       })
       const configured = await manager.setup(
         await input(manager, 'codex', { codex }),
@@ -686,6 +831,7 @@ describe('client setup and restore', () => {
       expect(rendered).toContain('# keep effort comment')
       expect(readTomlConfig(rendered)).toMatchObject({
         sandbox_mode: codex.sandboxMode,
+        approval_policy: codex.approvalPolicy,
         approvals_reviewer: codex.approvalsReviewer,
         web_search: codex.webSearch,
         model_reasoning_effort: codex.reasoningEffort,
@@ -695,6 +841,7 @@ describe('client setup and restore', () => {
           prevent_idle_sleep: codex.preventIdleSleep,
           keep: true,
         },
+        tui: { collapse_turn_details: !codex.showTurnDetails },
       })
       await manager.setup(await input(manager, 'codex', { codex }))
       expect(read('.codex/config.toml')).toBe(rendered)
@@ -709,7 +856,7 @@ describe('client setup and restore', () => {
   test('preserves unselected and future Codex values while changing one option', async () => {
     persist(
       '.codex/config.toml',
-      'sandbox_mode = "future-sandbox"\napprovals_reviewer = "guardian_subagent"\nweb_search = "future-search"\nmodel_reasoning_effort = "future-effort"\n[features]\ndaemon_auto_start = true\ndefault_mode_request_user_input = false\nprevent_idle_sleep = false\n',
+      'sandbox_mode = "future-sandbox"\napproval_policy = "future-policy"\napprovals_reviewer = "guardian_subagent"\nweb_search = "future-search"\nmodel_reasoning_effort = "future-effort"\n[features]\ndaemon_auto_start = true\ndefault_mode_request_user_input = false\nprevent_idle_sleep = false\n',
     )
     const manager = fixture()
     const configured = await manager.setup(
@@ -719,21 +866,47 @@ describe('client setup and restore', () => {
     )
     expect(configured.status.codex).toEqual({
       sandboxMode: 'future-sandbox',
+      approvalPolicy: 'future-policy',
       approvalsReviewer: 'guardian_subagent',
       webSearch: 'live',
       reasoningEffort: 'future-effort',
+      modelContextWindow: 400000,
       daemonAutoStart: true,
       defaultModeRequestUserInput: false,
       preventIdleSleep: true,
+      showTurnDetails: true,
     })
   })
   test.each([
+    'approval_policy = { granular = { sandbox_approval = false } }',
+    '[approval_policy.granular]\nsandbox_approval = false',
+  ])(
+    'keeps an existing structured approval policy unchanged: %s',
+    async (policy) => {
+      persist('.codex/config.toml', policy + '\n')
+      const manager = fixture()
+      expect((await manager.status('codex')).codex?.approvalPolicy).toBeNull()
+      await manager.setup(
+        await input(manager, 'codex', {
+          codex: { sandboxMode: 'workspace-write' },
+        }),
+      )
+      expect(
+        readTomlConfig(read('.codex/config.toml')).approval_policy,
+      ).toEqual({
+        granular: { sandbox_approval: false },
+      })
+    },
+  )
+  test.each([
+    { approvalPolicy: 'sometimes' },
     { sandboxMode: 'unrestricted' },
     { approvalsReviewer: 'automatic' },
     { webSearch: 'enabled' },
     { daemonAutoStart: 'false' },
     { defaultModeRequestUserInput: 1 },
     { preventIdleSleep: null },
+    { showTurnDetails: 'false' },
     { reasoningEffort: '' },
     { reasoningEffort: ' ' },
     { reasoningEffort: 'high\nweb_search = "live"' },

@@ -16,6 +16,7 @@ import { writeFileAtomically } from "../storage/atomic-file"
 import {
   normalizeApiKeyRecord,
   normalizeApiKeyRecords,
+  reconcileApiKeyRecords,
   type GatewayApiKeyConfig,
 } from "./api-key-config"
 import { PATHS } from "../storage/paths"
@@ -95,6 +96,7 @@ export const defaultConfig: AppConfig = {
     codex: "gpt-6-luna",
     copilot: "gpt-6-luna",
   },
+  showSingleProviderModelSuffix: true,
   contextManagement: defaultContextManagement,
   opencodeModelContextWindow: defaultOpencodeModelContextWindow,
   modelResponsesApiCompactThresholds,
@@ -245,26 +247,17 @@ export function writeConfigToDisk(config: AppConfig): void {
 }
 
 export function setConfiguredApiKeys(apiKeys: Array<string>): Array<string> {
-  const normalizedKeys = apiKeys
-    .map((key) => key.trim())
-    .filter((key) => key.length > 0)
-  const uniqueKeys = [...new Set(normalizedKeys)]
-
   const editableConfig = readEditableConfigFromDisk()
+  const apiKeyConfigs =
+    apiKeys.length === 0 ?
+      []
+    : reconcileApiKeyRecords(editableConfig.auth?.apiKeyConfigs, apiKeys)
   writeConfigToDisk({
     ...editableConfig,
-    auth: {
-      ...editableConfig.auth,
-      apiKeyConfigs: uniqueKeys.map(
-        (key) =>
-          normalizeApiKeyRecords(editableConfig.auth?.apiKeyConfigs).find(
-            (entry) => entry.key === key,
-          ) ?? normalizeApiKeyRecord(key),
-      ),
-    },
+    auth: { ...editableConfig.auth, apiKeyConfigs },
   })
   reloadConfig()
-  return [...uniqueKeys]
+  return apiKeyConfigs.map((entry) => entry.key)
 }
 
 function mergeDefaultConfig(inputConfig: AppConfig): {
@@ -695,6 +688,12 @@ const positiveIntegerOrDefault = (value: unknown, fallback: number): number => {
 export function getAnthropicApiKey(): string | undefined {
   const config = getConfig()
   return config.anthropicApiKey ?? process.env.ANTHROPIC_API_KEY ?? undefined
+}
+
+export function shouldShowSingleProviderModelSuffix(
+  config: AppConfig = getConfig(),
+): boolean {
+  return config.showSingleProviderModelSuffix !== false
 }
 
 export function isResponsesApiWebSearchEnabled(): boolean {

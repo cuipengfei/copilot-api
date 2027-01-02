@@ -246,7 +246,13 @@ describe("token usage storage", () => {
     const row = page.items[0]
     expect(row.trace_id).toBe("trace-123")
     expect(row.session_id).toBe("opencode-session")
-    expect(row.user_id).toBe("copilot-login")
+    expect(row.user_id).toBe("GitHub")
+    const admin = await createTokenUsageApp().request(
+      "/admin/token-usage/events",
+    )
+    expect(await admin.json()).toMatchObject({
+      items: [{ user_id: "copilot-login" }],
+    })
     expect(row.total_tokens).toBe(15)
   })
 
@@ -486,9 +492,7 @@ describe("token usage storage", () => {
         { provider, credential },
       ],
     })
-    expect(daily).toMatchObject({
-      totals: { request_count: 1, input_tokens: 12 },
-    })
+    expect(daily).toMatchObject(summary as TokenUsageSummary)
     const dailyUsage = daily as TokenUsageDailySummary
     expect(
       dailyUsage.days.reduce(
@@ -523,6 +527,11 @@ describe("token usage storage", () => {
     ).json()
     expect(publicSummary).toMatchObject({ totals: { request_count: 8 } })
     expect(publicSummary).not.toHaveProperty("upstreamCredentials")
+    const publicDaily = await (
+      await app.request(`/token-usage/daily?${query.toString()}`)
+    ).json()
+    expect(publicDaily).not.toHaveProperty("upstreamCredentials")
+    expect(publicDaily).toMatchObject(publicSummary as TokenUsageSummary)
   })
 
   test("does not write zero-token usage events", async () => {

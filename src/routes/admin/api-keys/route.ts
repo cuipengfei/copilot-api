@@ -39,7 +39,7 @@ import {
   isApiKeyActive,
   normalizeApiKeyRecord,
   normalizeApiKeyRecords,
-  normalizeApiKeys,
+  reconcileApiKeyRecords,
 } from "@copilot-api/runtime/config/api-key-config"
 import { reloadServerConfig } from "~/services/config-reload"
 import { forwardError } from "~/lib/http/error"
@@ -486,11 +486,9 @@ apiKeyAdminRoutes.put("/server-keys", async (c) => {
         auth.isolateApiKeyUsage = update.isolateApiKeyUsage
       }
       if (update.apiKeys !== undefined) {
-        const existing = normalizeApiKeyRecords(auth.apiKeyConfigs)
-        auth.apiKeyConfigs = normalizeApiKeys(update.apiKeys).map(
-          (key) =>
-            existing.find((entry) => entry.key === key)
-            ?? normalizeApiKeyRecord(key),
+        auth.apiKeyConfigs = reconcileApiKeyRecords(
+          auth.apiKeyConfigs,
+          update.apiKeys,
         )
       }
       if (update.adminApiKey !== undefined) {

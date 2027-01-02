@@ -2,7 +2,9 @@
 
 Use **Claude Code, Codex, OpenCode and Antigravity CLI** with the AI subscriptions and API keys you already have. Copilot API runs locally and connects your coding tools to multiple model providers through one address.
 
-**You can start without a GitHub Copilot subscription.** For example, connect Claude Code to DeepSeek with your DeepSeek API key.
+Use [Copilot Remote](#remote) on your phone to pick up a Codex session you started on your computer, check progress and approve actions.
+
+[Send your first request and verify which model served it](https://caozhiyuan.github.io/copilot-api/guides/codex-copilot/). The guide uses Codex + GitHub Copilot as an example; the same setup and verification workflow applies to other configured providers, including DeepSeek and OpenCode Go API keys.
 
 <p align="center">
   <a href="#cli">Run with npx / bunx</a> &middot;
@@ -10,6 +12,7 @@ Use **Claude Code, Codex, OpenCode and Antigravity CLI** with the AI subscriptio
   <a href="docs/guides/en/docker.md#using-with-docker">Docker</a> &middot;
   <a href="https://caozhiyuan.github.io/copilot-api/">Website</a> &middot;
   <a href="#desktop-app">Watch the demo</a> &middot;
+  <a href="#remote">Remote</a> &middot;
   <a href="docs/guides/en/README.md">Docs</a> &middot;
   <a href="README.zh-CN.md">简体中文</a>
 </p>
@@ -32,6 +35,9 @@ Use **Claude Code, Codex, OpenCode and Antigravity CLI** with the AI subscriptio
 - **Unified API Gateway** serving OpenAI-compatible Chat Completions (`/v1/chat/completions`), OpenAI Responses (`/v1/responses`), Anthropic-compatible Messages (`/v1/messages`), and Gemini REST (under `/v1beta/models`) from one local address.
 - **Multi-Provider**: Route GitHub Copilot, the built-in `codex` and `xai` providers, and third-party providers (Kimi, DeepSeek, DashScope, OpenRouter, OpenCode Go, Google Gemini, or a custom provider from models.dev) behind the same gateway. GitHub Copilot is optional — with at least one enabled provider, the server starts in provider-only mode without a GitHub token.
 - **Coding Agent Ready** with one-click desktop setup and guides for Claude Code, OpenCode, Codex, Antigravity CLI, and DeepSeek Harness, including model discovery, merged model catalogs, and installable web-search / image / video [Agent Skills](docs/guides/en/integrations.md#install-agent-skills).
+- **Remote**: Control Codex with up to four concurrent tasks from an authorized browser. ChatGPT users can also use the [official Codex remote solution](https://developers.openai.com/blog/mastering-codex-remote-for-engineering) where available and permitted.
+- **Model mappings**: Give compatible upstream models one alias and configure failover or session-balanced routing without changing the model name in your client.
+- **Request Trace & usage**: Inspect a traced request’s actual model, retries and time to first token. Track spending per client key or export the filtered token usage summary as a shareable PNG.
 - **Streaming & WebSocket**: SSE streaming for all four client-facing protocols, with upstream WebSocket transport for eligible Copilot and Codex streaming Responses requests when the corresponding configuration is enabled.
 - **Desktop App, Web Console & Cost Control**: Electron GUI plus a built-in browser **Web Console** (`/console`) for Docker, NAS, and CLI deployments — manage providers, subscription quotas, API keys with USD spending limits, token usage analytics, advanced config, live logs, and coding agent setup without editing `config.json` by hand.
 
@@ -39,7 +45,7 @@ Use **Claude Code, Codex, OpenCode and Antigravity CLI** with the AI subscriptio
 
 ### CLI
 
-Use `npx` with Node.js `^22.23.4 || ^24.22.1 || >=26.12.1` or `bunx` with Bun 1.4.4 or later. Only the GitHub Copilot provider requires a Copilot subscription.
+Use `npx` with Node.js `^22.23.4 || ^24.22.1 || >=26.12.1` or `bunx` with Bun 1.4.4 or later.
 
 ```sh
 npx @jeffreycao/copilot-api@latest start
@@ -53,34 +59,28 @@ bunx --bun @jeffreycao/copilot-api start
 
 Use `--bun` to select the Bun runtime and omit `@latest` for routine starts to reuse the cache. See [Bun setup](docs/guides/en/getting-started.md#using-with-bun) for global installation and upgrades.
 
-> [!NOTE]
-> Behind a corporate HTTPS proxy? `npx` trusts system CA certificates automatically. With Bun, set `NODE_USE_SYSTEM_CA=1` before `bunx --bun` (`export NODE_USE_SYSTEM_CA=1` in bash/zsh, or `$env:NODE_USE_SYSTEM_CA="1"` in PowerShell). Desktop sets it for you.
-
-The server listens on `http://localhost:4141` by default. Optionally authenticate with GitHub Copilot or configure a third-party provider first:
-
-```sh
-npx @jeffreycao/copilot-api@latest auth login
-```
-
-Verify the gateway is up:
-
-```sh
-curl http://localhost:4141/v1/models
-```
-
-Continue with [Claude Code](docs/guides/en/claude-code.md#using-with-claude-code), [OpenCode](docs/guides/en/opencode.md#using-with-opencode), [Codex](docs/guides/en/codex.md#using-with-codex), [Antigravity CLI](docs/guides/en/agy-cli.md#connect-to-copilot-api), or [DeepSeek Harness](docs/guides/en/dsh.md#using-with-deepseek-harness).
+On first launch, follow the provider setup prompt if no provider is configured. Once the gateway is running, open the [Web Console](http://localhost:4141/console) to manage client keys and providers, then generate your coding agent’s configuration under **Client integrations**.
 
 ### Desktop
 
-1. [Download and install Copilot API](docs/guides/en/desktop.md#electron-desktop-app). The desktop app includes Node.js.
-2. Sign in or enter a provider API key, then start the gateway. Open **Client integrations**, choose your installed coding agent and model, and apply the settings.
-3. Restart your coding agent and send a message. Open **Dashboard** to check the request and token usage.
+1. [Download the desktop app](docs/guides/en/desktop.md#electron-desktop-app). It includes Node.js.
+2. If you want separate usage tracking or spending limits, create a **Client API Key**. To connect a model provider, sign in or enter the provider’s API key, then start the gateway.
+3. In **Client integrations**, choose your coding agent and model, then apply the settings. If you created a client key, use that key for the agent, not the provider’s API key.
+4. Restart the agent and send a message. Open **Token Usage** to find your request.
 
 ### Docker
 
 Follow the [Docker guide](docs/guides/en/docker.md#using-with-docker) to start the gateway with Docker Compose.
 
-## Desktop App and Built-in Web Console
+<a id="copilot-remote"></a>
+
+### Remote
+
+Continue local Codex tasks from your phone or browser, with live progress, approvals and saved conversations. Copilot Remote is a standalone Bun package (Codex only); use private Tailscale Serve for easy personal setup without manual certificates.
+
+[Quick start with Tailscale](packages/remote/README.md#tailscale-quick-start) · [Watch the mobile demo (41 seconds)](packages/remote/README.md#mobile-demo)
+
+## Desktop App and Web Console
 
 Both interfaces let you configure providers, choose which models clients can see, check subscription quotas and token usage, set USD spending limits per API key, edit settings, and stream logs.
 
@@ -104,9 +104,9 @@ https://github.com/user-attachments/assets/f8698a67-6a53-4446-934d-cd5748daf0b6
 
 </details>
 
-### Built-in Web Console
+### Web Console
 
-On the gateway machine, open <http://localhost:4141/console> and sign in with `auth.adminApiKey` from `config.json` (`/data/config.json` in Docker). Choose **View usage only** or open [read-only usage](http://localhost:4141/console/usage) with a regular API key if required. Desktop users can open the Web Console next to the service addresses on the dashboard while the server is running.
+On the gateway machine, open <http://localhost:4141/console> and sign in with `auth.adminApiKey` from `config.json` (`/data/config.json` in Docker). Choose **View usage only**, or open the [Client Portal](http://localhost:4141/console/usage) directly with a regular API key if required. It provides read-only usage, available models, subscriptions, and client setup. Desktop users can open the Web Console next to the service addresses on the dashboard while the server is running.
 
 - **Remote access** — Use an HTTPS reverse proxy such as `https://gateway.example.com/console`. Remote HTTP sends the Admin Key in plaintext.
 - **Coding agent setup** — Copy or download configs and terminal commands for Codex, Claude Code, OpenCode, DeepSeek Harness, and AGY CLI. To use Agent Skills, run the generated environment commands before launching Codex or Claude Code.
@@ -143,6 +143,7 @@ Every client talks to the same local endpoint. The gateway routes each request t
 | [Docker](docs/guides/en/docker.md) | Docker Compose quick start, the `/data` persistent mount and its ownership repair, supported environment variables, and host interface binding |
 | [Multi-instance deployment](docs/guides/en/cluster.md) | Run multiple gateways with the `-native-cluster` Docker image, shared PostgreSQL and Redis, and NGINX affinity |
 | [Desktop App](docs/guides/en/desktop.md) | Copilot sign-in, Codex OAuth account switching, API-key providers, one-click start / stop, shared model mappings, advanced settings, and per-platform installers |
+| [Remote](packages/remote/README.md) | Standalone Remote installation, private Tailscale quick start, HTTPS and client certificates |
 | [Plugins and Tool Search](docs/guides/en/integrations.md) | The Responses `tool_search` MCP bridge (not needed on opencode v2, which already defers tools through Code Mode), Claude Code `agent-inject` and `tool-search` marketplace plugins, and the OpenCode session context plugin |
 | [Agent Skills](docs/guides/en/integrations.md#install-agent-skills) | Install web search, image, and video skills in your user directory |
 | [Gateway event plugins](docs/guides/en/gateway-plugins.md) | Observe request state, timing, and usage with server-side plugins |
@@ -150,7 +151,9 @@ Every client talks to the same local endpoint. The gateway routes each request t
 | [CLI Reference](docs/guides/en/cli.md) | Command structure, global options, and the full option sets for the `start`, `auth`, and `debug` subcommands with example usage |
 | [Configuration Reference](docs/guides/en/configuration.md) | Every `config.json` field: gateway and admin API keys, provider definitions, model mappings, WebSocket and HTTP transport, timeouts, and context management |
 | [API and Authentication](docs/guides/en/api.md) | Allowed auth headers and CORS rules, OpenAI, Codex backend, and Anthropic endpoints, usage monitoring routes, and admin configuration endpoints |
-| [Troubleshooting](docs/guides/en/troubleshooting.md) | Fixes for Claude models missing from the Copilot model list |
+| [Troubleshooting](docs/guides/en/troubleshooting.md) | Common issues and solutions |
+
+See [Privacy & Security](https://caozhiyuan.github.io/copilot-api/privacy/) for data storage, retention and cleanup. [Report vulnerabilities privately](SECURITY.md).
 
 Before using GitHub Copilot, read the [GitHub Copilot Security Notice](NOTICE.md#github-copilot-security-notice).
 

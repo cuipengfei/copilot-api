@@ -50,6 +50,8 @@ import {
 import { attachAutoSessionToken } from "~/services/copilot/auto-session-retry"
 import {
   discardRejectedCopilotChatAttachments,
+  getEvictableCopilotChatAttachments,
+  hasChangedCopilotAttachments,
   prepareCopilotChatAttachments,
 } from "~/services/copilot/chat-attachments"
 import {
@@ -415,15 +417,22 @@ export const createChatCompletions = async (
     retryAttachments:
       prepared ?
         async (response) => {
+          const evictableAttachments =
+            getEvictableCopilotChatAttachments(prepared)
           if (
-            !(await discardRejectedCopilotChatAttachments(response, prepared))
+            !evictableAttachments
+            || !(await discardRejectedCopilotChatAttachments(
+              response,
+              evictableAttachments,
+            ))
           ) {
             return undefined
           }
-          const retryBody =
-            (await prepareAttachments())?.body ?? getOriginalBody()
+          const retried = await prepareAttachments()
+          const retryBody = retried?.body ?? getOriginalBody()
           if (
-            retryBody === body
+            !hasChangedCopilotAttachments(evictableAttachments, retried)
+            || retryBody === body
             || (options?.applyResponsesBodyLimit
               && Buffer.byteLength(retryBody) > bodyLimitBytes)
           ) {

@@ -17,7 +17,7 @@ import {
 } from "./lib/logs/server-log-buffer"
 import { apiKeyAdminRoutes } from "./routes/admin/api-keys/route"
 import { authAdminRoutes } from "./routes/admin/auth/route"
-import { clientsAdminRoutes } from "./routes/admin/clients/route"
+import { clientRoutes, clientsAdminRoutes } from "./routes/admin/clients/route"
 import {
   createAdminDiagnosticsRoutes,
   createHealthRoute,
@@ -30,6 +30,7 @@ import { Hono, type Context } from "hono"
 import { cors } from "hono/cors"
 import { logger } from "hono/logger"
 
+import favicon from "../desktop/assets/tray-icon-colored.svg" with { type: "text" }
 import {
   createAuthMiddleware,
   getConfiguredAdminApiKeys,
@@ -55,7 +56,7 @@ import { providerResponsesRoutes } from "./routes/provider/responses/route"
 import { responsesRoutes } from "./routes/responses/route"
 import { systemOneRoutes } from "./routes/systemone/route"
 import { requestTraceRoute, tokenUsageRoute } from "./routes/token-usage/route"
-import { usageRoute } from "./routes/usage/route"
+import { adminUsageRoute, usageRoute } from "./routes/usage/route"
 import { videoRoutes } from "./routes/videos/route"
 import {
   UPSTREAM_MODEL_HEADER,
@@ -154,6 +155,9 @@ export function createServer(options: CreateServerOptions = {}): Hono {
       ],
     }),
   )
+  server.get("/favicon.ico", (c) =>
+    c.body(favicon, 200, { "Content-Type": "image/svg+xml" }),
+  )
   server.use(
     "*",
     createAuthMiddleware({
@@ -249,13 +253,14 @@ export function createServer(options: CreateServerOptions = {}): Hono {
   server.route("/embeddings", embeddingRoutes)
   server.route("/systemone", systemOneRoutes)
   server.route("/usage", usageRoute)
-  server.route("/admin/usage", usageRoute)
+  server.route("/admin/usage", adminUsageRoute)
   server.route("/token-usage", tokenUsageRoute)
   server.route("/admin/token-usage", tokenUsageRoute)
   server.route("/token-usage/traces", requestTraceRoute)
   server.route("/admin/token-usage/traces", requestTraceRoute)
   server.route("/admin/api-keys", apiKeyAdminRoutes)
   server.route("/admin/clients", clientsAdminRoutes)
+  server.route("/clients", clientRoutes)
   server.route("/responses", responsesRoutes)
   server.route("/alpha/search", alphaSearchRoutes)
   server.route("/images", imageRoutes)

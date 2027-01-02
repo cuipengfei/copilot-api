@@ -976,7 +976,7 @@ describe("Codex task title model routing on Responses", () => {
     )
   })
 
-  for (const [name, input, userAgent, expectedModel] of [
+  for (const [name, input, userAgent, expectedModel, marker] of [
     ["the final input item matches", titleInput, "codex/1.0", "gpt-small"],
     [
       "the penultimate input item matches",
@@ -997,6 +997,20 @@ describe("Codex task title model routing on Responses", () => {
       "codex/1.0",
       "gpt-test",
     ],
+    [
+      "the client explicitly identifies as Codex",
+      titleInput,
+      "other-client/1.0",
+      "gpt-small",
+      "codex",
+    ],
+    [
+      "the marker is unknown",
+      titleInput,
+      "other-client/1.0",
+      "gpt-test",
+      "other",
+    ],
     ["the client is not Codex", titleInput, "other-client/1.0", "gpt-test"],
   ] as const) {
     test(`selects ${expectedModel} when ${name}`, async () => {
@@ -1005,6 +1019,7 @@ describe("Codex task title model routing on Responses", () => {
         headers: {
           "content-type": "application/json",
           "user-agent": userAgent,
+          ...(marker ? { "x-codex-client": marker } : {}),
         },
         method: "POST",
       })

@@ -5,6 +5,7 @@ import {
   clearDeferredRateLimitStreamResponse,
   markDeferredRateLimitStreamResponse,
 } from "~/lib/auth/api-key-policy"
+import { isRecord } from "~/lib/type-guards"
 import { requestContext } from "~/lib/http/request-context"
 import { createProviderProxyResponse } from "~/lib/http/proxy-response"
 import type {
@@ -15,10 +16,6 @@ import type {
 import { createTokenUsageRecorder } from "./index"
 import { xaiUsdTicksToCost } from "./pricing"
 import { normalizeToken } from "./store"
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-}
 
 function token(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ?

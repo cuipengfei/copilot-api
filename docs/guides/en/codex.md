@@ -8,7 +8,13 @@ Configure the gateway address and key in Codex to use its models.
 
 Recommended Codex version: `0.160.0` or newer. These clients can load the model catalog from `model_catalog_url`, so the local `model_catalog_json` file is optional.
 
-Desktop **Client integrations → Codex** groups settings into **Models**, **Sandbox and approvals**, **Search**, and **Features**. Selecting a model updates its available reasoning levels and defaults to its highest reasoning effort (`max` when supported); `ultra` remains a separate selectable execution mode. Existing choices are loaded from `config.toml` and can be changed before saving. The Features switches default to `daemon_auto_start = false`, `default_mode_request_user_input = true`, and `prevent_idle_sleep = true` when not configured.
+Desktop **Client integrations → Codex** groups settings into **Models**, **Sandbox and approvals**, **Search**, and **Features**. Selecting a model updates its available reasoning levels and defaults to its highest reasoning effort (`max` when supported); `ultra` remains a separate selectable execution mode. Existing choices are loaded from `config.toml` and can be changed before saving. The Features switches default to `daemon_auto_start = true`, `default_mode_request_user_input = true`, and `prevent_idle_sleep = true` when not configured.
+
+Both Desktop and Web Console let you set the Codex context window in tokens (integration default: `400000`). Set it to a size the selected model and gateway support. It does not increase upstream capacity.
+
+**Show turn details** is enabled by default (`[tui] collapse_turn_details = false`). Clear the checkbox to collapse turn details; Desktop loads your existing preference from `config.toml`.
+
+Sandbox and approval policy are independent in this integration. Codex Desktop’s **Full access** preset selects both `danger-full-access` and `never`; with `never`, there are no requests for `auto_review` to review.
 
 ### Codex `config.toml` Reference
 
@@ -26,6 +32,9 @@ plan_mode_reasoning_effort = "max"
 model_context_window = 400000
 # Sandbox options: "read-only", "workspace-write", "danger-full-access".
 sandbox_mode = "danger-full-access"
+# Approval policy options: "on-request", "never".
+approval_policy = "on-request"
+# The reviewer handles eligible requests only; "never" does not ask for approval.
 # Approval reviewer options: "user", "auto_review".
 approvals_reviewer = "auto_review"
 suppress_unstable_features_warning = true
@@ -45,6 +54,7 @@ requires_openai_auth = true
 supports_websockets = false
 supports_standalone_web_search = true
 wire_api = "responses"
+http_headers = { "x-codex-client" = "codex" }
 request_max_retries = 3
 stream_max_retries = 3
 stream_idle_timeout_ms = 300000
@@ -54,7 +64,7 @@ remote_compaction_v2 = true
 api_key_model_discovery = true
 default_mode_request_user_input = true
 standalone_web_search = true
-daemon_auto_start = false
+daemon_auto_start = true
 prevent_idle_sleep = true
 defer_mailbox_preemption = true
 instant_interrupt = false
@@ -62,6 +72,9 @@ unified_image_budget = false
 
 [desktop]
 enabled-reasoning-efforts = ["low", "medium", "high", "xhigh", "ultra", "max"]
+
+[tui]
+collapse_turn_details = false
 
 [analytics]
 enabled = false
@@ -71,6 +84,8 @@ See the [official configuration reference](https://learn.chatgpt.com/docs/config
 
 > [!NOTE]
 > `name` must be set to `"OpenAI"`.
+>
+> This gateway-only header enables the Codex model catalog and Responses compatibility for clients such as Copilot Remote and T3 Code, even when they use their own User-Agent. Desktop and Web Console integration add it automatically. If you already have `http_headers`, add the entry to that table without removing your other headers.
 >
 > **GitHub Copilot users must set `instant_interrupt = false` under `[features]`**, or select **Queue** under **Settings → General → Follow-up behavior** in ChatGPT Desktop. This keeps new messages on Codex's regular steering path, allowing the current model response to finish and preserving the opportunity for WebSocket reuse and incremental continuation.
 >

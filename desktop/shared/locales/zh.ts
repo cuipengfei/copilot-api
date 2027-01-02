@@ -119,7 +119,6 @@ const zh: Locale = {
     clientDefault: '使用客户端默认值',
     sameModel: '跟随默认主模型',
     chooseModel: '请选择模型',
-    modelHint: '列表遵循 Provider 启用状态及 Coding Agent 展示模型设置。',
     claudeDescription:
       '接入 Claude Code，分别选择默认主模型、Fable、Opus、Sonnet、Haiku 和 Review 模型。',
     opencodeDescription:
@@ -131,6 +130,12 @@ const zh: Locale = {
       'danger-full-access': '完全访问',
       'workspace-write': '工作区可写',
       'read-only': '只读',
+    },
+    approvalPolicy: '审批策略',
+    customApprovalPolicy: '自定义策略（在 config.toml 中修改）',
+    approvalPolicies: {
+      'on-request': '按需审批',
+      never: '不请求审批',
     },
     approvalsReviewer: '审批审核者',
     approvalReviewers: {
@@ -144,11 +149,15 @@ const zh: Locale = {
       cached: '缓存搜索',
       disabled: '禁用',
     },
+    modelContextWindow: '上下文窗口（Token）',
+    autoCompactWindow: '自动压缩窗口（Token）',
+    modelContextWindowInvalid: '请输入正整数。',
+    autoCompactWindowInvalid: '请输入不小于 100,000 的整数。',
     reasoningEffort: '思考程度',
-    reasoningEffortHint: '切换模型时默认选择该模型支持的最高思考程度。',
     daemonAutoStart: '自动启动 Codex 守护进程',
     defaultModeRequestUserInput: '允许默认模式向用户提问',
     preventIdleSleep: '执行任务时阻止系统休眠',
+    showTurnDetails: '展开回合详情',
     modelSettings: '模型',
     permissionsSettings: '沙箱与审批',
     searchSettings: '搜索',
@@ -195,6 +204,9 @@ const zh: Locale = {
       gatewayHint:
         '如果客户端通过其他局域网 IP、VPN 或域名访问网关，可直接修改此地址。',
       customKeyOption: '自定义密钥…',
+      includeKey: '在配置和命令中包含当前 API Key',
+      includeKeyHint:
+        '默认开启。预览、复制和下载的内容会包含明文密钥，请勿分享。关闭后使用 YOUR_API_KEY 占位符。',
       managedKeyHint: '如需按网关 Key 的白名单筛选模型，请从上方按名称选择。',
       customKeyPlaceholder: '输入网关 API Key 或 dummy',
       platformLabel: '终端环境',
@@ -548,6 +560,8 @@ const zh: Locale = {
     copilotNoAccounts: '尚未添加 GitHub Copilot 账号',
     copilotLoginInProgress: 'GitHub 登录正在进行中。',
     copilotAccountSaved: '账号已保存，点击「使用」即可切换。',
+    copilotSwitchWarning:
+      'Codex 的部分对话记录与 Copilot 账号绑定。请等当前任务完成后再切换账号，然后新建 Codex 会话。',
     copilotAccountSelected: '账号已选中，网关将在下次启动时使用。',
     codexAuth: '使用 OpenAI Codex 授权',
     xaiAuth: '使用 xAI 授权（SuperGrok）',
@@ -579,6 +593,12 @@ const zh: Locale = {
     providerApiKey: 'API Key',
     providerAuthType: '认证类型',
     providerAuthTypeDefault: '默认',
+    azureProtocolHint:
+      '已识别的模型自动使用 models.dev 中的协议。部署名无法识别时使用所选的 Provider 类型。',
+    azureEntraHint:
+      '使用网关所在机器的 Azure 身份，无需 API Key。请在该机器上通过 Azure CLI 登录，或配置托管身份、环境变量凭据。',
+    azureUrlError:
+      '请使用 Azure 资源的 HTTPS 地址，域名以 .openai.azure.com 或 .services.ai.azure.com 结尾，可附加 /openai/v1。',
     providerBaseUrl: 'Base URL',
     providerDashscope: 'DashScope',
     providerDeepseek: 'DeepSeek',
@@ -676,6 +696,7 @@ const zh: Locale = {
     quotaLiveUsage: '订阅实时额度 · 支持手动刷新',
     quotaAccountUsage: '账户用量',
     quotaPageDescription: '统一查看订阅额度、可用余额与重置时间。',
+    quotaAccountCount: ' · {{n}} 个登录账号',
     quotaProviderCount: '已启用 {{n}} 个提供商',
     quotaEmptyTitle: '在这里查看你的订阅',
     quotaEmptyDescription: '启用订阅提供商后，即可查看对应的可用额度。',
@@ -706,6 +727,20 @@ const zh: Locale = {
     refreshing: '刷新中…',
     refresh: '刷新',
     tokenUsage: 'Token 使用',
+    share: '分享',
+    shareImage: '生成分享图',
+    shareTitle: 'AI 编程用量',
+    shareEstimatedCost: '预估费用',
+    shareTopModels: '常用模型 Top 3 · 占总请求比例',
+    shareStyle: '风格',
+    shareStylegithub: 'GitHub',
+    shareStyleminimal: '简约',
+    shareExtraCurrencies: '种货币',
+    shareCopy: '复制 PNG',
+    shareDownload: '下载 PNG',
+    shareCopied: '图片已复制。',
+    shareCopyFailed: '无法复制，请下载 PNG。',
+    shareFailed: '未能生成图片。',
     usagePeriod: '时间范围',
     upstreamCredential: '上游凭证',
     allUpstreamCredentials: '全部上游凭证',
@@ -783,6 +818,7 @@ const zh: Locale = {
     tokenUsageTrace: 'Trace',
     tokenUsageUser: '用户',
     availableModels: '可用模型',
+    viewModels: '查看详情',
     modelsCount: '{{n}} 个',
     next: '下一页',
     loading: '加载中…',
@@ -993,7 +1029,7 @@ const zh: Locale = {
       useCopilotChatImageUploads: {
         label: 'Copilot 图片附件上传',
         description:
-          '受支持的 Copilot Chat Completions 请求都会尝试将最后一条用户消息中的 Base64 图片上传到 GitHub，并以附件链接发送。',
+          '受支持的 Copilot Chat Completions 请求都会尝试将最近一轮用户消息中的 Base64 图片上传到 GitHub，并在后续轮次复用附件链接发送。',
       },
       useCopilotResponsesImageUploads: {
         label: 'Copilot Responses 图片附件上传',
@@ -1040,6 +1076,11 @@ const zh: Locale = {
       smallModels: {
         label: '标题与预热模型',
         description: '按 provider 配置模型；空字符串表示禁用切换。',
+      },
+      showSingleProviderModelSuffix: {
+        label: '单服务商显示模型后缀',
+        description:
+          '仅有一个有效服务商时，仍在聚合模型显示名中保留 (provider) 后缀。多个服务商同时生效时始终显示后缀。',
       },
       claudeAutoModel: {
         label: 'Claude Code 安全审核模型',
@@ -1148,6 +1189,7 @@ const zh: Locale = {
     modelMatches: '匹配 {{count}} 个，共 {{total}} 个模型',
     openConsole: '打开 Web 管理台',
     readOnlyUsage: '仅查看用量',
+    clientPortal: '用户中心',
     usageAccess: '使用普通 API Key 查看用量，未启用认证时可留空。',
     usageAuthError: '请提供有效的普通 API Key。',
     usageError: '用量加载失败，请刷新重试。',

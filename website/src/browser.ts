@@ -6,6 +6,20 @@ export function platformFor(agent: string) {
 }
 
 export function setupHome(doc: Document, browser: Navigator) {
+  const screenshots = Array.from(
+    doc.querySelectorAll<HTMLImageElement>(".gallery img"),
+  )
+  for (const image of screenshots) {
+    if (!image.complete) image.classList.add("loading")
+    const reveal = () => {
+      image.classList.remove("loading")
+      if (image !== screenshots[0]) return
+      for (const other of screenshots.slice(1)) other.loading = "eager"
+    }
+    // A failed decode should still expose the alt text and original link.
+    void image.decode().then(reveal, reveal)
+  }
+
   const platform = platformFor(browser.userAgent)
   const installer = doc.querySelector<HTMLAnchorElement>(
     `[data-os="${platform}"]`,
@@ -21,6 +35,12 @@ export function setupHome(doc: Document, browser: Navigator) {
 
   doc.querySelector("#theme")!.addEventListener("click", () => {
     doc.documentElement.classList.toggle("light")
+  })
+
+  const demo = doc.querySelector<HTMLVideoElement>("#remote-demo")!
+  doc.querySelector('a[href="#remote-demo"]')!.addEventListener("click", () => {
+    // Keep the native controls available if the browser blocks playback.
+    void demo.play().catch(() => demo.focus())
   })
 
   const menus = doc.querySelectorAll<HTMLDetailsElement>(

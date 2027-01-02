@@ -7,10 +7,14 @@ on:
       - "website/**"
       - "docs/screenshots/**"
       - "desktop/assets/tray-icon-colored.svg"
+      - "desktop/src/lib/web-client-config.ts"
+      - "desktop/shared/client-integrations.ts"
+      - "packages/core/src/client-presets.ts"
       - ".github/workflows/deploy-pages.yml"
   workflow_run:
     workflows: ["Release Desktop"]
     types: [completed]
+  # Run manually on dev to rebuild after root dependency or lockfile changes.
   workflow_dispatch:
 
 # Sets permissions of the GITHUB_TOKEN to allow deployment to GitHub Pages
@@ -43,7 +47,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ASTRO_TELEMETRY_DISABLED: "1"
         run: |
-          releases=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" --jq '[.[] | select(.draft == false and .prerelease == false) | {tag: .tag_name, assets: [.assets[].name]}]')
+          # Remote releases can fill a page before the last desktop build.
+          set -o pipefail
+          releases=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate \
+            --jq '.[] | select(.draft == false and .prerelease == false and (.tag_name | startswith("v"))) | {tag: .tag_name, assets: [.assets[].name]}' \
+            | jq -sc '.[0:30]')
           DESKTOP_RELEASES="$releases" bun run build:website
           bun run --cwd website typecheck
           WEBSITE_TEST_PREBUILT=1 bun run test website/tests

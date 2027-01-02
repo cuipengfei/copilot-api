@@ -4,6 +4,8 @@
 
 GitHub Copilot / 多 provider API 反向代理，使用 Hono + Bun/TypeScript，提供 OpenAI Chat Completions / Responses、Anthropic Messages、Google Gemini、Decisions / SystemOne、Images、Videos、Alpha Search 兼容端点。Electron 与 Web Console 共用 UI；独立 multi-instance sticky-router 负责多网关调度。
 
+- `packages/remote/`：独立 Codex Remote CLI 与浏览器 UI workspace，具备独立构建、测试与类型检查，不打包进网关或桌面端发行物。
+
 Copilot 按 token 使用 AI Credits 计费；`X-Initiator: agent` 不免扣费。`-F` / `--force-agent` 是退役空操作，仅告警，不改变请求行为；决策见 `docs/adr/0001-retire-smart-agent-under-ai-credits.md`。
 
 ## 架构与数据流
@@ -51,6 +53,7 @@ src/services/telemetry/*：观测旁路
 | 修改跨端共享配置或类型 | `packages/core/` |
 | 修改 PostgreSQL/Redis adapter | `packages/cluster/` |
 | 修改共享配置、HTTP 或账号 lifecycle | `packages/runtime/` |
+| 修改独立 Codex Remote CLI 或浏览器 UI | `packages/remote/` |
 | 修改 GitHub 登录或 token exchange | `packages/runtime/src/auth/github/AGENTS.md` |
 | 修改 Electron、Web Console 或共享 UI | `desktop/AGENTS.md` |
 | 修改 Astro 官网 | `website/` |
@@ -68,6 +71,7 @@ src/services/telemetry/*：观测旁路
 
 命令定义以根目录及各 workspace 的 `package.json` 为真相源。`build:web` 构建 Web Console，`build:website` 构建 Astro 官网。
 
+- Remote：`bun run test:remote` / `bun run typecheck:remote` / `bun run build:remote` 分别执行独立 Remote workspace 的测试、类型检查与构建。
 - WIP：运行功能及调用方的目标测试，使用 `bun run test tests/<file>.test.ts` 或 `bun run test:changed`。动态读文件或启动子进程的测试必须显式传入消费者测试路径；再按改动运行对应类型检查与 lint。
 - 临时验证脚本：使用 `bun run test:isolated-env <script.ts>`，避免访问日常应用目录或生产服务。
 - 正式代码提交/合并：最后一次代码修改后运行 `bun run check:all`。它依次执行 `lint:all --fix`、`build`、`build:desktop`、`test:full`、`typecheck:all`、`lint:all`；首步可修改工作树。检查全部通过才提交/合并；禁止用 `--no-verify` 绕过 hooks。

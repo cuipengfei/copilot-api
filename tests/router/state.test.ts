@@ -617,6 +617,10 @@ describe("auxiliary pathname and hidden bindings", () => {
     for (const path of [
       "/health",
       "/health/",
+      "/clients/models",
+      "/clients/models/",
+      "/favicon.ico",
+      "/favicon.ico/",
       "/embeddings",
       "/embeddings/",
       "/v1/embeddings",
@@ -672,6 +676,8 @@ describe("auxiliary pathname and hidden bindings", () => {
 
     const expectedAuxiliary = new Set([
       "/health",
+      "/clients/models",
+      "/favicon.ico",
       "/embeddings",
       "/v1/embeddings",
       "/decisions",

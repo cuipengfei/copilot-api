@@ -15,6 +15,7 @@ import type {
   AnthropicUserContentBlock,
   AnthropicWebSearchToolResultBlock,
 } from "~/lib/types/anthropic"
+import { isRecord } from "~/lib/type-guards"
 import type {
   GoogleContent,
   GoogleGenerateContentRequest,
@@ -101,10 +102,6 @@ export function createGoogleErrorPayload(
       status: GOOGLE_STATUS_BY_HTTP_CODE[status] ?? "INTERNAL",
     },
   }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
 function isCanonicalBase64(value: string): boolean {
@@ -327,6 +324,7 @@ function extractTextParts(content: GoogleContent | undefined): Array<string> {
 
 function translateInlineDataPart(
   inlineData: NonNullable<GooglePart["inlineData"]>,
+  supportPdf = true,
 ): AnthropicImageBlock | AnthropicDocumentBlock | AnthropicTextBlock {
   const normalizedMime = inlineData.mimeType.trim().toLowerCase()
   const imageMime =
@@ -348,6 +346,12 @@ function translateInlineDataPart(
   }
 
   if (normalizedMime === "application/pdf") {
+    if (!supportPdf) {
+      return {
+        type: "text",
+        text: "PDF/document content is not supported by this upstream. Use any text already extracted from the document. If none is available, ask the user for the text or page images.",
+      }
+    }
     return {
       type: "document",
       source: {
@@ -407,12 +411,13 @@ function serializeFunctionResponseBody(response: unknown): {
 function translateFunctionResponse(
   functionResponse: NonNullable<GooglePart["functionResponse"]>,
   toolUseId: string,
+  supportPdf = true,
 ): AnthropicToolResultBlock {
   const { text, isError } = serializeFunctionResponseBody(
     functionResponse.response,
   )
   const mediaParts = (functionResponse.parts ?? []).flatMap(({ inlineData }) =>
-    inlineData ? [translateInlineDataPart(inlineData)] : [],
+    inlineData ? [translateInlineDataPart(inlineData, supportPdf)] : [],
   )
 
   if (mediaParts.length === 0) {
@@ -727,44 +732,6 @@ function translateGenerationConfig(
   }
 }
 
-function appendOrMergeUserBlocks(
-  messages: Array<AnthropicInputMessage>,
-  toolResults: Array<AnthropicToolResultBlock>,
-  userBlocks: Array<AnthropicUserContentBlock>,
-): void {
-  const combined: Array<AnthropicUserContentBlock> = [
-    ...toolResults,
-    ...userBlocks,
-  ]
-  if (combined.length === 0) return
-
-  const previous = messages.at(-1)
-  if (previous?.role === "user") {
-    const previousBlocks: Array<AnthropicUserContentBlock> =
-      typeof previous.content === "string" ?
-        previous.content.length > 0 ?
-          [{ type: "text", text: previous.content }]
-        : []
-      : previous.content
-    const existingToolResults = previousBlocks.filter(
-      (block): block is AnthropicToolResultBlock =>
-        block.type === "tool_result",
-    )
-    const existingOther = previousBlocks.filter(
-      (block) => block.type !== "tool_result",
-    )
-    previous.content = [
-      ...existingToolResults,
-      ...toolResults,
-      ...existingOther,
-      ...userBlocks,
-    ]
-    return
-  }
-
-  messages.push({ role: "user", content: combined })
-}
-
 function translateModelParts(
   parts: Array<GooglePart>,
   pendingCallIdsByName: Map<string, Array<string>>,
@@ -883,7 +850,12 @@ function translateModelParts(
 
 export function translateGoogleToMessages(
   payload: GoogleGenerateContentRequest,
-  options: { model: string; stream: boolean; defaultMaxOutputTokens: number },
+  options: {
+    model: string
+    stream: boolean
+    defaultMaxOutputTokens: number
+    supportPdf?: boolean
+  },
 ): AnthropicMessagesPayload {
   if (
     typeof payload !== "object"
@@ -915,6 +887,16 @@ export function translateGoogleToMessages(
 
   const nextSyntheticCallId = (): string => `call_google_${++callCounter}`
 
+  // Tool results must precede all other blocks in the merged user turn.
+  const toolResults: Array<AnthropicToolResultBlock> = []
+  const userBlocks: Array<AnthropicUserContentBlock> = []
+  const flushPendingUserBlocks = (): void => {
+    if (toolResults.length === 0 && userBlocks.length === 0) return
+    messages.push({ role: "user", content: [...toolResults, ...userBlocks] })
+    toolResults.length = 0
+    userBlocks.length = 0
+  }
+
   const flushPendingModelParts = (): void => {
     if (pendingModelContents.length === 0) return
     const agyContentCount = pendingModelContents.filter((parts) =>
@@ -932,6 +914,7 @@ export function translateGoogleToMessages(
         )
     pendingModelContents = []
     if (assistantBlocks.length > 0) {
+      flushPendingUserBlocks()
       messages.push({ role: "assistant", content: assistantBlocks })
     }
   }
@@ -967,9 +950,6 @@ export function translateGoogleToMessages(
 
     flushPendingModelParts()
 
-    const toolResults: Array<AnthropicToolResultBlock> = []
-    const userBlocks: Array<AnthropicUserContentBlock> = []
-
     for (const part of userParts) {
       if (part.functionResponse) {
         const resp = part.functionResponse
@@ -983,12 +963,16 @@ export function translateGoogleToMessages(
         } else {
           toolUseId = queue?.shift() ?? nextSyntheticCallId()
         }
-        toolResults.push(translateFunctionResponse(resp, toolUseId))
+        toolResults.push(
+          translateFunctionResponse(resp, toolUseId, options.supportPdf),
+        )
         continue
       }
 
       if (part.inlineData) {
-        userBlocks.push(translateInlineDataPart(part.inlineData))
+        userBlocks.push(
+          translateInlineDataPart(part.inlineData, options.supportPdf),
+        )
         continue
       }
 
@@ -1004,11 +988,10 @@ export function translateGoogleToMessages(
         userBlocks.push({ type: "text", text: part.text })
       }
     }
-
-    appendOrMergeUserBlocks(messages, toolResults, userBlocks)
   }
 
   flushPendingModelParts()
+  flushPendingUserBlocks()
 
   if (messages.length === 0) {
     throw new GoogleMessagesTranslationError(

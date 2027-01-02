@@ -29,7 +29,7 @@ export async function listRequestTraces(
   reader?: UsageQueryReader,
 ): Promise<TracePage> {
   const db = (reader ?? createSqliteUsageQueryReader(await getUsageDb())).scope(
-    {},
+    { apiKeyId: filter.apiKeyId },
   )
   const args: UsageQueryParameter[] = [filter.startMs]
   let where = "created_at_ms >= ?" + keyFilter(filter.apiKeyId, args)
@@ -50,7 +50,24 @@ export async function listRequestTraces(
     filter.pageSize,
     (filter.page - 1) * filter.pageSize,
   )
-  return { items: rows.map(summary), total: Number(count.total) }
+  const items = rows.map(summary)
+  if (filter.includeUsageModels) {
+    const requests = new Map(items.map((item) => [item.request_id, item]))
+    if (requests.size) {
+      const ids = [...requests.keys()]
+      const models = await db.all(
+        `SELECT request_id, model FROM ${db.table()}
+         WHERE request_id IN (${ids.map(() => "?").join(", ")})
+         GROUP BY request_id, model ORDER BY MIN(id)`,
+        ...ids,
+      )
+      for (const event of models) {
+        const item = requests.get(String(event.request_id))!
+        ;(item.usage_models ??= []).push(String(event.model))
+      }
+    }
+  }
+  return { items, total: Number(count.total) }
 }
 
 function summary(row: UsageQueryRow): TraceSummary {
