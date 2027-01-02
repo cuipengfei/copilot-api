@@ -30,6 +30,7 @@ git log --oneline caozhiyuan/dev..czy-all
 ```
 
 工作树须干净，两条 tracking 须符合上表；分支由其他 worktree 持有时在对应工作区处理，不强制切换。检查同步 merge commit 的完整 patch，确认没有夹带本地编辑。发现非同步内容时停止主流程，读取 [污染核对与备份](references/pollution-recovery.md)。
+若 `dev` 工作树已有用户未提交改动（常见为依赖升级），立即停止切分支，展示改动摘要并建议先单独提交到 `dev` 或由用户处置；严禁用 `git checkout` / `git restore` / `git reset` 清理现场。
 
 盘点 `dev..caozhiyuan/dev` 的全部提交，每个 SHA 读取完整 patch，覆盖全仓路径：
 
@@ -39,7 +40,7 @@ git show --format=fuller --find-renames --find-copies --diff-merges=separate --p
 git merge-tree --write-tree dev caozhiyuan/dev
 ```
 
-按用户可见行为分组，每个 SHA 都有归属；成对 commit/Revert 按净变化说明。区分 Copilot 链路与第三方 provider、Desktop 等影响，不以 message 或 stat 代替 patch。大输出分批读取，报告未读范围。
+读取 `git show` 完整 patch 须用带 shell 的执行路径，不派无 shell 的只读代理。按工程意图与用户可见行为分组，每个 SHA 都有归属；成对 commit/Revert 按净变化说明。汇报时先用人话讲清整体变化，不默认读者看过上游代码——新能力写明默认开关、入口 URL 与本仓现有能力的区别，区分 Copilot 主链与第三方 provider、Desktop 等影响，复杂抽象配具体输入输出示例，不以裸文件大表开场，也不用 message 或 stat 代替 patch。大输出分批读取，报告未读范围。
 
 `merge-tree` 退出码 `0` 表示无内容冲突；`1` 且有 `CONFLICT` 时列出路径；其他结果报告“冲突预测未验证”并停止同步。
 
@@ -60,15 +61,15 @@ git merge --ff-only caozhiyuan/dev
 
 ### 推送规则：`czy-all` 与 `dev` 共用
 
-- `.git/hooks/pre-push` 调用 `bun run check:all`。纯上游 `czy-all` 可能没有该脚本；遇到 hook 与纯同步规则冲突立即停止，报告具体错误。不得向缓冲区补脚本或修复，也不得自行绕过 hook；仅用户明确授权的 `czy-all` 例外可按指定范围执行。`dev` gate 不可绕过。
-- `check:all` 首步 `lint:all --fix` 会修改工作树。检查或 hook 产生修改时保留现场并报告，重新审查提交与工作树的差异；不能把针对修改后文件的检查视为原提交已通过。
+- `.git/hooks/pre-push` 仅在推送纯上游镜像 `refs/heads/czy-all`（`caozhiyuan/dev..HEAD` 为空）时自动放行；推 `dev` 或其他任何分支均强跑 `bun run check:all` 且不可绕过。若遇非预期 hook 拦截或缓冲区污染，立即停止并报告，不得向缓冲区补脚本或自行跳过 hook。
+- `check:all` 首步 `lint:all --fix` 产生工作树改动时保留现场并报告，重审差异，不把修改后的检查结果视为原提交已通过。
 - SSH 断连属于传输故障，不能据此判断 gate 失败。先核对目标本地 SHA 与 `git ls-remote origin refs/heads/<branch>`；远端已等于目标 SHA 就不重复推送。SSH 查询也失败时，可用同一一次性 HTTPS 配置执行 ls-remote；仍失败则报告远端状态未知并停止。确认尚未更新、无新分叉且推送授权仍有效时，可一次性改用 HTTPS：
   ```bash
   git -c url."https://github.com/".insteadOf="git@github.com:" push origin <branch>
   ```
   此命令仍执行 hook；不改持久 Git 配置，不重复 commit，不用 force push。重试后再次核对远端 ref。
 
-**完成条件：**远端 `czy-all` 等于本地目标 SHA，且包含上游 head；缓冲区无本地编辑，当前工作区回到 `dev`。hook 阻塞未获例外授权时不能宣称同步完成。
+**完成条件：**远端 `czy-all` 等于本地目标 SHA 且包含上游 head；缓冲区无本地编辑，当前工作区回到 `dev`。
 
 ## 步骤 2：创建或更新 PR
 
@@ -79,7 +80,7 @@ gh pr create --base dev --head czy-all --title "<行为变化标题>" --body "<�
 gh pr view czy-all --json number,url,baseRefName,headRefName,headRefOid,mergeable,mergeStateStatus,isDraft,reviewDecision,statusCheckRollup
 ```
 
-base 错误时先更正。报告 PR、URL、head SHA、checks、review、draft 和 merge queue 状态。合并状态未知时等待重新查询；仍未知或检查、队列存在阻塞时停止最终合并。
+以上 `--json` 字段即为合法查询集，勿额外拼接不存在的 `mergeQueueEntry`。base 错误时先更正；报告 PR、URL、head SHA、checks、review、draft 与合并状态，状态未知或存在阻塞时等待重查并停止最终合并。
 
 **完成条件：**PR base 为 `dev`、head 为 `czy-all`，状态已核实；按无冲突或冲突分支继续。
 
@@ -106,13 +107,13 @@ Companion Check 覆盖冲突文件、自动合并文件及它们的调用方、�
 - 流式生命周期变化：核对 usage recorder、Request Trace、rate-limit lease 与 headers 转发；每次上游调用独立结算，终止事件之后继续读取的 usage、错误和清理不能遗漏，取消或失败也须结束资源生命周期。创建流或延迟回调时捕获所需 request context，避免在 `requestContext.run()` 外重新读取。
 - import 冲突：先核对两侧符号在合并后整文件的引用；两侧都有引用时保留 import 并集，包括 type import，再清除无引用项。
 
-将全部 hunk 与伴随适配项按功能组成 3–6 组，一次展示合并后行为、保留的本地能力、兼容性变化与 `编号 | 文件:行范围 | 功能组 | 处理方式` 映射表。已安排独立审查时，先取得审查结论再请用户批准；方案改变后重新确认受影响组。
+将全部 hunk 与伴随适配项按工程意图组成 3–6 组，先用人话交代每组目标、保留的本地能力、兼容性变化与具体场景示例，再附 `编号 | 文件:行范围 | 功能组 | 处理方式` 映射表。已安排独立审查时，先取得审查结论再请用户批准；方案改变后重新确认受影响组。
 
 **完成条件：**全部 hunk 与 Companion Check 项有归属，所需审查已完成，用户批准的方案覆盖全部编辑范围。
 
 ### 编辑、依赖恢复与 gate
 
-按批准方案解决冲突和伴随调用方；仅按明确路径暂存，确认 `git ls-files --unmerged` 为空且无冲突标记。
+按批准方案解决冲突和伴随调用方：文件范围互不重叠的冲突组并行派发并写明共享契约边界，不人为串行化。仅按明确路径暂存，确认 `git ls-files --unmerged` 为空且无冲突标记。
 
 依赖统一由根 `bun.lock` 管理，`desktop` 也使用该 lockfile。按原因选择恢复方式：
 
@@ -120,12 +121,13 @@ Companion Check 覆盖冲突文件、自动合并文件及它们的调用方、�
 |---|---|
 | manifest 与 lockfile 一致，切换分支后 `node_modules` 陈旧 | 在当前 `dev` 的仓库根运行 `bun install --frozen-lockfile` |
 | manifest 合并后与 lockfile 不一致 | 先完成根及全部 workspace manifest 合并，使用项目 Bun 在根运行 `bun install` 重建 `bun.lock`，审查依赖 diff，再运行 `bun install --frozen-lockfile` 复验 |
+| 重建 `bun.lock` 时上游新增包触发 `bunfig.toml` 的 `minimumReleaseAge` 拦截 | 保持 `bunfig.toml` 不变，使用一次性 `ELECTRON_SKIP_BINARY_DOWNLOAD=1 bun install --minimum-release-age-excludes=<pkg>` 重建 `bun.lock`，再用普通 `bun install --frozen-lockfile` 复验，并在报告单列与上游 `bun.lock` 的版本差异 |
 
 项目 Bun 版本从 `.github/actions/setup-workspace/action.yml` 读取。记录安装前后的 manifest/lockfile diff；冻结安装不应新增依赖文件改动，不用其他分支的 lockfile 覆盖合并结果，也不为陈旧依赖目录修改源码。
 
 运行 `bun run check:all`；修改后重新运行受影响检查及最终 gate，按“推送规则”处理自动修复。临时 HTTP 脚本必须通过 `bun run test:isolated-env <script.ts>` 执行，不连接用户真实数据库。
 
-**完成条件：**冲突清除，依赖复验通过，gate 通过，暂存内容覆盖全部批准修改；报告检查结果、暂存状态与外部库用例未执行范围。
+**完成条件：**冲突清除，依赖复验通过，gate 通过，暂存内容覆盖全部批准修改；汇报时强制拆列三项数量（上游自动合并文件数 / 实际冲突手工解决数 / Companion Check 伴随适配数）、检查结果、暂存状态与外部库用例未执行范围。
 
 ### 提交集成 merge 并推送
 
@@ -151,4 +153,8 @@ gh run list --commit "$dev_sha" --json databaseId,workflowName,event,headSha,sta
 
 失败时读取对应 run 的 `--log-failed`，在 `dev` 修复并重新执行受影响检查与 gate；取得修复提交、推送授权后验收新 SHA。再次刷新远端 head；若已改变，核对新 head 的全部适用工作流。
 
-**完成条件：**当前远端 `dev` SHA 的全部适用 gate 成功，非适用工作流有触发条件或部署政策依据。最终报告 SHA、PR 状态、各工作流结论和链接、本地分支与工作树状态；任何未验证项明确列出。
+**完成条件：**当前远端 `dev` SHA 的全部适用 gate 成功，非适用工作流有触发条件或部署政策依据。最终报告 SHA、PR 状态、三口径文件变更数、各工作流结论和链接、本地分支与工作树状态；任何未验证项明确列出。
+
+## 可选：合并后本机实测边界
+
+验收本仓合并后的代理逻辑时，请求必须打向重启后的本地代理实例，对照本次冲突文件与 Companion Check 项构造最小定向用例，并核对真实 SQLite 写入与窗格日志；**不调用**直连 GitHub 上游的 `copilot-backend-tester`（后者仅排查上游自身行为差异）。多实例与 Sticky Router 零中断滚动重启规范见 `copilot-api` skill 的 `references/local-ops.md`。

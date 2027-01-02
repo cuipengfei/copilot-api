@@ -92,7 +92,7 @@
   },
   "simple-git-hooks": {
     "pre-commit": "bunx lint-staged",
-    "pre-push": "bun run check:all"
+    "pre-push": "sh -c 'seen=0; pure=1; while read -r lr ls rr rs; do [ -z \"$lr\" ] && continue; seen=1; if ([ \"$lr\" != \"refs/heads/czy-all\" ] && [ \"$lr\" != \"refs/remotes/caozhiyuan/dev\" ]) || [ \"$rr\" != \"refs/heads/czy-all\" ] || [ \"$ls\" = \"0000000000000000000000000000000000000000\" ] || ! git rev-parse --verify --quiet refs/remotes/caozhiyuan/dev >/dev/null || [ \"$(git rev-list --count refs/remotes/caozhiyuan/dev..\"$ls\" 2>/dev/null || echo 1)\" != \"0\" ]; then pure=0; break; fi; done; if [ \"$seen\" = \"1\" ] && [ \"$pure\" = \"1\" ]; then echo \"[pre-push] pure upstream refs/heads/czy-all mirror; skipping check:all\"; exit 0; fi; exec bun run check:all'"
   },
   "lint-staged": {
     "{*.{ts,tsx,js,mjs,cjs},!(desktop|plugin)/**/*.{ts,tsx,js,mjs,cjs}}": "bun run lint --fix",
